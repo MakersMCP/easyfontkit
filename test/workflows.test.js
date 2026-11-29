@@ -1,0 +1,60 @@
+"use strict";
+
+// The workflows that test the kit on every push and before every release,
+// held to what the README's Requirements say it is tested on: the Ubuntu
+// runners and the Node.js versions of test.yml and of publish.yml's tests,
+// the step that lets Chrome's sandbox start placed before the tests, and a
+// publish that waits for every test job and takes only a tag that is the
+// package's version. Read as text: Node comes with no YAML parser. No test
+// read them before, so a workflow edit that dropped a runner or a Node.js,
+// or let publish run without the tests, would have shown only at a release.
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+
+const read = (...parts) => fs.readFileSync(path.join(__dirname, "..", ...parts), "utf8");
+const workflow = (name) => read(".github", "workflows", name);
+
+// The runners and the Node.js versions of a workflow's test job, none of
+// which stops the others when it fails.
+function matrix(name) {
+  const found = /\n {2}test:\n[\s\S]*?\n {6}fail-fast: false\n {6}matrix:\n {8}os: \[([^\]\n]*)\]\n {8}node: \[([^\]\n]*)\]\n {4}runs-on: \$\{\{ matrix\.os \}\}\n/.exec(workflow(name));
+  assert.ok(found, `${name} has a test job whose matrix gives its runners and its Node.js versions, with fail-fast off`);
+  return { os: found[1].split(", "), node: found[2].split(", ") };
+}
+
+// A list as the README writes one: "a, b and c".
+const words = (list) => (list.length > 1 ? `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}` : list[0]);
+const runner = (os) => (os === "ubuntu-latest" ? "on GitHub's ubuntu-latest runner" : `on Ubuntu ${os.replace(/^ubuntu-/, "")}`);
+
+test("test.yml and publish.yml test on Ubuntu 22.04, 24.04 and ubuntu-latest, each with Node.js 22, the lowest the kit takes, and 24, which the README's Requirements name, on every push and before every release, and let Chrome's sandbox start before the tests", () => {
+  const tested = matrix("test.yml");
+  assert.deepEqual(tested, { os: ["ubuntu-22.04", "ubuntu-24.04", "ubuntu-latest"], node: ["22", "24"] });
+  assert.equal(`>=${tested.node[0]}`, require("../package.json").engines.node, "the lowest Node.js tested is the lowest the kit takes");
+  assert.deepEqual(matrix("publish.yml"), tested, "a release is tested as every push is");
+  assert.match(workflow("test.yml"), /\non:\n {2}push:\n/);
+  assert.match(workflow("publish.yml"), /\non:\n {2}release:\n {4}types: \[created\]\n/);
+  for (const name of ["test.yml", "publish.yml"]) {
+    const text = workflow(name);
+    assert.match(text, /\n {10}node-version: \$\{\{ matrix\.node \}\}\n/, `${name} sets up the matrix's Node.js for its tests`);
+    // 22.04 has no such setting, and sysctl fails on a key it does not have.
+    const sandbox = text.indexOf("if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi");
+    const tests = text.indexOf("npm test");
+    assert.ok(sandbox !== -1 && tests !== -1 && sandbox < tests, `${name} lets Chrome's sandbox start before npm test`);
+  }
+  const readme = read("README.md");
+  const line = `- Linux, where it is tested: ${words(tested.os.map(runner))}, each with Node.js ${words(tested.node)}, on every push and before every release.`;
+  assert.ok(readme.includes(`\n${line} `), `the README's Requirements say: ${line}`);
+  const chrome = `the ones GitHub's ${words(tested.os)} runners come with`;
+  assert.ok(readme.includes(chrome), `the README's Requirements say the Chrome it is tested with is ${chrome}`);
+});
+
+test("publish.yml publishes only once every test job has passed, and only a tag that is the package's version", () => {
+  const text = workflow("publish.yml");
+  assert.match(text, /\n {2}publish:\n {4}needs: test\n/);
+  assert.match(text, /test "\$\{GITHUB_REF_NAME#v\}" = "\$version"/);
+  const checked = text.indexOf("Check the tag matches the version");
+  assert.ok(checked !== -1 && checked < text.indexOf("npm publish --provenance"), "the tag is checked before the publish");
+});
