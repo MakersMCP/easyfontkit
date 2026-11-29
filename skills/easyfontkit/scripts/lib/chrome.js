@@ -631,12 +631,16 @@ async function launch({ width, height }) {
         // serves plain http only stopped with net::ERR_BLOCKED_BY_CLIENT.
         // With that turn-on left off, as Chrome 155 has it, the browser
         // reads such a site over http once its try of https fails. No Media
-        // Router either: a
-        // page that asked whether a screen to cast to was there had the
-        // browser open sockets on every network of the machine to look for
-        // Cast and DIAL devices. Chrome reads one value of this switch, so
-        // both go in it.
-        "--disable-features=HttpsFirstBalancedModeAutoEnable,MediaRouter",
+        // Router either: a page that asked whether a screen to cast to was
+        // there had the browser open sockets on every network of the
+        // machine to look for Cast and DIAL devices. Nor WebRTC's names for
+        // the machine's own addresses (WebRtcHideLocalIpsWithMdns): with
+        // them, a page that made an RTCPeerConnection had the browser bind
+        // sockets on mDNS's port, 5353, and join mDNS's group on every
+        // network of the machine, though its WebRTC gathers no address of
+        // the machine's to name (see below). Chrome reads one value of this
+        // switch, so all three go in it.
+        "--disable-features=HttpsFirstBalancedModeAutoEnable,MediaRouter,WebRtcHideLocalIpsWithMdns",
         // WebRTC sends UDP only through a proxy, and the browser has none,
         // so it sends none (see preferencesIn).
         "--webrtc-ip-handling-policy=disable_non_proxied_udp",

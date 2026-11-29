@@ -1682,14 +1682,78 @@ test("a site that serves plain http only, at a name the browser tries over https
   assert.ok(site.asked.includes("fonts.example.com/") && site.asked.includes("fonts.example.com/fonts/inter.woff2"), site.asked.join(" "));
 });
 
+// The UDP sockets on mDNS's port, 5353, that this process and the processes
+// it started hold, as the browser's are for a run made in this process, each
+// as its local address in /proc/net/udp or udp6: Linux alone tells them so,
+// and elsewhere this gives none. A process that ends while it is looked at,
+// or one that may not be read, as a sandboxed helper of the browser, is
+// passed over: the browser's network service, which holds such sockets, may
+// be read.
+function mdnsSockets() {
+  if (process.platform !== "linux") return [];
+  const parents = new Map();
+  for (const name of fs.readdirSync("/proc").filter((one) => /^\d+$/.test(one))) {
+    try {
+      const stat = fs.readFileSync(`/proc/${name}/stat`, "utf8");
+      parents.set(Number(name), Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]));
+    } catch {
+      // Gone already.
+    }
+  }
+  const ours = new Set([process.pid]);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const [pid, parent] of parents) {
+      if (!ours.has(pid) && ours.has(parent)) {
+        ours.add(pid);
+        grew = true;
+      }
+    }
+  }
+  const sockets = new Set();
+  for (const pid of ours) {
+    let fds = [];
+    try {
+      fds = fs.readdirSync(`/proc/${pid}/fd`);
+    } catch {
+      continue;
+    }
+    for (const fd of fds) {
+      try {
+        const inode = /^socket:\[(\d+)\]$/.exec(fs.readlinkSync(`/proc/${pid}/fd/${fd}`));
+        if (inode) sockets.add(inode[1]);
+      } catch {
+        // Closed meanwhile.
+      }
+    }
+  }
+  const found = [];
+  for (const table of ["/proc/net/udp", "/proc/net/udp6"]) {
+    let rows = [];
+    try {
+      rows = fs.readFileSync(table, "utf8").trim().split("\n").slice(1);
+    } catch {
+      continue;
+    }
+    for (const row of rows) {
+      const [, local, , , , , , , , inode] = row.trim().split(/\s+/);
+      if (local && local.endsWith(":14E9") && sockets.has(inode)) found.push(`${local} in ${table}`);
+    }
+  }
+  return found;
+}
+
 // With Chrome's default, a page that made an RTCPeerConnection had the
 // browser send STUN requests to any address and port the page named, a UDP
 // port of this machine too, from sockets bound to no address. The browser
 // sends UDP only through a proxy, and it has none, so such a page sends
-// nothing to the STUN server it names on 127.0.0.1. The page asks for
-// /gathered once its connection has looked for every address it could use,
-// so the run read the page after that.
-test("a page's WebRTC sends no UDP: a connection the page makes with a STUN server on a UDP port of this machine sends nothing there", { skip: noBrowser, timeout: 120_000 }, async (t) => {
+// nothing to the STUN server it names on 127.0.0.1. Nor does the browser
+// bind a socket on mDNS's port, 5353, for WebRTC's names of this machine's
+// own addresses, as it did with WebRtcHideLocalIpsWithMdns, which joined
+// mDNS's group on every network of the machine: its sockets are looked at
+// on Linux as the page's connection says it has looked for every address it
+// could use, by asking for /gathered, so the run read the page after that.
+test("a page's WebRTC sends no UDP: a connection the page makes with a STUN server on a UDP port of this machine sends nothing there, and the browser binds no socket on mDNS's port for it", { skip: noBrowser, timeout: 120_000 }, async (t) => {
   const stun = dgram.createSocket("udp4");
   const got = [];
   stun.on("message", (message, from) => got.push(`${message.length} bytes from ${from.address}:${from.port}`));
@@ -1701,9 +1765,12 @@ test("a page's WebRTC sends no UDP: a connection the page makes with a STUN serv
     call.addEventListener("icegatheringstatechange", () => call.iceGatheringState === "complete" && fetch("/gathered"));
     call.createOffer().then((offer) => call.setLocalDescription(offer));
   </script>`;
+  const bound = [];
   const site = await plainSite(t, (req, res) => {
-    if (req.url === "/gathered") res.writeHead(204).end();
-    else if (req.url === "/call") res.writeHead(200, { "content-type": "text/html" }).end(PAGE["/"].body.replace("</body>", `${call}</body>`));
+    if (req.url === "/gathered") {
+      bound.push(...mdnsSockets());
+      res.writeHead(204).end();
+    } else if (req.url === "/call") res.writeHead(200, { "content-type": "text/html" }).end(PAGE["/"].body.replace("</body>", `${call}</body>`));
     else return false;
     return true;
   });
@@ -1714,6 +1781,7 @@ test("a page's WebRTC sends no UDP: a connection the page makes with a STUN serv
   await sleep(500);
   assert.deepEqual(got, [], "nothing reached the STUN server");
   assert.ok(site.asked.some((one) => one.endsWith("/gathered")), `the page's connection looked for its addresses: ${site.asked.join(" ")}`);
+  assert.deepEqual(bound, [], "no socket on mDNS's port");
 });
 
 test("the page's address goes into fonts.css only inside its comment, also when the page puts */ in it", { skip: noBrowser }, async () => {
