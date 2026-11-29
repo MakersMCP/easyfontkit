@@ -481,6 +481,27 @@ function downloadsIn(profile, made) {
   return { XDG_CONFIG_HOME: config };
 }
 
+// The browser's WebRTC sends UDP only through a proxy, and the browser has
+// none, so it sends no UDP at all: with Chrome's default, a page that made
+// an RTCPeerConnection had it send STUN requests to any address and port
+// the page named, this machine's own too, from sockets bound to no address.
+// The switch the browser is started with says so (see launch), and so does
+// the profile's Preferences (webrtc.ip_handling_policy), with no handling
+// of its own for any site (webrtc.ip_handling_url, an empty list), as
+// easybrandkit writes them: a Chrome policy that recommends WebRTC's
+// handling for some sites alone comes before the switch for those sites,
+// and a user's own setting, as the profile's Preferences are, comes before
+// a recommended policy. A managed policy comes before both. The file is
+// written in the throwaway profile before the browser starts, never in the
+// profile of the user's own browser, and goes with it. Keeps the names it
+// makes in `made`, by the folder's path in the profile.
+function preferencesIn(profile, made) {
+  made[""].push("Default");
+  made.Default = ["Preferences"];
+  fs.mkdirSync(path.resolve(profile, "Default"));
+  fs.writeFileSync(path.resolve(profile, "Default", "Preferences"), JSON.stringify({ webrtc: { ip_handling_policy: "disable_non_proxied_udp", ip_handling_url: [] } }));
+}
+
 // --use-mock-keychain and --password-store=basic keep Chrome on macOS from
 // asking for the login keychain, which it does for a fresh profile. The
 // profile is a temp folder; the user's own home and browser are untouched.
@@ -565,6 +586,7 @@ async function launch({ width, height }) {
   let standing = "";
   try {
     config = downloadsIn(profile, started.made);
+    preferencesIn(profile, started.made);
     if (STAND_INS) {
       standing = standIns(profile, started.made);
       config.PATH = [standing, process.env.PATH || "/usr/bin:/bin"].join(path.delimiter);
@@ -602,6 +624,22 @@ async function launch({ width, height }) {
         "--component-updater=url-source=http://127.0.0.1:9/",
         "--use-mock-keychain",
         "--password-store=basic",
+        // Chrome tries an http address on port 80 of a name under a public
+        // suffix over https first, and Chrome 156 and 157 turn their
+        // HTTPS-First mode on by themselves, which then shows its warning
+        // in place of a site that serves no https: a run on a site that
+        // serves plain http only stopped with net::ERR_BLOCKED_BY_CLIENT.
+        // With that turn-on left off, as Chrome 155 has it, the browser
+        // reads such a site over http once its try of https fails. No Media
+        // Router either: a
+        // page that asked whether a screen to cast to was there had the
+        // browser open sockets on every network of the machine to look for
+        // Cast and DIAL devices. Chrome reads one value of this switch, so
+        // both go in it.
+        "--disable-features=HttpsFirstBalancedModeAutoEnable,MediaRouter",
+        // WebRTC sends UDP only through a proxy, and the browser has none,
+        // so it sends none (see preferencesIn).
+        "--webrtc-ip-handling-policy=disable_non_proxied_udp",
         // Chrome refuses to start as root without it (a container, a CI box).
         ...(process.getuid && process.getuid() === 0 ? ["--no-sandbox"] : []),
         "about:blank",

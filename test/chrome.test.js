@@ -363,6 +363,54 @@ for fd in 3 4; do if { : >&$fd; } 2>/dev/null; then echo "open $fd" >> ${JSON.st
   }
 });
 
+// Chrome 156 and 157 turn their HTTPS-First mode on by themselves and then
+// show its warning in place of a site that serves plain http only, so a
+// run there stopped with "led to https://..., which could not be opened
+// (net::ERR_BLOCKED_BY_CLIENT)" (see kit.test.js). The browser is started
+// with that turn-on left off, as Chrome 155 has it, and with no Media
+// Router, which looks for screens to cast to on every network of the
+// machine; Chrome reads one value of --disable-features, so both are in it.
+// A page's WebRTC sent STUN requests to any address and port the page
+// named: it sends UDP only through a proxy, and the browser has none, by
+// the switch and by the Preferences of its throwaway profile, which also
+// give no site a handling of its own.
+test("the browser is started with HTTPS-First's own turn-on and the Media Router left off, in one --disable-features, and with WebRTC sending UDP only through a proxy, which it has none of, by its switch and by the Preferences of its throwaway profile", { skip: process.platform === "win32" && "the stand-in browser is a shell script" }, async () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-features-"));
+  const saved = process.env.CHROME_PATH;
+  // A browser that writes down what it was started with and a copy of its
+  // profile's Preferences, then quits.
+  const seen = path.join(parent, "seen");
+  const preferences = path.join(parent, "Preferences");
+  process.env.CHROME_PATH = path.join(parent, "chrome");
+  fs.writeFileSync(
+    process.env.CHROME_PATH,
+    `#!/bin/sh
+printf '%s\\n' "$@" > ${JSON.stringify(seen)}
+for arg in "$@"; do case "$arg" in --user-data-dir=*) profile="\${arg#--user-data-dir=}";; esac; done
+cp "$profile/Default/Preferences" ${JSON.stringify(preferences)}
+`,
+    { mode: 0o755 },
+  );
+  try {
+    await assert.rejects(launch({ width: 800, height: 600 }), /did not start/);
+    const lines = fs.readFileSync(seen, "utf8").split("\n");
+    assert.deepEqual(lines.filter((line) => line.startsWith("--disable-features=")), ["--disable-features=HttpsFirstBalancedModeAutoEnable,MediaRouter"]);
+    assert.deepEqual(lines.filter((line) => /webrtc/i.test(line)), ["--webrtc-ip-handling-policy=disable_non_proxied_udp"]);
+    assert.ok(fs.existsSync(preferences), "the profile has Preferences");
+    assert.deepEqual(JSON.parse(fs.readFileSync(preferences, "utf8")), { webrtc: { ip_handling_policy: "disable_non_proxied_udp", ip_handling_url: [] } });
+    // The profile is the throwaway one, in the temp folder, and the
+    // Preferences go with it.
+    const profile = lines.find((line) => line.startsWith("--user-data-dir=")).slice("--user-data-dir=".length);
+    assert.ok(path.basename(profile).startsWith("easyfontkit-chrome-"), profile);
+    assert.equal(path.dirname(path.resolve(profile)), path.resolve(os.tmpdir()));
+    assert.equal(fs.existsSync(profile), false, "the profile is removed");
+  } finally {
+    if (saved === undefined) delete process.env.CHROME_PATH;
+    else process.env.CHROME_PATH = saved;
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
 test("a page whose server does not answer gets the run's time less a minute, and a message with its address", async () => {
   for (const [limit, seconds] of [
     [120_000, 60],

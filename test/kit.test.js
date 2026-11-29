@@ -6,6 +6,7 @@
 
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
+const dgram = require("node:dgram");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
@@ -1627,6 +1628,92 @@ test("a wrapper in the browser's place that prints a warning first, and one with
     server.close();
     fs.rmSync(parent, { recursive: true, force: true });
   }
+});
+
+// A server of the test's own that answers with PAGE's routes, and keeps
+// the host and path of each request (asked) and how many connections began
+// with a TLS handshake, whose first byte is 22 (tls), as a try of https
+// does. Others are answered with handle(req, res) when it gives true.
+async function plainSite(t, handle = () => false) {
+  const asked = [];
+  let tls = 0;
+  const server = http.createServer((req, res) => {
+    asked.push(`${req.headers.host}${req.url}`);
+    if (handle(req, res)) return;
+    const route = PAGE[req.url.split("?")[0]];
+    if (!route) return void res.writeHead(404, { "content-type": "text/plain" }).end("not found");
+    res.writeHead(200, { "content-type": route.type }).end(route.body);
+  });
+  server.on("connection", (socket) => socket.once("data", (chunk) => chunk[0] === 22 && tls++));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  return { port: server.address().port, asked, tls: () => tls };
+}
+
+// Chrome tries an http address of a name under a public suffix over https
+// first, and Chrome 156 and 157 turn their HTTPS-First mode on by themselves,
+// which then shows its warning in place of a site that serves plain http
+// only: a run on such a site stopped with "http://... led to https://...,
+// which could not be opened (net::ERR_BLOCKED_BY_CLIENT)". The site here is
+// the test's own server, at a name the browser maps to it, on every port,
+// as the wrapper in the browser's place starts it with
+// --host-resolver-rules, so its tries of https reach a server that speaks
+// plain http alone. The wrapper turns HTTPS-First's own turn-on on as well,
+// as Chrome 155 leaves it off, so the test holds on each: the run's
+// --disable-features still leaves it off, as Chrome takes a feature that
+// both switches name as off.
+test("a site that serves plain http only, at a name the browser tries over https first, is read at its http address, also with HTTPS-First's own turn-on on, as Chrome 156 and 157 have it", { skip: noBrowser || noSignals, timeout: 120_000 }, async (t) => {
+  const site = await plainSite(t);
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-http-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const wrapper = path.join(parent, "chrome");
+  fs.writeFileSync(wrapper, `#!/bin/sh\nexec "${findChrome()}" --enable-features=HttpsFirstBalancedModeAutoEnable "--host-resolver-rules=MAP fonts.example.com 127.0.0.1:${site.port}" "$@"\n`, { mode: 0o755 });
+  const dir = path.join(parent, "kit");
+  const cli = await run(["http://fonts.example.com/", "--out", dir, "--json"], { ...process.env, CHROME_PATH: wrapper });
+  assert.equal(cli.status, 0, cli.stderr);
+  const kit = JSON.parse(cli.stdout);
+  assert.equal(kit.url, "http://fonts.example.com/");
+  assert.deepEqual([kit.roles.heading.family, kit.roles.body.family], ["Acme Display", "Inter"]);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ["FONTS.md", "files", "fonts.css", "fonts.json"]);
+  assert.ok(site.tls() > 0, "the browser tried the address over https first");
+  assert.ok(site.asked.includes("fonts.example.com/") && site.asked.includes("fonts.example.com/fonts/inter.woff2"), site.asked.join(" "));
+});
+
+// With Chrome's default, a page that made an RTCPeerConnection had the
+// browser send STUN requests to any address and port the page named, a UDP
+// port of this machine too, from sockets bound to no address. The browser
+// sends UDP only through a proxy, and it has none, so such a page sends
+// nothing to the STUN server it names on 127.0.0.1. The page asks for
+// /gathered once its connection has looked for every address it could use,
+// so the run read the page after that.
+test("a page's WebRTC sends no UDP: a connection the page makes with a STUN server on a UDP port of this machine sends nothing there", { skip: noBrowser, timeout: 120_000 }, async (t) => {
+  const stun = dgram.createSocket("udp4");
+  const got = [];
+  stun.on("message", (message, from) => got.push(`${message.length} bytes from ${from.address}:${from.port}`));
+  await new Promise((resolve) => stun.bind(0, "127.0.0.1", resolve));
+  t.after(() => stun.close());
+  const call = `<script>
+    const call = new RTCPeerConnection({ iceServers: [{ urls: "stun:127.0.0.1:${stun.address().port}" }] });
+    call.createDataChannel("fonts");
+    call.addEventListener("icegatheringstatechange", () => call.iceGatheringState === "complete" && fetch("/gathered"));
+    call.createOffer().then((offer) => call.setLocalDescription(offer));
+  </script>`;
+  const site = await plainSite(t, (req, res) => {
+    if (req.url === "/gathered") res.writeHead(204).end();
+    else if (req.url === "/call") res.writeHead(200, { "content-type": "text/html" }).end(PAGE["/"].body.replace("</body>", `${call}</body>`));
+    else return false;
+    return true;
+  });
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-webrtc-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const { kit } = await makeFontKit(`http://127.0.0.1:${site.port}/call`, { dir: path.join(parent, "kit"), timeLimit: 90_000 });
+  assert.equal(kit.roles.heading.family, "Acme Display");
+  await sleep(500);
+  assert.deepEqual(got, [], "nothing reached the STUN server");
+  assert.ok(site.asked.some((one) => one.endsWith("/gathered")), `the page's connection looked for its addresses: ${site.asked.join(" ")}`);
 });
 
 test("the page's address goes into fonts.css only inside its comment, also when the page puts */ in it", { skip: noBrowser }, async () => {
