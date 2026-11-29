@@ -566,13 +566,18 @@ test("a browser that is closed or stopped takes its helpers with it, and its pro
 // Chrome's helpers do, in a command line rewritten with its arguments apart
 // by spaces. A handler already running can be named instead of a new one.
 // The browser answers on its pipe at once, and neither of the others holds
-// the pipe, as Chrome's helpers and handler do not.
+// the pipe, as Chrome's helpers and handler do not. The handler, a Node.js
+// started through a link named as Chrome's handler is, gives itself the name
+// /proc shows for that link, the first 15 characters of its file's name, as
+// Node.js 24 names its main thread MainThread, where Chrome's own handler
+// keeps the name of its program.
+const NAMED_AFTER_LINK = 'require("fs").writeFileSync("/proc/self/comm", require("path").basename(process.argv0).slice(0, 15)); setTimeout(() => {}, 30000)';
 const WITH_CRASH_HANDLER = `#!/bin/sh
 for arg in "$@"; do
   case "$arg" in --user-data-dir=*) profile="\${arg#--user-data-dir=}" ;; esac
 done
 if [ -z "$HANDLER_GIVEN" ]; then
-  ( "$HANDLER_BIN" -e 'setTimeout(() => {}, 30000)' 3>&- 4>&- & echo $! > "$HANDLER_PID" )
+  ( "$HANDLER_BIN" -e '${NAMED_AFTER_LINK}' 3>&- 4>&- & echo $! > "$HANDLER_PID" )
 else
   echo "$HANDLER_GIVEN" > "$HANDLER_PID"
 fi
@@ -629,7 +634,7 @@ test("a browser's crash handler goes with it, also once its helpers have ended, 
   }
   // A process that is no crash handler, or one that ran before the browser,
   // as the user's own browser's handler does, is not the browser's to end.
-  const before = spawn(handlerBin, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" });
+  const before = spawn(handlerBin, ["-e", NAMED_AFTER_LINK], { stdio: "ignore" });
   started.push(before.pid);
   await new Promise((resolve) => setTimeout(resolve, 100));
   for (const [bin, given] of [
