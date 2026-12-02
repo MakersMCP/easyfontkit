@@ -262,8 +262,14 @@ test("a browser the system's loader cannot start, as its loader is missing, gets
   const cases = [];
   if (loader) cases.push([{ PATH, CHROME_PATH: at("noloader", "chrome") }, `chrome did not start: CHROME_PATH is ${at("noloader", "chrome")}, which could not be started: an interpreter or a loader it needs is not there. ${POINT}`]);
   // glibc's loader names a library that is not there and exits with 127.
+  // Its line holds the path of the temp folder, and the kit quotes a line
+  // longer than 200 characters by its first 120 and its last 80, so with a
+  // TMPDIR of more than about 40 characters the line is expected cut so.
   if (library) {
-    const said = (file) => `${esc(file)}: error while loading shared libraries: ${esc(library)}: cannot open shared object file: No such file or directory`;
+    const said = (file) => {
+      const line = Array.from(`${file}: error while loading shared libraries: ${library}: cannot open shared object file: No such file or directory`);
+      return esc((line.length > 200 ? [...line.slice(0, 120), "...", ...line.slice(-80)] : line).join(""));
+    };
     cases.push(
       [{ PATH, CHROME_PATH: at("nolib", "chrome") }, quit(named(at("nolib", "chrome")), said(at("nolib", "chrome")), "exited with 127")],
       [{ PATH: `${at("nolib")}:${PATH}`, CHROME_PATH: "chrome" }, quit(`chrome did not start: CHROME_PATH is chrome, found on your PATH at ${at("nolib", "chrome")}, which ended before it answered: `, said(at("nolib", "chrome")), "exited with 127")],

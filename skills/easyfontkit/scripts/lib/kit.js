@@ -25,13 +25,16 @@ const os = require("os");
 const path = require("path");
 const { launch, killBrowsers, openPage, stoppedAnswering, handedOut, STAND_INS } = require("./chrome");
 const { SHORT } = require("./program");
-const { scanPage } = require("./scan");
+const { scanPage, SCREENS } = require("./scan");
 const { UNREAD } = require("./limits");
 const { buildFamilies, parseStack } = require("./families");
 const { SOURCE_NAMES } = require("./license");
 const { indexed, styleWords, words } = require("./match");
 const { setTimeLimit, sleep } = require("./time");
 const version = require("./version");
+
+// Text in the order of its code units, the same on every machine.
+const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
 // The errors that say a process or the system has as many files open as it
 // may, which reading or writing a kit's folder can meet too.
@@ -441,12 +444,12 @@ function makePart(dir) {
 // file's size and time, and a folder's names.
 function idOf(file) {
   const stat = fs.lstatSync(file);
-  return stat.isDirectory() ? { names: fs.readdirSync(file).sort() } : { size: stat.size, mtimeMs: stat.mtimeMs };
+  return stat.isDirectory() ? { names: fs.readdirSync(file).sort(byText) } : { size: stat.size, mtimeMs: stat.mtimeMs };
 }
 function isSame(file, id) {
   const stat = entry(file);
   if (!stat || !id) return false;
-  if (id.names) return stat.isDirectory() && JSON.stringify(namesIn(file).sort()) === JSON.stringify(id.names);
+  if (id.names) return stat.isDirectory() && JSON.stringify(namesIn(file).sort(byText)) === JSON.stringify(id.names);
   return !stat.isDirectory() && stat.size === id.size && stat.mtimeMs === id.mtimeMs;
 }
 
@@ -706,34 +709,60 @@ async function saveKit(dir, write) {
   unlock();
 }
 
-const slug = (text) =>
+// The Latin letters that have no decomposition, which NFKD leaves as they
+// are, are written as their usual ASCII letters. They were dropped with the
+// letters of other scripts: Weiß Antiqua gave wei-antiqua-700.ttf and
+// Kırmızı Sans k-rm-z-sans-700.ttf. Capitals are in lower case by then, ẞ
+// as ß, and one of these letters with a mark has lost the mark, ǿ as ø.
+const LATIN = { ß: "ss", ı: "i", ł: "l", ø: "o", æ: "ae", œ: "oe", đ: "d", ð: "d", þ: "th", ħ: "h", ŋ: "ng" };
+
+// A text in plain ASCII, in lower case, its words joined by hyphens: empty
+// for one with no ASCII letter or digit left, as a name written wholly in
+// Thai, Devanagari or Han.
+const ascii = (text) =>
   String(text || "")
     .normalize("NFKD")
     .replace(/\p{M}/gu, "")
     .toLowerCase()
+    .replace(/[ßıłøæœđðþħŋ]/g, (letter) => LATIN[letter])
     .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "") || "font";
+    .replace(/^-+|-+$/g, "");
+
+const slug = (text) => ascii(text) || "font";
 
 const weightText = ({ min, max }) => (min === max ? String(min) : `${min} ${max}`);
 
-// A slug of plain ASCII cut to a length that leaves a file name well under
-// the 255 bytes a disk allows: a font can give itself a name of any length.
-const shortSlug = (text, most) => slug(text).slice(0, most).replace(/-+$/, "");
+// Plain ASCII cut to a length that leaves a file name well under the 255
+// bytes a disk allows: a font can give itself a name of any length. A slug
+// is "font" where nothing is left.
+const shortAscii = (text, most) => ascii(text).slice(0, most).replace(/-+$/, "");
+const shortSlug = (text, most) => shortAscii(text, most) || "font";
 
 // files/<family>-<weight or "variable">[-<style>][-italic].<format>, the
 // style when it is more than a weight ("grid" in Geist Pixel Grid), and
 // numbered when two files would still share a name (the latin and
 // latin-ext parts of one weight, or two families with the same first 80
 // characters) or a name a file of the user's has in the kit's files folder
-// (own).
+// (own). A family whose name has no ASCII letter or digit left is "font"; a
+// style with none is left out, where it gave a second "font", as
+// font-700-font.ttf for a style written in Han.
 function saveFiles(families, dir, own = []) {
   const taken = new Set(own.map((name) => name.toLowerCase()));
   fs.mkdirSync(path.join(dir, "files"));
   for (const family of families) {
+    // The words of the family's name, composed, as the words of a file's
+    // style are: a file's own names are read composed (readable in sfnt.js),
+    // and a name the page's CSS gives stays as the page wrote it. 0.1.6
+    // compared the words in lower case but otherwise as written, so a style
+    // word the file wrote composed and the CSS name decomposed went into the
+    // file's name a second time: acme-italico-400-italico.ttf for the style
+    // Itálico under the CSS name Acme Itálico.
+    const named = new Set(words(family.name.normalize("NFC")).map((part) => part.toLowerCase()));
     for (const file of family.files) {
       // A variable file's style is only its default instance.
-      const style = file.variable ? [] : styleWords(file.style).filter((word) => !words(family.name).some((part) => part.toLowerCase() === word.toLowerCase()));
-      const stem = `${shortSlug(family.name, 80)}-${file.variable ? "variable" : file.weight.min}${style.length ? `-${shortSlug(style.join(" "), 40)}` : ""}${file.italic ? "-italic" : ""}`;
+      const style = file.variable ? [] : styleWords(file.style).filter((word) => !named.has(word.normalize("NFC").toLowerCase()));
+      const styled = style.length ? shortAscii(style.join(" "), 40) : "";
+      const stem = `${shortSlug(family.name, 80)}-${file.variable ? "variable" : file.weight.min}${styled ? `-${styled}` : ""}${file.italic ? "-italic" : ""}`;
       let name = `${stem}.${file.format}`;
       for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${stem}-${n}.${file.format}`;
       taken.add(name.toLowerCase());
@@ -930,7 +959,14 @@ function writeMarkdown(kit, families, dir) {
       lines.push(`- CSS: \`${family.stack}\``);
       if (family.drawnWith) lines.push(`- Drawn here with ${family.drawnWith}; each visitor gets their own system's font`);
     } else {
-      if (family.cssNames.length && !family.cssNames.every((name) => name === family.name)) lines.push(`- CSS name: ${family.cssNames.join(", ")}`);
+      // A CSS name is the family's name when the two are one text composed:
+      // a file's own name is read composed, and the page's CSS may write the
+      // same name decomposed. 0.1.6, which read no name written decomposed,
+      // wrote a CSS name line that looked like the family's name where the
+      // file wrote the name composed. A family named by a CSS name has that
+      // name as the page wrote it, so the family's name is composed here too.
+      const one = family.name.normalize("NFC");
+      if (family.cssNames.length && !family.cssNames.every((name) => name.normalize("NFC") === one)) lines.push(`- CSS name: ${family.cssNames.join(", ")}`);
       const service = SOURCE_NAMES[family.source];
       lines.push(`- Served from: ${service && family.host ? `${service} (${family.host})` : family.host || service || "unknown"}`);
       if (family.license.maker) lines.push(`- Maker: ${family.license.maker}`);
@@ -1075,12 +1111,14 @@ function notOpened(asked, { failed: { url, error, noAnswer }, first }, { sandbox
 // snap or a Flatpak, which may not take them; on macOS and Windows the
 // browser hands those to the system, which can open them with a program of
 // its own (opened), and they are named before the others, so a note says
-// that the system may have opened one. Else the first three are named. An
-// address tried in more than one way is noted by the way that went
-// furthest: one the browser began to go to (started), as a frame's first
-// address, reached it, also when the guard cancelled a move of the page's
-// to the same address. The rest are counted as at least so many when the
-// page tried more addresses than a run keeps (more).
+// that the system may have opened one. Among those and among the others the
+// addresses go by their text, and the first three are named: several
+// sessions of the browser tell of what a page tried, in an order a busy
+// machine can change. An address tried in more than one way is noted by
+// the way that went furthest: one the browser began to go to (started), as
+// a frame's first address, reached it, also when the guard cancelled a
+// move of the page's to the same address. The rest are counted as at least
+// so many when the page tried more addresses than a run keeps (more).
 function triedNotes(tried = [], { sandboxed = false, more = false } = {}) {
   const rank = { asked: 0, cancelled: 1, window: 2, started: 3 };
   const byAddress = new Map();
@@ -1089,7 +1127,7 @@ function triedNotes(tried = [], { sandboxed = false, more = false } = {}) {
     if (!known || rank[one.how] > rank[known.how]) byAddress.set(one.url, one);
   }
   const opened = ({ how }) => (!STAND_INS || sandboxed) && how !== "cancelled" && how !== "window";
-  const list = [...byAddress.values()].sort((a, b) => opened(b) - opened(a));
+  const list = [...byAddress.values()].sort((a, b) => opened(b) - opened(a) || byText(a.url, b.url));
   const notes = list.slice(0, 3).map(({ url, how }) => {
     if (!opened({ how })) return `The page tried to open ${url}, which is not a web address: it was not opened.`;
     if (sandboxed) return `The page tried to open ${url}, which is not a web address, in a way easyfontkit may not stop in a browser installed as a snap or a Flatpak, so the system may have opened it with a program of its own, such as the mail program.`;
@@ -1101,24 +1139,37 @@ function triedNotes(tried = [], { sandboxed = false, more = false } = {}) {
 }
 
 // How a note opens on a font file: by its address, or a font given as a
-// data: address by its label, "A font the page gave as a data: address
-// (font/woff2, 3 KB)".
+// data: address, or made as a blob: address, by its label, "A font the page
+// gave as a data: address (font/woff2, 3 KB)".
 const opening = (label) => String(label).replace(/^a font /, "A font ");
 
 // The notes on the font files a run did not read (scan.unread), as the
 // page's had come to more than a run keeps of them, a file to more than it
 // reads of one, or the browser no longer held them: for each of those, the
-// first of them and how many there were.
+// first of them by address, or key, as text, and how many there were. Which
+// one a note names does not follow the order the files came in. A label
+// follows from its address or key (scan.js readFiles), so the label only
+// makes the order total.
 function unreadNotes(unread = []) {
   const notes = [];
   for (const why of Object.keys(UNREAD)) {
     const these = unread.filter((one) => one.why === why);
     if (!these.length) continue;
-    const [first] = these;
+    const [first] = [...these].sort((a, b) => byText(a.url, b.url) || byText(a.label, b.label));
     if (these.length > 1) notes.push(`${these.length} font files, the first of them ${first.label}, were not read, as ${UNREAD[why][1]}.`);
-    else notes.push(`${first.url.startsWith("data:") ? opening(first.label) : `The font file ${first.label}`} was not read, as ${UNREAD[why][0]}.`);
+    else notes.push(`${/^(data|blob):/.test(first.url) ? opening(first.label) : `The font file ${first.label}`} was not read, as ${UNREAD[why][0]}.`);
   }
   return notes;
+}
+
+// The notes on the font files that came and were not usable (scan.skipped),
+// by address, or key, and then by label and reason as text, as readFiles
+// gives them: in whatever order the list stands, the notes are the same. A
+// label follows from its address or key, so the label only makes the order
+// total; an address can come with two reasons, as two answers of it can.
+function skippedNotes(skipped = []) {
+  const ordered = [...skipped].sort((a, b) => byText(a.url, b.url) || byText(a.label, b.label) || byText(a.reason, b.reason));
+  return ordered.map((one) => `${opening(one.label || one.url)} was not a usable font file: ${one.reason}.`);
 }
 
 // A page that moved itself on to about:blank shows nothing, and the font
@@ -1130,10 +1181,92 @@ function wentBlank(asked, { pageUrl, first, left }) {
 // A page that did not draw, so that it could not be scrolled: mostly one
 // that waits for a style sheet that does not come, which holds back the
 // fonts it asks for too. Read as it stands, it would give the browser's
-// default fonts.
-function stalledPage(asked, { pageUrl, first, stalled: { sheet } }) {
+// default fonts. And a page that lost one of its style sheets while it was
+// read, its connection closed under it with one of the errors such a close
+// gives (error, see scan.js scanPage): read without that sheet, the page
+// may not draw the fonts it asks for, while other sheets of the page can
+// still give some.
+function stalledPage(asked, { pageUrl, first, stalled: { sheet, error } }) {
+  if (error) return `${where(asked, pageUrl, first)} lost its style sheet ${sheet} while it was read (${error}), so no kit was made: read without it, the page may not draw the fonts it asks for. Try again, or check the page in a normal browser.`;
   const what = sheet ? `stayed blank: it waits for its style sheet ${sheet}, which did not come` : "stopped answering the browser while it was read";
   return `${where(asked, pageUrl, first)} ${what}, so no kit was made. Try again later, or check the page in a normal browser.`;
+}
+
+// The notes on the style sheets of the page that did not load while it was
+// read, lost with an error that leaves a kit or still on their way when the
+// read ended, with no error then (scan.lost, see scan.js lostSheets): the
+// page read was drawn without them, so fonts they ask for may be missing
+// from the kit, as a font file that did not load is missing. Each sheet
+// once, with the least of its errors, by address as text whatever order the
+// list stands in, three named and the rest counted.
+function lostNotes(lost = []) {
+  const bySheet = new Map();
+  const ordered = [...lost].sort((a, b) => byText(a.sheet, b.sheet) || byText(a.error, b.error) || byText(a.blocked || "", b.blocked || ""));
+  for (const one of ordered) if (!bySheet.has(one.sheet)) bySheet.set(one.sheet, one);
+  const sheets = [...bySheet.values()];
+  const notes = sheets.slice(0, 3).map(({ sheet, error, blocked }) => {
+    const why = [error, blocked ? `blocked: ${blocked}` : ""].filter(Boolean).join(", ");
+    return `The style sheet ${sheet} did not load while the page was read${why ? ` (${why})` : ""}: fonts it asks for may be missing from the kit.`;
+  });
+  const others = sheets.length - 3;
+  if (others > 0) notes.push(`${others} more of the page's style sheets did not load while it was read.`);
+  return notes;
+}
+
+// The notes on the scripts of the page, and the data its scripts asked for,
+// that the browser lost as their connections were closed under it
+// (scan.scripts, see scan.js lostScripts): what such a script builds was not
+// on the page as it was read, so the fonts it uses may be missing from the
+// kit, and another run may get them. The kit is made all the same: a page
+// can lose a script it does not need, as a tracker's. Each address once,
+// with the least of its errors, by address as text whatever order the list
+// stands in, three named and the rest counted.
+function scriptNotes(lost = []) {
+  const byAddress = new Map();
+  const ordered = [...lost].sort((a, b) => byText(a.url, b.url) || byText(a.error, b.error) || byText(a.kind, b.kind));
+  for (const one of ordered) if (!byAddress.has(one.url)) byAddress.set(one.url, one);
+  const all = [...byAddress.values()];
+  const notes = all.slice(0, 3).map(({ url, kind, error }) =>
+    kind === "script"
+      ? `The script ${url} did not load while the page was read (${error}): fonts of what it puts on the page may be missing from the kit. Run easyfontkit again.`
+      : `The data ${url} that a script of the page asked for did not load while the page was read (${error}): fonts of what the script makes of it may be missing from the kit. Run easyfontkit again.`,
+  );
+  const others = all.length - 3;
+  if (others > 0) notes.push(`${others} more of the page's scripts and data did not load while it was read.`);
+  return notes;
+}
+
+// A page that showed no text and loaded no fonts after it lost a script, or
+// data its script asked for, as their connections were closed under it: the
+// least such address by text is named, as the page may show text with it.
+function lostAll(asked, { pageUrl, first, scripts: [{ url, kind, error }] }) {
+  const what = kind === "script" ? `its script ${url}` : `the data ${url} its script asked for`;
+  return `${where(asked, pageUrl, first)} lost ${what} while it was read (${error}), so no kit was made: read without it, the page showed no text and loaded no fonts. Try again, or check the page in a normal browser.`;
+}
+
+// A count of pixels written with commas between groups of three digits, as
+// 18,164.
+const pixels = (count) => String(Math.round(count)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+
+// The note on a page the walk left with content below it (scan.walked, see
+// scan.js walk), for lack of time, at the most screens it scrolls, or where
+// the page stopped moving, as when its script stops it on the way down:
+// fonts used only further down may be missing from the kit. Where the walk
+// ended in an element of the page that scrolls inside it, the note names
+// that element by what tells it (walked.element) and gives its figures. A
+// page whose window did not move and says the wheel cannot move it gets
+// none, as a visitor cannot scroll it either.
+function walkNotes(walked) {
+  if (!walked || !walked.stopped) return [];
+  const { stopped, down, height, element } = walked;
+  if (element) {
+    if (stopped === "time") return [`The run's time ran short before the element ${element}, which scrolls inside the page, was scrolled to its end (read down to ${pixels(down)} of its ${pixels(height)} pixels): fonts used only further down in it may be missing from the kit. Give it more time with --timeout.`];
+    if (stopped === "wheel") return [`The element ${element}, which scrolls inside the page, stopped moving before its end (read down to ${pixels(down)} of its ${pixels(height)} pixels), as when the page's script stops it on the way down: fonts used only further down in it may be missing from the kit.`];
+    return [`The run scrolls at most ${SCREENS} screens, of the page and of the elements that scroll inside it, which took it ${pixels(down)} of the ${pixels(height)} pixels of the element ${element} down: fonts used only further down in it may be missing from the kit.`];
+  }
+  if (stopped === "time") return [`The run's time ran short before the page was scrolled to its end (read down to ${pixels(down)} of ${pixels(height)} pixels): fonts used only further down may be missing from the kit. Give it more time with --timeout.`];
+  if (stopped === "wheel") return [`The page stopped scrolling before its end (read down to ${pixels(down)} of ${pixels(height)} pixels), as when its script stops it on the way down: fonts used only further down may be missing from the kit.`];
+  return [`The run scrolls at most ${SCREENS} screens, which took it ${pixels(down)} of the page's ${pixels(height)} pixels down: fonts used only further down may be missing from the kit.`];
 }
 
 // A page whose process crashed while it was read, as one can that runs out
@@ -1221,6 +1354,7 @@ async function makeFontKit(rawUrl, { dir, files = true, timeLimit = 120_000, log
       throw new Error(`The run's time ran out before the text of ${scan.pageUrl} could be read, so no kit was made. The machine or the site may be slow; try again, or give it more time with --timeout.`);
     }
     if (!Object.keys(scan.roles).length && !scan.files.length) {
+      if (scan.scripts && scan.scripts.length) throw new Error(lostAll(url, scan));
       throw new Error(`${scan.pageUrl} showed no text and loaded no fonts, so nothing was read. The site may turn away headless browsers; check the page in a normal browser.`);
     }
     log("Reading the font files");
@@ -1229,9 +1363,12 @@ async function makeFontKit(rawUrl, { dir, files = true, timeLimit = 120_000, log
     await saveKit(target, (part, own) => {
       if (files) saveFiles(built.families, part, own);
       const notes = [...built.notes];
-      for (const skipped of scan.skipped) notes.push(`${opening(skipped.label || skipped.url)} was not a usable font file: ${skipped.reason}.`);
+      notes.push(...skippedNotes(scan.skipped));
       notes.push(...unreadNotes(scan.unread));
+      notes.push(...lostNotes(scan.lost));
+      notes.push(...scriptNotes(scan.scripts));
       notes.push(...triedNotes(scan.tried, { sandboxed, more: scan.triedMore }));
+      notes.push(...walkNotes(scan.walked));
       if (scan.cut.length) notes.push(`The run's time ran out before the ${list(scan.cut.map((role) => ROLE_WORDS[role]))} could be read: give it more time with --timeout.`);
       if (!files) notes.push("Run with --no-files: the font files were read but not saved.");
       kit = {
@@ -1267,4 +1404,4 @@ function stopRuns() {
   return stopped;
 }
 
-module.exports = { makeFontKit, normalizeUrl, prepareDir, earlierKit, saveKit, stopRuns, slug, triedNotes, unreadNotes };
+module.exports = { makeFontKit, normalizeUrl, prepareDir, earlierKit, saveKit, stopRuns, slug, triedNotes, unreadNotes, skippedNotes, lostNotes, scriptNotes, walkNotes };

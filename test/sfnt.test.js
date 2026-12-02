@@ -2,7 +2,7 @@
 
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { describeFont, glyphsOf } = require("../skills/easyfontkit/scripts/lib/sfnt");
+const { describeFont, glyphsOf, readable } = require("../skills/easyfontkit/scripts/lib/sfnt");
 const zlib = require("node:zlib");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
@@ -59,6 +59,163 @@ test("a name a font hides on purpose is no name", () => {
   assert.equal(font.postscriptName, "");
   assert.equal(font.hiddenNames, true);
   assert.equal(font.manufacturer, "Acme Type");
+});
+
+// Thai and Devanagari write vowels as marks after a letter, and a name table
+// can write a name decomposed, as Café with U+0301 after the e. In 0.1.6
+// such a name was no name, as its pattern took no mark, and its file was
+// named from the CSS. It is read now, and written composed (NFC) as soon as
+// it is read, as the same name written composed is; read as written, Café
+// written decomposed would stay decomposed in the kit.
+test("a name with marks after its first character, as one in Thai or Devanagari or one written decomposed, is a name, written composed, and one that starts with a mark is not", () => {
+  const decomposed = (text) => text.normalize("NFD");
+  for (const name of ["กิน", "ฟอนต์ไทย", "मुक्त", "हिन्दी", decomposed("Caf\u00e9"), decomposed("Ελληνικά"), decomposed("ᾨδή")]) {
+    const font = describeFont(interAs({ names: { 1: name, 2: decomposed("It\u00e1lico"), 6: "Acme-Regular" } }));
+    assert.equal(font.family, name.normalize("NFC"), `${name} is read and written composed`);
+    assert.equal(font.style, "It\u00e1lico", `the style of ${name} is read and written composed`);
+    assert.equal(font.hiddenNames, false, `${name} is no name hidden`);
+  }
+  assert.equal(describeFont(interAs({ names: { 1: decomposed("Caf\u00e9") } })).family, "Caf\u00e9");
+  for (const name of ["\u0301Acme", `${decomposed("Caf\u00e9")}\u0007`, `${decomposed("Caf\u00e9")}\u007f`]) {
+    const font = describeFont(interAs({ names: { 1: name, 8: "Acme Type" } }));
+    assert.equal(font.family, "", `${JSON.stringify(name)} is no name`);
+    assert.equal(font.hiddenNames, true);
+  }
+});
+
+// Persian, Sinhala and the scripts of India spell words with the zero width
+// non-joiner U+200C and the zero width joiner U+200D. In 0.1.6 a name with
+// either was no name, as its pattern took no format character, and its file
+// was named from the CSS: files named ایران‌سنس and دست‌نویس under one CSS
+// name were one family. Another format character still makes no name, as
+// U+202E, which turns the text after it around, or the zero width space
+// U+200B, and neither of the two starts a name.
+test("a name spelled with the zero width non-joiner or joiner, as one in Persian or Sinhala, is a name, and one with another format character, or that starts with one of the two, is not", () => {
+  for (const name of ["ایران\u200cسنس", "دست\u200cنویس", "ශ්\u200dරී", "क्\u200dष", "क्\u200cष"]) {
+    const font = describeFont(interAs({ names: { 1: name, 6: "Acme-Regular" } }));
+    assert.equal(font.family, name, `${JSON.stringify(name)} is read`);
+    assert.equal(font.hiddenNames, false);
+  }
+  for (const name of ["Acme\u202e Sans", "Acme\u200b Sans", "Acme \u2066Sans\u2069", "\u200cAcme", "\u200dAcme"]) {
+    const font = describeFont(interAs({ names: { 1: name, 8: "Acme Type" } }));
+    assert.equal(font.family, "", `${JSON.stringify(name)} is no name`);
+    assert.equal(font.hiddenNames, true);
+  }
+});
+
+// A font gives its family name in name ID 16 and, for older software, in
+// ID 1, and its style in ID 17 and in ID 2. Where the ID 16 or 17 name has a
+// mark or the zero width non-joiner after its first character and the ID 1
+// or 2 name has none, 0.1.6 took the ID 16 or 17 name for no name and read
+// the ID 1 or 2 name in its place: a file with ID 16 กิน and ID 1 Kin Light
+// was named Kin, and one with ID 17 Itálico written decomposed and ID 2
+// Italic had the style Italic. The ID 16 and 17 names are read now.
+test("a family or style name in name ID 16 or 17 with a mark or the zero width non-joiner after its first character is read before the ID 1 or 2 name, where 0.1.6 read the ID 1 or 2 name", () => {
+  const persian = ["ایران", "سنس"].join(String.fromCodePoint(0x200c));
+  for (const [names, family, style] of [
+    [{ 1: "Kin Light", 2: "Regular", 16: "กิน", 17: "Light" }, "กิน", "Light"],
+    [{ 1: "Acme", 2: "Italic", 17: "Itálico".normalize("NFD") }, "Acme", "Itálico"],
+    [{ 1: "Acme", 2: "Bold", 17: "ตัวหนา" }, "Acme", "ตัวหนา"],
+    [{ 1: "Iran Sans", 2: "Regular", 16: persian }, persian, "Regular"],
+  ]) {
+    const font = describeFont(interAs({ names: { ...names, 6: "Acme-Regular" } }));
+    assert.equal(font.family, family, JSON.stringify(names));
+    assert.equal(font.style, style, JSON.stringify(names));
+  }
+});
+
+// One font name written composed or decomposed is read by readable() as one
+// text, the composed one; written in capitals or in small letters it is read
+// as a name too; and every one of these spellings has one key. The names are
+// drawn from a fixed seed out of the scripts the catalog
+// and the tests of the key use: Latin with accents, Greek with its accents,
+// breathings and iota subscript, Cyrillic, Thai, Devanagari, Bengali, Tamil,
+// Arabic with its vowel marks, Persian with U+200C, Sinhala with U+200D,
+// Hebrew with its points, Han, kana and Hangul, and the digits 0 to 9, some
+// with the iota subscript and an accent after them, as the key's tests write
+// "Acme1" with U+0345 and U+0301. Without each part of the rule some of them
+// fail: read as written, a name written decomposed would be another text
+// than the same name written composed; a name with U+200C or U+200D would be
+// no name; and with the marks after a digit kept, "Acme1" with U+0345 and
+// U+0301 would have a key apart from its capitals. Every 30th name is also
+// read from a font file, in its decomposed spelling as the family and its
+// capitals as the style.
+test("a font's own name written composed or decomposed is read as one composed text, in capitals or in small letters as a name too, and all its spellings have one key, for 3000 names drawn from a fixed seed in the scripts of the catalog and of the key's tests", () => {
+  const { key, words } = require("../skills/easyfontkit/scripts/lib/match");
+  const k = (name) => key(words(name));
+  let seed = 20261201;
+  const pick = (list) => {
+    seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+    return list[(seed >>> 16) % list.length];
+  };
+  const some = (min, max) => min + pick(Array.from({ length: max - min + 1 }, (_, at) => at));
+  const of = (text) => [...text];
+  // A word of a script: a first letter, then letters, each with a mark after
+  // it one time in three.
+  const script = (first, letters, marks = [""]) => () => {
+    const marked = (letter) => letter + (pick([0, 1, 2]) === 0 ? pick(marks) : "");
+    return marked(pick(first)) + Array.from({ length: some(0, 5) }, () => marked(pick(letters))).join("");
+  };
+  const latin = of("abcdefghijklmnopqrstuvwxyzáàâäãåçéèêëíìîïñóòôöõøúùûüýÿćčďěłńňőřśšťůűźżžßıæœðþạảấầẩẫậếềểễệ");
+  const latinCapitals = of("ABCDEFGHIJKLMNOPQRSTUVWXYZÁÀÂÄÃÅÇÉÈÊËÍÌÎÏÑÓÒÔÖÕØÚÙÛÜÝĆČĎĚŁŃŇŐŘŚŠŤŮŰŹŻŽẞİÆŒÐÞǅ");
+  const greek = of("αβγδεζηθικλμνξοπρστυφχψωςάέήίόύώϊϋΐΰἀἁἐἑἠἡἰἱὀὁὐὑὠὡᾶῆῖῦῶὰὲὴὶὸὺὼᾳῃῳᾴῄῴᾷῇῷᾀᾁᾐᾑᾠᾡ");
+  const greekCapitals = of("ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩΆΈΉΊΌΎΏἈἘἨἸὈὙὨᾼῌῼᾈᾘᾨ");
+  const cyrillic = of("абвгдеёжзийклмнопрстуфхцчшщъыьэюяіїєґўђћџљњѕјѓќᲀᲂ");
+  const cyrillicCapitals = of("АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯІЇЄҐЎЂЋЏЉЊЅЈЃЌ");
+  const thai = of("กขคงจฉชซญดตถทนบปผพฟภมยรลวศษสหอฮ");
+  const devanagari = [...of("कखगघचछजझटठडढणतथदधनपफबभमयरलवशषसह"), ..."\u0958\u0959\u095a\u095b\u095c\u095d\u095e\u095f"];
+  const bengali = [...of("কখগঘঙচছজঝঞটঠডঢণতথদধনপফবভমযরলশষসহ"), ..."\u09dc\u09dd\u09df"];
+  const tamil = of("கஙசஞடணதநபமயரலவழளறன");
+  const arabic = of("ابتثجحخدذرزسشصضطظعغفقكلمنهوي\u0622\u0623\u0625\u0624\u0626");
+  const persian = of("ابپتثجچحخدذرزژسشصضطظعغفقکگلمنوهی");
+  const sinhala = of("කගචජටඩතදපබමයරලවසහ");
+  const hebrew = [...of("אבגדהוזחטיכלמנסעפצקרשתךםןףץ"), ..."\ufb2a\ufb2b\ufb31\ufb3b\ufb44"];
+  const SCRIPTS = [
+    script([...latinCapitals, ...latin], latin, ["\u0301", "\u0300", "\u0308", "\u0303", "\u0323", "\u0301\u0323", "\u030c", "\u0345\u0301"]),
+    script([...greekCapitals, ...greek], greek),
+    script([...cyrillicCapitals, ...cyrillic], cyrillic, ["\u0301"]),
+    script([...thai, ...of("เแโใไ")], [...thai, ...of("ะาำ")], of("ิีึืุู็่้๊๋์ั")),
+    script([...of("अआइईउऊएऐओऔ"), ...devanagari], devanagari, ["ा", "ि", "ी", "ु", "ू", "े", "ै", "ो", "ौ", "ं", "्", "्\u200d", "्\u200c", "\u093c"]),
+    script([...of("অআইঈউঊএঐওঔ"), ...bengali], bengali, ["া", "ি", "ী", "ু", "ূ", "ে", "ৈ", "\u09cb", "\u09cc", "ং", "্"]),
+    script([...of("அஆஇஈஉஊஎஏஐஒஓஔ"), ...tamil], tamil, ["ா", "ி", "ீ", "ு", "ூ", "ெ", "ே", "ை", "\u0bca", "\u0bcb", "\u0bcc", "்"]),
+    script(arabic, arabic, ["\u064e", "\u064f", "\u0650", "\u0651", "\u0652", "\u0651\u064e"]),
+    () => script(persian, persian)() + (pick([0, 1]) ? `\u200c${script(persian, persian)()}` : ""),
+    script(sinhala, sinhala, ["ා", "ි", "ී", "ු", "ූ", "ෙ", "\u0ddc", "්", "්\u200dර", "්\u200dය"]),
+    script(hebrew, hebrew, ["\u05b0", "\u05b4", "\u05b5", "\u05b6", "\u05b7", "\u05b8", "\u05b9", "\u05bb", "\u05bc", "\u05c1", "\u05c2", "\u05bc\u05b8"]),
+    script(of("思源黑体宋明朝游中文字型楷書\uf900\uf901\uf902"), of("思源黑体宋明朝游中文字型楷書\uf900\uf901\uf902")),
+    script(of("かきくけこさしすせそたがぎぐアイウエオカキクガギ"), [...of("かきくけこさしすせそたがぎぐアイウエオカキクガギ"), "か\u3099", "カ\u3099"]),
+    script(of("한글고딕명조바탕돋움굴림나눔"), of("한글고딕명조바탕돋움굴림나눔")),
+  ];
+  // Digits, with the iota subscript and an accent after them one time in two.
+  const digits = () => Array.from({ length: some(1, 2) }, () => pick(of("0123456789"))).join("") + (pick([0, 1]) ? `\u0345${pick(["\u0301", "\u0300", "\u0342", "\u0308"])}` : "");
+  const name = () => {
+    const parts = Array.from({ length: some(1, 3) }, () => pick(SCRIPTS)());
+    const digitsAt = pick([0, 1, 2]);
+    if (digitsAt === 1) parts.push(digits());
+    if (digitsAt === 2) parts[parts.length - 1] += digits();
+    return parts.join(pick([" ", " ", "", "-"]));
+  };
+  const apart = [];
+  const seen = { decomposed: 0, joined: 0, iotaAfterDigit: 0 };
+  for (let at = 0; at < 3000; at++) {
+    const written = name();
+    const capitals = written.toUpperCase();
+    const spellings = [written, capitals, written.toLowerCase()].flatMap((text) => [text, text.normalize("NFC"), text.normalize("NFD")]);
+    const read = spellings.map(readable);
+    const keys = new Set(read.map(k));
+    const misread = spellings.filter((text, i) => read[i] !== text.normalize("NFC"));
+    if (misread.length || keys.size !== 1) apart.push(`${JSON.stringify(written)}: misread ${JSON.stringify(misread)}, keys ${JSON.stringify([...keys])}`);
+    if (at % 30 === 0) {
+      const font = describeFont(interAs({ names: { 1: written.normalize("NFD"), 2: capitals.normalize("NFD"), 6: "Acme-Regular" } }));
+      if (font.family !== written.normalize("NFC") || font.style !== capitals.normalize("NFC")) apart.push(`${JSON.stringify(written)}: read from a file as ${JSON.stringify(font.family)} and ${JSON.stringify(font.style)}`);
+    }
+    if (written.normalize("NFC") !== written.normalize("NFD")) seen.decomposed++;
+    if (/[\u200c\u200d]/u.test(written)) seen.joined++;
+    if (/[0-9]\u0345/u.test(written)) seen.iotaAfterDigit++;
+  }
+  assert.deepEqual(apart.slice(0, 5), [], `${apart.length} of 3000 names`);
+  // The draw holds each part of the rule many times over.
+  assert.ok(seen.decomposed > 1000 && seen.joined > 100 && seen.iotaAfterDigit > 100, JSON.stringify(seen));
 });
 
 test("refuses what is not a font", () => {

@@ -196,7 +196,32 @@ function readNames(table, all) {
 }
 
 // A name a font hides on purpose (".\x7f", control characters) is no name.
-const readable = (text) => (text && /^[\p{L}\p{N}][\p{L}\p{N}\p{P}\p{Zs}+&'’-]*$/u.test(text) ? text : "");
+// A mark after the first character is part of a name: Thai and Devanagari
+// write vowels as marks (กิน, हिन्दी), and a name table can write a name
+// decomposed, as Café with U+0301 after the e. 0.1.6's pattern took no
+// mark, so such a name was no name there and its file was named from the
+// CSS: a file named ᾨδή written decomposed was a family apart from one
+// named ὨΙΔΉ, though the two have one key, and files named กิน and กัน under
+// one CSS name were one family. The zero width non-joiner and joiner,
+// U+200C and U+200D, are part of a name too: Persian, Sinhala and the
+// scripts of India spell words with them (ایران‌سنس, ශ්‍රී). 0.1.6's pattern
+// took neither, so files named ایران‌سنس and دست‌نویس under one CSS name were
+// one family named from the CSS. Every other format character, as U+202E,
+// which turns the text after it around, still makes no name.
+// A name is written composed (NFC) as soon as it is read, so a name a file
+// writes decomposed is one text with the same name written composed. 0.1.6
+// read no name with a mark, so it named the file that writes Café
+// decomposed from the CSS, and the family of two files under one CSS name,
+// one naming itself Café composed and one decomposed, took the name of the
+// file that came first: under the CSS name Cafe, Cafe in one order and Café
+// written composed in the other. Chrome 155 matches a family name as it is
+// written: text whose CSS asks for Café composed was not drawn with an
+// @font-face rule that writes Café decomposed.
+const NAME = /^[\p{L}\p{N}][\p{L}\p{M}\p{N}\p{P}\p{Zs}\u200c\u200d+&'’-]*$/u;
+const readable = (text) => {
+  const name = text ? text.normalize("NFC") : "";
+  return NAME.test(name) ? name : "";
+};
 
 function embeddingOf(fsType) {
   if (fsType & 0x0002) return "restricted";
@@ -403,4 +428,4 @@ function glyphsOf(buf) {
   }
 }
 
-module.exports = { describeFont, glyphsOf };
+module.exports = { describeFont, glyphsOf, readable };

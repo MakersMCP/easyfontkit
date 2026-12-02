@@ -5,9 +5,9 @@
 // families, and every family gets where it came from, its license and, when
 // it is not free, the closest free fonts.
 
-const { licenseOf, sourceOf, redact } = require("./license");
+const { licenseOf, sourceOf, hostOf, redact, OPEN_LIBRARIES, PAID_SERVICES } = require("./license");
 const { freeMatches, lookup, cleanName, words, key } = require("./match");
-const { glyphsOf } = require("./sfnt");
+const { glyphsOf, readable } = require("./sfnt");
 const { timeLeft } = require("./time");
 const { UNREAD } = require("./limits");
 
@@ -24,6 +24,19 @@ const MIN_SHARE = 0.15;
 const bare = (url) => String(url || "").split("#")[0];
 const noQuery = (url) => bare(url).split("?")[0];
 const lower = (text) => String(text || "").toLowerCase();
+// Text compared by code unit, the same on every machine, and what is not
+// there as the empty text.
+const byText = (a, b) => {
+  const x = a === undefined || a === null ? "" : String(a);
+  const y = b === undefined || b === null ? "" : String(b);
+  return x < y ? -1 : x > y ? 1 : 0;
+};
+// Files in one order of their own, whatever order they came in: by their
+// first address as text (the chain as the walk in scan.js readFiles fixed
+// it), then by their digests.
+const byFile = (a, b) => byText(a.urls[0], b.urls[0]) || byText(a.sha, b.sha);
+// Addresses as a list, by their text.
+const sortedOf = (urls) => [...(urls || [])].sort(byText);
 // "a", "a and b", "a, b and c".
 const listOf = (items) => (items.length <= 1 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`);
 
@@ -34,7 +47,18 @@ function parseStack(stack) {
     .filter(Boolean);
 }
 
+// The values of a count, the most counted first. Of values counted as
+// often, a stack stands where the page first used it, as readRole() reads
+// the nodes in the page's order, and a weight, a whole number, by itself,
+// the lower first.
 const topOf = (counts) => Object.entries(counts || {}).sort((a, b) => b[1] - a[1]).map(([value]) => value);
+
+// The faces a role is read with: its first, and every other that drew a
+// share of its text of at least MIN_SHARE.
+function usedFaces(faceList) {
+  const total = faceList.reduce((sum, face) => sum + face.glyphs, 0);
+  return faceList.filter((face, i) => !(i > 0 && face.glyphs / total < MIN_SHARE));
+}
 
 // The system font a stack asks for, by a name people know.
 const SYSTEM_NAMES = {
@@ -180,16 +204,79 @@ function declareFiles(files, rules, faces) {
   }
 }
 
-// A file's family as people name it: from the file itself, else from the
-// CSS family it is declared under, else from its address.
-function fileFamily(file) {
-  if (file.font.family && !STAND_IN.test(file.font.family)) return cleanName(file.font.family);
-  if (file.cssFamilies.length) return cssDisplay(file.cssFamilies[0]);
-  const url = file.urls.find((address) => !address.startsWith("data:")) || "";
+// Whether a file hides its own name, as behind a stand-in, or has none.
+const hidesName = (file) => !(file.font.family && !STAND_IN.test(file.font.family));
+
+// A file's family as people name it, and where the name came from: from
+// the file itself (own), else from the CSS family it is declared under
+// (css), else from its address (address). A file that hides its name and
+// that is declared under more than one CSS name takes the one the stacks
+// of the faces its text was drawn with name first (stackNamed, from
+// buildFamilies), else the first as the file's CSS names stand: the rules
+// of the sheets read as text, in the order readRules puts those sheets in
+// (by address, line, column and text), then the rules only the CSS object
+// model gives, by family, addresses, weight, style and unicode-range, each
+// as text (readRules in scan.js), then the faces Chrome loaded, which
+// decide only where no rule names the file, by family first, as
+// buildFamilies sorts them. In 0.1.6 it took the first of them: the rules
+// came in the order Chrome told of the page's style sheets in, then those
+// only the page's CSS object model gave, in its order, and the faces,
+// which decided only where no rule named the file, in the order Chrome
+// told of them in.
+function fileFamily(file, stackNamed = "") {
+  if (!hidesName(file)) return { name: cleanName(file.font.family), from: "own" };
+  if (file.cssFamilies.length) return { name: cssDisplay(stackNamed || file.cssFamilies[0]), from: "css" };
+  // Not a data: or blob: address, whose last part is no name of the file's.
+  const url = file.urls.find((address) => !/^(data|blob):/.test(address)) || "";
   const base = decodeURIComponent(noQuery(url).split("/").pop() || "")
     .replace(/\.[a-z0-9]+$/i, "")
     .replace(/[.-][a-f0-9]{6,}$/i, "");
-  return /[a-z]{3}/i.test(base) ? cleanName(base) : "";
+  return { name: /[a-z]{3}/i.test(base) ? cleanName(base) : "", from: "address" };
+}
+
+// The id of a family by its name: the name's key, or, for a name whose key
+// is empty, as one of punctuation or symbols only, "name-" and its code
+// points in hex, so that one such name is one family and two are two.
+const familyId = (name) => key(words(name)) || `name-${[...String(name)].map((char) => char.codePointAt(0).toString(16)).join("-")}`;
+// The id of a font of the visitor's own: system and its name's key, or, for
+// a name that is not empty and whose key is, system and the id familyId
+// gives that name, as systemname-2605 for ★. In 0.1.6 the id was system and
+// the key alone, so every such name had the id system, and the fonts asked
+// for by ★ and by ☆ were one family with the roles of both, named after the
+// first.
+const systemId = (name) => (key(words(name)) || !String(name).trim() ? familyId(`system ${name}`) : `system${familyId(name)}`);
+
+// The name of a family whose files write it in more than one way, as "Acme
+// Sans" and "ACME SANS", or one file by its own name and another by a CSS
+// name: the one most of its files carry, then a file's own name before a
+// CSS name and one from an address, then one in upper and lower case
+// before one in one case, then by text. In 0.1.6 it was the name of the
+// file that came first. A titlecase letter counts as a capital. ᾨ, which
+// Greek writes for ᾠ at the start of a capitalized word, and ǅ are neither
+// upper nor lower case: with the capitals alone, ᾨδή and ǅuro would count
+// as names in one case, and the families of ᾨδή and ὨΙΔΉ and of ǅuro and
+// DŽURO would be named ὨΙΔΉ and DŽURO, the first by text. named: the
+// family's files, each with its name and where the name came from, as
+// fileFamily gives them.
+const FROM = { own: 0, css: 1, address: 2 };
+function nameOf(named) {
+  const counts = new Map();
+  for (const { name, from } of named) {
+    const known = counts.get(name) || { name, files: 0, from: FROM[from] };
+    known.files++;
+    known.from = Math.min(known.from, FROM[from]);
+    counts.set(name, known);
+  }
+  const oneCase = (name) => (/[\p{Lu}\p{Lt}]/u.test(name) && /\p{Ll}/u.test(name) ? 0 : 1);
+  return [...counts.values()].sort((a, b) => b.files - a.files || a.from - b.from || oneCase(a.name) - oneCase(b.name) || byText(a.name, b.name))[0].name;
+}
+
+// Where a family stands in a stack: the place of the first of its CSS names
+// there, or past every place.
+function placeIn(family, stack) {
+  const names = new Set([...family.cssNames].map(lower));
+  const at = stack.findIndex((name) => names.has(lower(name)));
+  return at === -1 ? Number.MAX_SAFE_INTEGER : at;
 }
 
 // Items by the CSS families they are declared under, without case, each
@@ -254,17 +341,79 @@ function fileWeight(font) {
   return { min: w, max: w };
 }
 
-// The file the license is read from: the one that says the most.
-function telling(files) {
+// The least of a list by a comparison, without sorting it all: a family can
+// have thousands of files.
+const least = (items, compare) => items.reduce((best, item) => (best === undefined || compare(item, best) < 0 ? item : best), undefined);
+
+// The address a family's source and host are read from, of its files or,
+// for a family of which no file was read, of the list that names its files.
+// An address that is no data: address before one that is, as in 0.1.6,
+// which the rank below gives as well, as a data: address's source, inline,
+// ranks after every web address's; then by where it was served from, in the
+// order of what that lets its license be: a paid font service first, then
+// the site itself, then another host, then an open library; then by text.
+// Where a file states nothing the source decides the license, and in 0.1.6
+// it was the address that came first, so a family served both by an open
+// library and by its own site was open in one run and unknown in the next.
+const SOURCE_RANK = (source) => (PAID_SERVICES[source] ? 0 : source === "self-hosted" ? 1 : source === "third-party" ? 2 : OPEN_LIBRARIES[source] ? 3 : 4);
+function sourceAddress(urls, pageUrl) {
+  const ranked = urls.map((url) => ({ url, inline: url.startsWith("data:") ? 1 : 0, rank: SOURCE_RANK(sourceOf(url, pageUrl)) }));
+  const best = least(ranked, (a, b) => a.inline - b.inline || a.rank - b.rank || byText(a.url, b.url));
+  return best ? best.url : "";
+}
+
+// A family's embedding: the most restrictive its files give, as a font
+// licensed for preview and print is so in each of its files. A file that
+// gives none does not count. It was that of the file the license is read
+// from, which could be another file in another run.
+const EMBEDDING = ["restricted", "preview and print", "editable", "installable"];
+function embeddingOf(files) {
+  const ranks = files.map(({ font }) => EMBEDDING.indexOf(font.embedding)).filter((at) => at !== -1);
+  return ranks.length ? EMBEDDING[Math.min(...ranks)] : "";
+}
+
+// The file the license is read from. A fact about a license is never more
+// permissive than a file of the family lets it be, and a file that states
+// nothing never overrules one that states a license (its text or its
+// address): when one that states a license is commercial, only such files
+// stand, and otherwise one that states a license stands before one that
+// states nothing. Then the one that says the most, as in 0.1.6; then the
+// more restrictive verdict, commercial, then unknown, then open; then the
+// statement, the license text and address together, that more of the
+// family's files carry; then the files' own order, in which the family's
+// files already stand and of which least keeps the first. verdict: a file's
+// license status, read as the family's is. Of files that said as much 0.1.6
+// took the first to come: a file that gives only the address of the SIL
+// Open Font License says as much as one that gives a copyright line and a
+// maker and no license, so a family with the two was open in one order and
+// unknown in the other.
+const RESTRICTIVE = ["commercial", "unknown", "open"];
+function telling(files, verdict) {
   const score = ({ font }) => (font.license ? 4 : 0) + (font.licenseUrl ? 2 : 0) + (font.manufacturer ? 1 : 0) + (font.copyright ? 1 : 0);
-  return [...files].sort((a, b) => score(b) - score(a))[0];
+  const states = ({ font }) => Boolean(font.license || font.licenseUrl);
+  const statement = ({ font }) => `${font.license || ""}\u0000${font.licenseUrl || ""}`;
+  const carried = new Map();
+  for (const file of files.filter(states)) carried.set(statement(file), (carried.get(statement(file)) || 0) + 1);
+  const carrying = (file) => (states(file) ? carried.get(statement(file)) : 0);
+  const commercial = files.filter((file) => states(file) && verdict(file) === "commercial");
+  const rank = (file) => RESTRICTIVE.indexOf(verdict(file));
+  return least(commercial.length ? commercial : files, (a, b) => Number(states(b)) - Number(states(a)) || score(b) - score(a) || rank(a) - rank(b) || carrying(b) - carrying(a) || byFile(a, b));
 }
 
 // The file the proportions are read from: upright, nearest to regular, and
-// measurable.
+// measurable. Of two as near, the one whose weight CSS matching takes for
+// 400: a weight in 400 to 500 first, the lower first, then one below 400,
+// the higher first, then one above 500, the lower first, so that of a 300
+// and a 500 file it is the 500 a page draws its regular text with; then
+// the files' own order. It was the first to come of the two.
 function regular(files) {
+  const middle = ({ font }) => (fileWeight(font).min + fileWeight(font).max) / 2;
   const rank = ({ font }) => (font.italic ? 1000 : 0) + Math.abs((fileWeight(font).min + fileWeight(font).max) / 2 - 400) + (font.lowercaseWidth ? 0 : 500);
-  return [...files].sort((a, b) => rank(a) - rank(b))[0];
+  const matching = (file) => {
+    const weight = middle(file);
+    return weight >= 400 && weight <= 500 ? [0, weight] : weight < 400 ? [1, -weight] : [2, weight];
+  };
+  return least(files, (a, b) => rank(a) - rank(b) || matching(a)[0] - matching(b)[0] || matching(a)[1] - matching(b)[1] || byFile(a, b));
 }
 
 // A web family whose files the browser asked for and did not get while the
@@ -274,7 +423,21 @@ function regular(files) {
 const unloaded = (family) => Boolean([family.notLoaded, family.notUsable, family.notRead].some((urls) => urls && urls.size) && !family.files.length && !family.missing);
 
 function buildFamilies(scan) {
-  const { pageUrl, roles: rawRoles, files, rules, faces, loaded, asked = [], skipped = [], refusedRead = [], unread = [], labels = new Map() } = scan;
+  const { pageUrl, roles: rawRoles, rules, loaded, asked = [], skipped = [], refusedRead = [], unread = [], labels = new Map() } = scan;
+  // The files and the faces Chrome loaded in an order of their own, as the
+  // order they came in is the network's and Chrome's, and differs from one
+  // run to the next: the files by their first address and then by their
+  // digests (byFile), the faces by family, address, weight, style,
+  // unicode-range and the name of the font Chrome loaded, each as text. A
+  // file's own addresses keep their order, the chain its request went
+  // through. Each order taken from the files below ends in terms of its own
+  // that settle its ties as well (byFile, a family's key), so that each
+  // holds whatever order the files stand in. Faces alike in all but the
+  // name of the font Chrome loaded give a file one CSS name and one
+  // unicode-range (declareFiles) and are looked for by that name
+  // (filesOfFace, notReadOfFace), so that name only makes their order total.
+  const files = [...scan.files].sort(byFile);
+  const faces = [...scan.faces].sort((a, b) => byText(a.family, b.family) || byText(a.src, b.src) || byText(a.weight, b.weight) || byText(a.style, b.style) || byText(a.unicodeRange, b.unicodeRange) || byText(a.platformFamily, b.platformFamily));
   // A file as the notes name it: by its address, or a font given as a data:
   // address, known by its key, by its label (scan.labels).
   const labelled = (url) => labels.get(url) || url;
@@ -283,36 +446,183 @@ function buildFamilies(scan) {
   // they are declared under (byFamily).
   const filesOf = byFamily(files, (file) => file.cssFamilies);
   const rulesOf = byFamily(rules, (rule) => [rule.family]);
+  // The files a web font face of a role was drawn with (filesOfFace), by
+  // the stack it drew the most text under, found once for each face.
+  const drawnFiles = new Map();
+  const filesOfUsed = (face) => {
+    if (!drawnFiles.has(face)) drawnFiles.set(face, filesOfFace(face, parseStack(topOf(face.stacks)[0] || ""), files, faces, filesOf));
+    return drawnFiles.get(face);
+  };
   const loadedNames = new Set(loaded.map((face) => lower(face.family)));
-  const families = new Map();
-  const familyOf = (name, extra) => {
-    const id = name ? key(words(name)) : `file-${families.size + 1}`;
-    if (!families.has(id)) families.set(id, { key: id, name: name || "Unnamed font", system: false, cssNames: new Set(), files: [], roles: [], weightsUsed: new Set(), stacks: [], ...extra });
-    return families.get(id);
-  };
-  for (const file of files) {
-    const family = familyOf(fileFamily(file));
-    family.files.push(file);
-    file.cssFamilies.forEach((name) => family.cssNames.add(name));
-  }
-  const familyOfFile = new Map([...families.values()].flatMap((family) => family.files.map((file) => [file.sha, family])));
-
-  const missingFamily = (name) => {
-    const shown = cssDisplay(name);
-    const family = familyOf(/\p{L}/u.test(shown) ? shown : "Unnamed font", { missing: true });
-    if (/\p{L}/u.test(name)) family.cssNames.add(name);
-    return family;
-  };
-  // The web family a stack asks for before any system font: the first name
-  // the CSS gives files to, or one Chrome loaded as a web font.
-  const webFamilyIn = (stack) => {
+  // The name in a stack whose family the text a font of the visitor's own
+  // drew under that stack counts as (webFamilyIn): the first name the
+  // page's CSS gives files to, with those files, or the first Chrome loaded
+  // as a web font none of whose files was read; none past a generic family.
+  const askedIn = (stack) => {
     for (const name of stack) {
       if (SYSTEM_KEYWORD.test(name)) return null;
-      const [declared] = filesOf.get(lower(name)) || [];
-      if (declared) return familyOfFile.get(declared.sha);
-      if (loadedNames.has(lower(name))) return notReadIn(name) || missingFamily(name);
+      const declared = filesOf.get(lower(name)) || [];
+      if (declared.length || loadedNames.has(lower(name))) return { name, declared };
     }
     return null;
+  };
+  // The name a file that hides its own under more than one CSS name takes
+  // from the stacks of the faces its text was drawn with, for fileFamily.
+  // First the web faces Chrome drew with it: the roles in their order, the
+  // faces each role is read with, each face's stacks the most used first,
+  // and in the first of those that names one of the file's CSS names the
+  // earliest, as the browser draws with the first family of a stack that it
+  // has. Then, for a file no web face drew, as one that came too late for
+  // all of its text (font-display: optional on a first visit), the faces of
+  // the visitor's own in the same order, each by the stack it drew the most
+  // text under: their text counts as the family of the name askedIn finds
+  // there, which names the file. 0.1.6 read no stack for this and took the
+  // first of such a file's names, so with the rule for Brand Body first its
+  // kit said a body drawn under a stack that asks for Brand Text was set in
+  // Brand Body, the font the site asks for. The stack of a face drawn with
+  // other files can name the file only as a fallback the browser never came
+  // to: read whichever faces drew with it, the file would take the name the
+  // roles' stacks name first, so a body set in Brand Text would be said to
+  // be in Brand Body, which the headings' stack names after a family that
+  // drew all of them. Each stack is read once for all files: a page can give
+  // thousands of files and a stack of thousands of names.
+  const stackNamed = new Map();
+  const unnamed = new Set(files.filter((file) => hidesName(file) && new Set(file.cssFamilies.map(lower)).size > 1));
+  const nameIn = (stack, drawn) => {
+    const places = new Map();
+    stack.forEach((name, place) => places.has(lower(name)) || places.set(lower(name), place));
+    for (const file of drawn) {
+      const first = stackNamed.has(file) ? undefined : least(file.cssFamilies.filter((name) => places.has(lower(name))), (a, b) => places.get(lower(a)) - places.get(lower(b)));
+      if (first !== undefined) stackNamed.set(file, first);
+    }
+  };
+  const roleFaces = unnamed.size ? ROLE_ORDER.flatMap((role) => usedFaces(rawRoles[role] || [])) : [];
+  for (const face of roleFaces.filter((one) => one.custom)) {
+    const drawn = filesOfUsed(face).filter((file) => unnamed.has(file) && !stackNamed.has(file));
+    for (const stack of drawn.length ? topOf(face.stacks).map(parseStack) : []) nameIn(stack, drawn);
+  }
+  for (const face of roleFaces.filter((one) => !one.custom)) {
+    const stack = parseStack(topOf(face.stacks)[0] || "");
+    const drawn = ((askedIn(stack) || {}).declared || []).filter((file) => unnamed.has(file) && !stackNamed.has(file));
+    if (drawn.length) nameIn(stack, drawn);
+  }
+  const families = new Map();
+  const familyOf = (name, extra, id = familyId(name)) => {
+    if (!families.has(id)) families.set(id, { key: id, name, system: false, cssNames: new Set(), files: [], roles: [], weightsUsed: new Set(), stacks: [], ...extra });
+    return families.get(id);
+  };
+  // The files by family, each family named once all its files are in
+  // (nameOf). A family with no name is known by its file's digest: file-
+  // and its first 8 hex characters, or as many more as tell it from the
+  // other files with no name. It was known by a number that counted the
+  // families made before it, which followed the order the files came in.
+  const named = files.map((file) => ({ file, ...fileFamily(file, stackNamed.get(file)) }));
+  const nameless = named.filter(({ name }) => !name).map(({ file }) => String(file.sha)).sort(byText);
+  const shortSha = new Map(
+    nameless.map((sha, at) => {
+      const shared = (other) => {
+        let n = 0;
+        while (n < sha.length && sha[n] === other[n]) n++;
+        return n;
+      };
+      const most = Math.max(at > 0 ? shared(nameless[at - 1]) : 0, at + 1 < nameless.length ? shared(nameless[at + 1]) : 0);
+      return [sha, sha.slice(0, Math.max(8, most + 1))];
+    }),
+  );
+  const members = new Map();
+  for (const one of named) {
+    const id = one.name ? familyId(one.name) : `file-${shortSha.get(String(one.file.sha))}`;
+    if (!members.has(id)) members.set(id, []);
+    members.get(id).push(one);
+  }
+  for (const [id, of] of members) {
+    const family = { key: id, name: of[0].name ? nameOf(of) : "Unnamed font", system: false, cssNames: new Set(), files: [], roles: [], weightsUsed: new Set(), stacks: [] };
+    for (const { file } of of) {
+      family.files.push(file);
+      file.cssFamilies.forEach((name) => family.cssNames.add(name));
+    }
+    families.set(id, family);
+  }
+  const familyOfFile = new Map([...families.values()].flatMap((family) => family.files.map((file) => [file.sha, family])));
+  // How many characters of a face's text (its nodes) each family of a tie
+  // would draw, as the browser draws a character with the first family of
+  // the stack whose files have its glyph: the families of the stack's CSS
+  // names in its order, those of one name by key, then those of the tie the
+  // stack does not name, by key. Without the keys they would stand as their
+  // files do, by byFile, which settles them as well; by key, their order
+  // does not hang on where their files are served. A space tells nothing
+  // and is passed over.
+  // Nothing is counted when the text is not known, when the files of a
+  // family the stack names up to the last of the tie cannot tell their
+  // glyphs, or when the run's time runs out.
+  const glyphsDrawn = (tied, stack, nodes) => {
+    const drew = new Map();
+    const texts = (nodes || []).map(({ text = "" }) => text).filter(Boolean);
+    if (tied.length < 2 || !texts.length) return drew;
+    const order = [];
+    const seen = new Set();
+    const add = (family) => seen.has(family) || (seen.add(family) && order.push(family));
+    for (const name of stack) {
+      if (tied.every((family) => seen.has(family))) break;
+      [...new Set((filesOf.get(lower(name)) || []).map((file) => familyOfFile.get(file.sha)))].sort((a, b) => byText(a.key, b.key)).forEach(add);
+    }
+    [...tied].sort((a, b) => byText(a.key, b.key)).forEach(add);
+    const checks = order.slice(0, Math.max(...tied.map((family) => order.indexOf(family))) + 1).map(glyphsOfFamily);
+    if (checks.some((has) => !has)) return drew;
+    const firstWith = new Map();
+    let looked = 0;
+    for (const text of texts) {
+      for (const char of text) {
+        if ((++looked & 1023) === 0 && timeLeft() <= 0) return new Map();
+        if (/\s/u.test(char)) continue;
+        const code = char.codePointAt(0);
+        if (!firstWith.has(code)) firstWith.set(code, order[checks.findIndex((has) => has(code))]);
+        const family = firstWith.get(code);
+        if (tied.includes(family)) drew.set(family, (drew.get(family) || 0) + 1);
+      }
+    }
+    return drew;
+  };
+  // The family of a face among the families of the files found for it: the
+  // one with the most of them; then the one that would draw the most of the
+  // face's text (glyphsDrawn), where the files Chrome drew with share one
+  // name and the text tells them apart; then the one whose CSS name the
+  // face's stack gives first, as the browser draws with the first family of
+  // the stack that has the glyphs; then by key. Of two with as many files it
+  // took the family of the file that came first: two families whose files
+  // hide their names behind one stand-in, both named in one stack, gave the
+  // text one or the other from run to run. The stack's place alone gave a
+  // heading the family of a file with Greek capitals only, which the stack
+  // named first, for Latin text real Chrome 155 drew with the other.
+  const pickFamily = (found, stack, nodes) => {
+    const counts = new Map();
+    for (const file of found) counts.set(familyOfFile.get(file.sha), (counts.get(familyOfFile.get(file.sha)) || 0) + 1);
+    const most = Math.max(0, ...counts.values());
+    const drew = glyphsDrawn([...counts.keys()].filter((family) => counts.get(family) === most), stack, nodes);
+    return [...counts.entries()].sort(([a, m], [b, n]) => n - m || (drew.get(b) || 0) - (drew.get(a) || 0) || placeIn(a, stack) - placeIn(b, stack) || byText(a.key, b.key)).map(([family]) => family)[0];
+  };
+
+  // A family named as the CSS names it, as cssDisplay shows the name, which
+  // stays among its CSS names. A name of symbols or punctuation only, as ★,
+  // is a family of its own, known by its code points (familyId), as it is
+  // when its file was read; only a name that shows as nothing is "Unnamed
+  // font". Every name with no letter was, so ★ and ☆ were one family, which
+  // took the roles of both, when their files were not caught or not read.
+  const familyAs = (name, extra) => {
+    const shown = cssDisplay(name).trim();
+    const family = familyOf(shown || "Unnamed font", extra);
+    if (shown) family.cssNames.add(name);
+    return family;
+  };
+  const missingFamily = (name) => familyAs(name, { missing: true });
+  // The web family a stack asks for before any system font: the first name
+  // the CSS gives files to, or one Chrome loaded as a web font (askedIn). Of
+  // files of more than one family under that name, the family pickFamily
+  // takes.
+  const webFamilyIn = (stack) => {
+    const asked = askedIn(stack);
+    if (!asked) return null;
+    return asked.declared.length ? pickFamily(asked.declared, stack) : notReadIn(asked.name) || missingFamily(asked.name);
   };
   // A web family the stack asks for before any other font, none of whose
   // files was read, though the page's own @font-face rules give it files
@@ -341,12 +651,7 @@ function buildFamilies(scan) {
   const unusable = new Set(skipped.filter((skip) => !/^the (server answered|browser refused) /.test(skip.reason)).map((skip) => bare(skip.url)));
   // A family named as the CSS names it, for one of its files that was not
   // read or did not load.
-  const cssFamily = (name) => {
-    const shown = cssDisplay(name);
-    const family = familyOf(/\p{L}/u.test(shown) ? shown : "Unnamed font");
-    if (/\p{L}/u.test(name)) family.cssNames.add(name);
-    return family;
-  };
+  const cssFamily = (name) => familyAs(name);
   // The family of a CSS name whose files Chrome loaded and easyfontkit did
   // not read, by the page's @font-face rules or by Chrome's report of the
   // faces it loaded, or null.
@@ -397,6 +702,7 @@ function buildFamilies(scan) {
 
   const fallbacks = new Map();
   const roles = {};
+  const placeOf = new Map();
   for (const role of ROLE_ORDER) {
     const faceList = rawRoles[role] || [];
     const total = faceList.reduce((sum, face) => sum + face.glyphs, 0);
@@ -406,14 +712,24 @@ function buildFamilies(scan) {
       const stackText = topOf(face.stacks)[0] || "";
       const stack = parseStack(stackText);
       let family;
+      // The name of the stack a font of the visitor's own was asked by.
+      let askedBy = "";
       if (face.custom) {
-        const found = filesOfFace(face, stack, files, faces, filesOf);
-        const counts = new Map();
-        for (const file of found) counts.set(familyOfFile.get(file.sha), (counts.get(familyOfFile.get(file.sha)) || 0) + 1);
-        family = [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([f]) => f)[0];
+        family = pickFamily(filesOfUsed(face), stack, face.nodes);
         // A web font Chrome drew with whose file was not caught (served
-        // from a cache the recording missed): named after its CSS family.
-        if (!family) family = webFamilyIn(stack) || notReadOfFace(face) || missingFamily(face.familyName || "Unnamed font");
+        // from a cache the recording missed): named after its CSS family,
+        // or, where the stack names none the page declares or Chrome
+        // loaded, after the font's own name as Chrome tells it, read as a
+        // name in a file is (readable in sfnt.js): trimmed, written
+        // composed, and no name where the font hides it. A hidden name
+        // gives "Unnamed font" with no CSS name, and a face Chrome gives no
+        // name keeps "Unnamed font" among its CSS names. 0.1.6 did the
+        // same with a name that has no letter, as ".\x7f", and with no
+        // name; it named a family by what was left of a hidden name with
+        // letters, SF NS for ".SF NS", and wrote a decomposed one
+        // decomposed.
+        const own = readable(String(face.familyName || "").trim());
+        if (!family) family = webFamilyIn(stack) || notReadOfFace(face) || missingFamily(own || (face.familyName ? "" : "Unnamed font"));
       } else {
         // A system font, although the stack asks for a web font first: the
         // web font has no glyphs for this text, as for Japanese or an emoji
@@ -434,8 +750,9 @@ function buildFamilies(scan) {
           fallbacks.set(id, fallback);
         } else {
           const asked = stack.find((css) => !loadedNames.has(lower(css))) || face.familyName;
+          askedBy = asked;
           const name = systemName(asked);
-          family = familyOf(`system ${name}`, { system: true, name, drawnWith: face.familyName });
+          family = familyOf(name, { system: true, name, drawnWith: face.familyName }, systemId(name));
         }
       }
       Object.keys(face.weights).map(Number).filter(Boolean).forEach((w) => family.weightsUsed.add(w));
@@ -443,7 +760,11 @@ function buildFamilies(scan) {
       family.stacks.push(stackText);
       let entry = used.find((known) => known.family === family);
       if (!entry) {
-        entry = { family, glyphs: 0, italicGlyphs: 0, weights: {}, stack: stackText };
+        // Where the family stands in the stack of the first face that drew
+        // with it: a font of the visitor's own where the name it was asked
+        // by does.
+        const at = askedBy ? stack.findIndex((css) => lower(css) === lower(askedBy)) : -1;
+        entry = { family, glyphs: 0, italicGlyphs: 0, weights: {}, stack: stackText, place: askedBy ? (at === -1 ? Number.MAX_SAFE_INTEGER : at) : placeIn(family, stack) };
         used.push(entry);
       }
       entry.glyphs += face.glyphs;
@@ -451,7 +772,38 @@ function buildFamilies(scan) {
       for (const [weight, count] of Object.entries(face.weights)) entry.weights[weight] = (entry.weights[weight] || 0) + count;
     }
     if (!used.length) continue;
-    const [main, ...others] = used.sort((a, b) => b.glyphs - a.glyphs);
+    // The families of the role, the most text first: the role's family, then
+    // the others it also uses. Families that drew as much keep the places
+    // their first faces have in the role, which is readRole's order (glyphs,
+    // the first node in the page, key), as a place in one stack says nothing
+    // of a place in another; and the families of one stack among them, in
+    // the places that stack's faces hold, stand as the stack names them, as
+    // the browser draws with the first family of a stack that has the
+    // glyphs, then by key. With the place alone, two paragraphs of as much
+    // text, the first in Zeta Sans and the second in Alpha Sans, would give
+    // the body Alpha Sans by key, where every run of 0.1.6 gave Zeta Sans,
+    // the one the page has first. With every family of a stack where its
+    // first one stands, of three paragraphs, the first and the third under
+    // one stack, the third would go before the second.
+    used.sort((a, b) => b.glyphs - a.glyphs);
+    for (let start = 0, end = 0; start < used.length; start = end) {
+      while (end < used.length && used[end].glyphs === used[start].glyphs) end++;
+      const held = new Map();
+      for (let at = start; at < end; at++) {
+        if (!held.has(used[at].stack)) held.set(used[at].stack, []);
+        held.get(used[at].stack).push(at);
+      }
+      for (const places of held.values()) {
+        const ordered = places.map((at) => used[at]).sort((a, b) => a.place - b.place || byText(a.family.key, b.family.key));
+        places.forEach((at, k) => (used[at] = ordered[k]));
+      }
+    }
+    const [main, ...others] = used;
+    // Where each family stands in the first role that uses it: the list of
+    // families below is put in order by it.
+    used.forEach((entry, at) => {
+      if (!placeOf.has(entry.family.key)) placeOf.set(entry.family.key, at);
+    });
     roles[role] = {
       family: main.family.name,
       key: main.family.key,
@@ -513,11 +865,16 @@ function buildFamilies(scan) {
     const drawn = `Some of the ${listOf(where)} ${many ? "were" : "was"} drawn with ${listOf(fonts)}, ${fonts.length > 1 ? "fallbacks" : "a fallback"}`;
     const counted = `That text is counted as ${family.name}, the font the site asks for.`;
     if (unloaded(family)) {
-      const { why: kept, waiting } = keptOut(family.name, [...(family.notLoaded || []), ...(family.notUsable || []), ...(family.notRead || [])]);
+      const { why: kept, waiting } = keptOut(family.name, [...sortedOf(family.notLoaded), ...sortedOf(family.notUsable), ...sortedOf(family.notRead)]);
       return `${drawn}, ${kept} ${counted} The kit has no file of it, so its license is unknown${waiting ? ": try again later" : ""}.`;
     }
     if (why === "glyphs") return `${drawn}, as ${family.name} has no glyphs for those characters. ${counted}`;
-    const refused = family.files.flatMap((file) => file.urls).find((url) => refusals.has(bare(url)));
+    // Of the family's addresses the browser refused, the least as text. It
+    // was the first of them as the files came.
+    const [refused] = family.files
+      .flatMap((file) => file.urls)
+      .filter((url) => refusals.has(bare(url)))
+      .sort(byText);
     if (refused) {
       return `${drawn}, because the browser refused ${family.name}'s file ${refused} to the page's @font-face rule (${refusals.get(bare(refused))}), as it does on every visit. ${counted} The kit has that file from another request the page made for it, such as a preload without crossorigin.`;
     }
@@ -534,12 +891,25 @@ function buildFamilies(scan) {
     const at = ROLE_ORDER.findIndex((role) => family.roles.includes(role));
     return at === -1 ? ROLE_ORDER.length : at;
   };
-  list.sort((a, b) => order(a) - order(b) || b.files.length - a.files.length);
+  // Families stand by the first role that uses them, those with more files
+  // first; families of one role with as many files by their place in the
+  // first role that uses them, the one it draws the most text with first,
+  // then by name, and then by key, so that two families never compare
+  // equal: families with no name all have one name, and their keys come
+  // from their files' digests. Without that they stood in the order their
+  // files came in, which is the network's and differs from one run to the
+  // next.
+  const place = (family) => (placeOf.has(family.key) ? placeOf.get(family.key) : Number.MAX_SAFE_INTEGER);
+  list.sort((a, b) => order(a) - order(b) || b.files.length - a.files.length || place(a) - place(b) || byText(a.name, b.name) || byText(a.key, b.key));
   return { roles, families: list, notes };
 }
 
 function describeFamily(family, pageUrl, unreadOf = new Map(), labelled = (url) => url) {
-  const cssNames = [...family.cssNames];
+  // By text: in 0.1.6 they stood as the files came, each file's names in
+  // the order of the page's rules and then of the faces Chrome loaded,
+  // which gave fonts.json and FONTS.md another order, and the catalog and
+  // the hand-picked matches another name to try first, from run to run.
+  const cssNames = [...family.cssNames].sort(byText);
   const weightsUsed = [...family.weightsUsed].sort((a, b) => a - b);
   if (family.system) {
     const category = categoryOf(null, family.stacks, family.roles, null);
@@ -561,18 +931,24 @@ function describeFamily(family, pageUrl, unreadOf = new Map(), labelled = (url) 
   // The addresses of the files the browser did not get, of those that came
   // and were not usable font files, and of those easyfontkit did not read,
   // by their labels, for a family of which no file was read: where the site
-  // serves it from.
-  const notLoaded = unloaded(family) ? [...(family.notLoaded || [])] : [];
-  const notUsable = unloaded(family) ? [...(family.notUsable || [])] : [];
-  const notRead = unloaded(family) ? [...(family.notRead || [])] : [];
+  // serves it from. Each list by address as text, a font given as a data:
+  // address by its key.
+  const notLoaded = unloaded(family) ? sortedOf(family.notLoaded) : [];
+  const notUsable = unloaded(family) ? sortedOf(family.notUsable) : [];
+  const notRead = unloaded(family) ? sortedOf(family.notRead) : [];
   const urls = family.files.flatMap((file) => file.urls);
-  const firstUrl = urls.find((url) => !url.startsWith("data:")) || urls[0] || notLoaded[0] || notUsable[0] || notRead[0] || "";
+  const firstUrl = sourceAddress(urls.length ? urls : notLoaded.length ? notLoaded : notUsable.length ? notUsable : notRead, pageUrl);
   const unreadWhy = notRead.length ? UNREAD[unreadOf.get(notRead[0]).why][0] : "";
   const source = firstUrl ? sourceOf(firstUrl, pageUrl) : "unknown";
   const listed = [family.name, ...cssNames].map(lookup).find(Boolean) || null;
-  const told = family.files.length ? telling(family.files).font : {};
+  // The license is read from one file (telling) with the family's source,
+  // its listing and its embedding, and each file's verdict the same way.
+  const embedding = embeddingOf(family.files);
+  const readAs = (font) => licenseOf({ ...font, embedding }, { source, listed });
+  const verdicts = new Map(family.files.map((file) => [file, readAs(file.font).status]));
+  const told = family.files.length ? telling(family.files, (file) => verdicts.get(file)).font : {};
   const license = family.files.length
-    ? licenseOf(told, { source, listed })
+    ? readAs(told)
     : {
         status: "unknown",
         name: "",
@@ -589,9 +965,15 @@ function describeFamily(family, pageUrl, unreadOf = new Map(), labelled = (url) 
   const reg = family.files.length ? regular(family.files).font : null;
   const category = categoryOf(reg, family.stacks, family.roles, listed);
   const metrics = reg ? { xHeight: reg.xHeight, capHeight: reg.capHeight, lowercaseWidth: reg.lowercaseWidth } : null;
+  // By weight, slant and unicode-range, then in the files' own order, so
+  // that which of two files of one weight gets the plain name in files/,
+  // as the latin and latin-ext parts of a family, is the same in every run:
+  // it was the one that came first. The family's files already stand in
+  // their own order (the files' sort at the start of buildFamilies), which
+  // the last term keeps whatever order they are given in.
   const files = family.files
     .map((file) => ({ file, weight: fileWeight(file.font) }))
-    .sort((a, b) => a.weight.min - b.weight.min || Number(a.file.font.italic) - Number(b.file.font.italic))
+    .sort((a, b) => a.weight.min - b.weight.min || Number(a.file.font.italic) - Number(b.file.font.italic) || byText(a.file.unicodeRange, b.file.unicodeRange) || byFile(a.file, b.file))
     .map(({ file, weight }) => ({
       sha: file.sha,
       buffer: file.buffer,
@@ -618,14 +1000,8 @@ function describeFamily(family, pageUrl, unreadOf = new Map(), labelled = (url) 
     weightsUsed,
     category,
     source,
-    host: (() => {
-      try {
-        return new URL(firstUrl).hostname;
-      } catch {
-        return "";
-      }
-    })(),
-    license: { ...license, text: redact(told.license), copyright: told.copyright || "", designer: told.designer || "", embedding: told.embedding || "" },
+    host: hostOf(firstUrl),
+    license: { ...license, text: redact(told.license), copyright: told.copyright || "", designer: told.designer || "", embedding },
     listed: listed ? { id: listed.id, family: listed.family, from: listed.type === "g" ? "Google Fonts" : "Fontsource", license: listed.license } : null,
     metrics,
     files,

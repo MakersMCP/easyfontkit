@@ -9,19 +9,34 @@ const crypto = require("node:crypto");
 const dgram = require("node:dgram");
 const fs = require("node:fs");
 const http = require("node:http");
+const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
 const test = require("node:test");
 const { Worker } = require("node:worker_threads");
-const { makeFontKit, normalizeUrl, prepareDir, earlierKit, saveKit, triedNotes } = require("../skills/easyfontkit/scripts/lib/kit");
-const { findChrome, launch, openPage, navigate, triedSoFar } = require("../skills/easyfontkit/scripts/lib/chrome");
+const { makeFontKit, normalizeUrl, prepareDir, earlierKit, saveKit, triedNotes, unreadNotes, skippedNotes, lostNotes, scriptNotes, walkNotes } = require("../skills/easyfontkit/scripts/lib/kit");
+const { findChrome, launch, openPage, navigate, triedSoFar, GUARD_WORLD } = require("../skills/easyfontkit/scripts/lib/chrome");
 const { setTimeLimit } = require("../skills/easyfontkit/scripts/lib/time");
-const { fixture, interAs } = require("./helpers");
+const { fixture, interAs, shText, busText, socketFolder } = require("./helpers");
 
 const CLI = path.resolve(__dirname, "../skills/easyfontkit/scripts/easyfontkit.js");
 const noBrowser = !findChrome() && "no Chrome, Chromium, Edge or Brave installed";
 const noSignals = process.platform === "win32" && "no POSIX signals or shell scripts on Windows";
+
+// GitHub's runners come with a browser (see test.yml), and every test here
+// that starts one is skipped where none is found, so a runner that had none
+// would skip them all and still pass. The three that also need Linux
+// (noDownloads) run on GitHub's Ubuntu runners whenever a browser is found.
+// The test of the desktop's portal also needs dbus-daemon and a Python with
+// Gio, which test.yml does not install, and is skipped where either is
+// missing: this test does not check that. The browser's version is said
+// here, as a test that fails on what Chrome does is read against it.
+test("on GitHub's runners a browser is found, so no test that starts one is skipped there for want of one", { skip: process.env.GITHUB_ACTIONS !== "true" && "not on a GitHub runner" }, (t) => {
+  const found = findChrome();
+  assert.ok(found, "no Chrome, Chromium, Edge or Brave was found on this runner, so the tests that start a browser were skipped");
+  t.diagnostic(`the tests' browser is ${found}, ${String(spawnSync(found, ["--version"], { encoding: "utf8", timeout: 30_000 }).stdout).trim()}`);
+});
 
 // A route answers with its status (200 unless it says), its headers and its
 // body; one that holds never answers.
@@ -1363,13 +1378,182 @@ test("the skill folder carries its own version, the same as the package's", () =
   assert.equal(require("../skills/easyfontkit/scripts/lib/version"), require("../package.json").version);
 });
 
+// Every version a release carries is the package's own: publish.yml
+// compares the three manifests with package.json only as it releases, and
+// compares neither the lockfile nor lib/version.js.
+test("every version field the package carries is the package's own: the lockfile's version and its root package's, plugin.json, .codex-plugin/plugin.json, the plugin in .claude-plugin/marketplace.json and the skill's lib/version.js", () => {
+  const root = path.resolve(__dirname, "..");
+  const read = (name) => JSON.parse(fs.readFileSync(path.join(root, name), "utf8"));
+  const { version } = read("package.json");
+  const lock = read("package-lock.json");
+  const listed = read(".claude-plugin/marketplace.json").plugins.filter((plugin) => plugin.name === "easyfontkit");
+  assert.equal(listed.length, 1, "the marketplace lists easyfontkit once");
+  const fields = {
+    "package-lock.json version": lock.version,
+    'package-lock.json packages[""].version': lock.packages[""].version,
+    "plugin.json version": read("plugin.json").version,
+    ".codex-plugin/plugin.json version": read(".codex-plugin/plugin.json").version,
+    ".claude-plugin/marketplace.json easyfontkit's version": listed[0].version,
+    "skills/easyfontkit/scripts/lib/version.js": require("../skills/easyfontkit/scripts/lib/version"),
+  };
+  assert.deepEqual(fields, Object.fromEntries(Object.keys(fields).map((name) => [name, version])));
+});
+
+// Kits made in a process of their own, with a stand-in for the browser, of
+// pages whose fonts are given as { css, names, weight, role }: the CSS
+// family the page declares the font under, its name table (1 its family, 2
+// its style), its weight, and the role whose text it draws, the body unless
+// said. Each kit as its fonts.json names its families and their files, its
+// FONTS.md lines on CSS names, the addresses of fonts.css's @font-face
+// rules, and the names in its files folder.
+function standInKits(pages) {
+  const lib = path.resolve(__dirname, "../skills/easyfontkit/scripts/lib");
+  const script = `
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const chrome = require(${JSON.stringify(path.join(lib, "chrome.js"))});
+const scan = require(${JSON.stringify(path.join(lib, "scan.js"))});
+const { describeFont } = require(${JSON.stringify(path.join(lib, "sfnt.js"))});
+const { interAs } = require(${JSON.stringify(path.join(__dirname, "helpers"))});
+let made = null;
+chrome.launch = async () => ({ name: "chrome", sandboxed: false, close: async () => {} });
+chrome.openPage = async () => ({ crashing: null, crashed: null, lost: null, close() {} });
+scan.scanPage = async () => made;
+const { makeFontKit } = require(${JSON.stringify(path.join(lib, "kit.js"))});
+const PAGE = "https://www.acme.com/";
+// Inter under the names given, at the weight given (OS/2's usWeightClass).
+const fontOf = (names, weight) => {
+  const font = Buffer.from(interAs({ names }));
+  for (let i = 0; i < font.readUInt16BE(4); i++) {
+    const at = 12 + i * 16;
+    if (font.toString("latin1", at, at + 4) === "OS/2") font.writeUInt16BE(weight, font.readUInt32BE(at + 8) + 4);
+  }
+  return font;
+};
+(async () => {
+  const kits = [];
+  for (const fonts of JSON.parse(fs.readFileSync(0, "utf8"))) {
+    const files = [];
+    const rules = [];
+    const roles = {};
+    fonts.forEach(({ css, names, weight, role = "body" }, at) => {
+      const url = PAGE + "fonts/" + at + ".woff2";
+      const buffer = fontOf(names, weight);
+      files.push({ sha: crypto.createHash("sha1").update(buffer).digest("hex"), urls: [url], buffer, font: describeFont(buffer) });
+      rules.push({ family: css, weight: String(weight), style: "normal", unicodeRange: "", urls: [url] });
+      const glyphs = 500 - at;
+      (roles[role] = roles[role] || []).push({ familyName: css, postScriptName: "", custom: true, glyphs, italicGlyphs: 0, weights: { [weight]: glyphs }, stacks: { [JSON.stringify(css) + ", sans-serif"]: glyphs } });
+    });
+    made = { pageUrl: PAGE, first: PAGE, answer: { status: 200, url: PAGE }, failed: null, left: "", stalled: null, title: "Acme", challenge: "", cut: [], skipped: [], refusedRead: [], unread: [], faces: [], labels: new Map(), tried: [], roles, files, rules, loaded: fonts.map(({ css }) => ({ family: css })), asked: files.map((file) => file.urls[0]) };
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-names-"));
+    try {
+      const { dir } = await makeFontKit(PAGE, { dir: path.join(parent, "kit") });
+      const read = (name) => fs.readFileSync(path.join(dir, name), "utf8");
+      kits.push({
+        families: JSON.parse(read("fonts.json")).families.map((family) => [family.name, family.files.map((file) => file.file)]),
+        cssNames: read("FONTS.md").split("\\n").filter((line) => line.startsWith("- CSS name:")),
+        sources: [...read("fonts.css").matchAll(/src: url\\("([^"]+)"\\)/g)].map((match) => match[1]),
+        saved: fs.readdirSync(path.join(dir, "files")).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+      });
+    } finally {
+      fs.rmSync(parent, { recursive: true, force: true });
+    }
+  }
+  console.log(JSON.stringify(kits));
+})().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});
+`;
+  const run = spawnSync(process.execPath, ["-e", script], { encoding: "utf8", input: JSON.stringify(pages), timeout: 60_000 });
+  assert.equal(run.status, 0, `${run.error || ""} ${run.signal || ""} ${run.stderr}`);
+  return JSON.parse(run.stdout);
+}
+
+// The name of a file in files/ is its family's name, weight and style in
+// plain ASCII. Letters NFKD takes apart lose their marks there, and letters
+// of other scripts are left out, but some Latin letters have no
+// decomposition and were left out too. A family's name that the page's CSS
+// gives stays as the page wrote it, and the CSS can write a style word of it
+// decomposed, while a file's own style is read composed now: the two are
+// compared composed. 0.1.6 read no style with a mark in it, so a file whose
+// style is written decomposed, as s1's below, was acme-italico-400.ttf then
+// as now.
+test("a kit's files are named with the Latin letters that have no decomposition as their usual ASCII letters, without a style that has no ASCII letter or digit left and without a style word the family's CSS name holds written decomposed, and no two of them get one name, where Weiß Antiqua's was wei-antiqua-700.ttf, Kırmızı Sans's k-rm-z-sans-700.ttf and a style in Han gave a second font", () => {
+  const nfd = (text) => text.normalize("NFD");
+  const [latin, scripts, s1, s6] = standInKits([
+    [
+      { css: "Weiß Antiqua", names: { 1: "Weiß Antiqua" }, weight: 700, role: "heading" },
+      { css: "Kırmızı Sans", names: { 1: "Kırmızı Sans" }, weight: 700 },
+      { css: "Łódź Øre Æsir Œuvre", names: { 1: "Łódź Øre Æsir Œuvre" }, weight: 400, role: "button" },
+      { css: "Đorđe Ðiðrik Þorn Ħamrun Ŋai", names: { 1: "Đorđe Ðiðrik Þorn Ħamrun Ŋai" }, weight: 400, role: "code" },
+    ],
+    [
+      { css: "Acme", names: { 1: "Acme" }, weight: 700, role: "heading" },
+      { css: "Acme", names: { 1: "Acme", 2: "粗体" }, weight: 700, role: "heading" },
+      { css: "กิน", names: { 1: "กิน", 2: "ตัวหนา" }, weight: 700 },
+      { css: "Łódź Sans", names: { 1: "Łódź Sans" }, weight: 400, role: "button" },
+      { css: "Lodz Sans", names: { 1: "Lodz Sans" }, weight: 400, role: "code" },
+    ],
+    // A file that hides its name behind a stand-in, so that its family is
+    // named by the page's CSS, with the style Itálico, decomposed in the
+    // file (and read composed) and in the CSS name, then composed in both.
+    [{ css: nfd("Acme Itálico"), names: { 1: "Webfont for web use only", 2: nfd("Itálico") }, weight: 400 }],
+    [{ css: "Acme Itálico", names: { 1: "Webfont for web use only", 2: "Itálico" }, weight: 400 }],
+  ]);
+  assert.deepEqual(latin.families, [
+    ["Weiß Antiqua", ["files/weiss-antiqua-700.ttf"]],
+    ["Kırmızı Sans", ["files/kirmizi-sans-700.ttf"]],
+    ["Łódź Øre Æsir Œuvre", ["files/lodz-ore-aesir-oeuvre-400.ttf"]],
+    ["Đorđe Ðiðrik Þorn Ħamrun Ŋai", ["files/dorde-didrik-thorn-hamrun-ngai-400.ttf"]],
+  ]);
+  assert.deepEqual(scripts.families, [
+    ["Acme", ["files/acme-700.ttf", "files/acme-700-2.ttf"]],
+    ["กิน", ["files/font-700.ttf"]],
+    ["Łódź Sans", ["files/lodz-sans-400.ttf"]],
+    ["Lodz Sans", ["files/lodz-sans-400-2.ttf"]],
+  ]);
+  assert.deepEqual(s1.families, [[nfd("Acme Itálico"), ["files/acme-italico-400.ttf"]]]);
+  assert.deepEqual(s6.families, [["Acme Itálico", ["files/acme-italico-400.ttf"]]]);
+  for (const kit of [latin, scripts, s1, s6]) {
+    const files = kit.families.flatMap(([, names]) => names);
+    assert.deepEqual(kit.sources, files, "fonts.css names the files fonts.json names");
+    assert.deepEqual(kit.saved, files.map((file) => file.slice("files/".length)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)), "each file once in files/");
+  }
+});
+
+// A font's own name is read composed, and the page's CSS may write the same
+// name decomposed. 0.1.6, which read no name written decomposed, wrote a CSS
+// name line in FONTS.md that looked like the family's name where the file
+// wrote the name composed.
+test("FONTS.md writes no CSS name line for a family whose CSS name is its name written the other way, composed or decomposed, and writes one where the names differ, where it wrote a line that looked like the family's name", () => {
+  const nfd = (text) => text.normalize("NFD");
+  const kits = standInKits([
+    [{ css: nfd("Café"), names: { 1: "Café" }, weight: 400 }],
+    [{ css: nfd("Café"), names: { 1: nfd("Café") }, weight: 400 }],
+    [{ css: nfd("Café"), names: { 1: "Webfont for web use only" }, weight: 400 }],
+    [{ css: "Cafe Web", names: { 1: "Café" }, weight: 400 }],
+  ]);
+  assert.deepEqual(
+    kits.map((kit) => [kit.families.map(([name]) => name), kit.cssNames]),
+    [
+      [["Café"], []],
+      [["Café"], []],
+      [[nfd("Café")], []],
+      [["Café"], ["- CSS name: Cafe Web"]],
+    ],
+  );
+});
+
 test("a run started in a folder that was removed before it started, with the default --out or another that is not a full path, stops before anything else and says that folder is gone and what to give as full paths, where it ended with Node's own words, ENOENT: no such file or directory, uv_cwd", { skip: noSignals }, () => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-gone-"));
   try {
     // A browser that writes down that it was started.
     const started = path.join(parent, "started");
     const chrome = path.join(parent, "chrome");
-    fs.writeFileSync(chrome, `#!/bin/sh\necho started >> ${JSON.stringify(started)}\n`, { mode: 0o755 });
+    fs.writeFileSync(chrome, `#!/bin/sh\necho started >> ${shText(started)}\n`, { mode: 0o755 });
     const temp = path.join(parent, "tmp");
     fs.mkdirSync(temp);
     const full = "or give --out as a full path.";
@@ -1427,6 +1611,65 @@ scan.scanPage = async () => {
       assert.ok(run.stderr.endsWith(`easyfontkit: The folder the run was started in is gone, so no kit was made. Run it from a folder that is there, ${end}\n`), run.stderr);
       assert.ok(Date.now() - began < 8_000, `the run took ${Date.now() - began} ms`);
       assert.deepEqual(fs.readdirSync(parent), ["stub.js"], "the folder made again for the kit is removed");
+    }
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test("a read of the page that lost a style sheet with one of the four errors a connection closed under it gives makes no kit and names the sheet with its error, and one that lost a sheet with another error, or did not scroll the page to its end, makes the kit with notes that say so, where such a run named what the page gave without a word", () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-lostsheet-"));
+  try {
+    // Loaded before the CLI: a browser and a page that stand in for real
+    // ones, and a read of the page that gives body text in Arial with what
+    // STAND_IN holds.
+    const stub = path.join(parent, "stub.js");
+    const lib = path.resolve(__dirname, "../skills/easyfontkit/scripts/lib");
+    fs.writeFileSync(
+      stub,
+      `const chrome = require(${JSON.stringify(path.join(lib, "chrome.js"))});
+const scan = require(${JSON.stringify(path.join(lib, "scan.js"))});
+chrome.launch = async () => ({ name: "chrome", sandboxed: false, close: async () => {} });
+chrome.openPage = async () => ({ crashing: null, crashed: null, lost: null, close() {} });
+scan.scanPage = async () => {
+  const face = { familyName: "Liberation Sans", postScriptName: "", custom: false, glyphs: 40, italicGlyphs: 0, weights: { 400: 40 }, stacks: { "Arial, sans-serif": 40 }, nodes: [] };
+  return { pageUrl: "http://127.0.0.1:9/", first: "", answer: { status: 200, url: "http://127.0.0.1:9/" }, failed: null, left: "", stalled: null, title: "", challenge: "", roles: { body: [face] }, cut: [], files: [], skipped: [], refusedRead: [], unread: [], rules: [], faces: [], loaded: [], asked: [], labels: new Map(), tried: [], ...JSON.parse(process.env.STAND_IN) };
+};
+`,
+    );
+    const read = (name, scan) => {
+      const dir = path.join(parent, name);
+      const run = spawnSync(process.execPath, ["-r", stub, CLI, "http://127.0.0.1:9/", "--out", dir, "--json"], { encoding: "utf8", env: { ...process.env, STAND_IN: JSON.stringify(scan) }, timeout: 60_000 });
+      return { ...run, dir };
+    };
+    const sheet = "http://127.0.0.1:9/site.css";
+    for (const error of ["net::ERR_CONNECTION_CLOSED", "net::ERR_SOCKET_NOT_CONNECTED", "net::ERR_CERT_VERIFIER_CHANGED", "net::ERR_NETWORK_CHANGED"]) {
+      const closed = read("closed", { stalled: { sheet, error } });
+      const message = `http://127.0.0.1:9/ lost its style sheet ${sheet} while it was read (${error}), so no kit was made: read without it, the page may not draw the fonts it asks for. Try again, or check the page in a normal browser.`;
+      assert.equal(closed.status, 1, closed.stderr);
+      assert.deepEqual(JSON.parse(closed.stdout), { ok: false, error: message });
+      assert.equal(closed.stderr, `easyfontkit: ${message}\n`);
+      assert.equal(fs.existsSync(closed.dir), false, "nothing was written");
+    }
+    // The other way a page stays without what it asks for keeps its words.
+    const blank = read("blank", { stalled: { sheet } });
+    assert.equal(JSON.parse(blank.stdout).error, `http://127.0.0.1:9/ stayed blank: it waits for its style sheet ${sheet}, which did not come, so no kit was made. Try again later, or check the page in a normal browser.`);
+    const notes = [
+      `The style sheet ${sheet} did not load while the page was read (net::ERR_EMPTY_RESPONSE): fonts it asks for may be missing from the kit.`,
+      "The run's time ran short before the page was scrolled to its end (read down to 14,580 of 18,164 pixels): fonts used only further down may be missing from the kit. Give it more time with --timeout.",
+    ];
+    const noted = read("noted", { lost: [{ sheet, error: "net::ERR_EMPTY_RESPONSE" }], walked: { stopped: "time", down: 14_580, height: 18_164 } });
+    assert.equal(noted.status, 0, noted.stderr);
+    assert.deepEqual(JSON.parse(noted.stdout).notes, notes);
+    assert.ok(fs.readFileSync(path.join(noted.dir, "FONTS.md"), "utf8").includes(`## Notes\n\n${notes.map((note) => `- ${note}`).join("\n")}`));
+    const tall = read("tall", { lost: [], walked: { stopped: "screens", down: 29_700, height: 61_000 } });
+    assert.deepEqual(JSON.parse(tall.stdout).notes, ["The run scrolls at most 40 screens, which took it 29,700 of the page's 61,000 pixels down: fonts used only further down may be missing from the kit."]);
+    // Read to its end with nothing lost, or with neither said, as 0.1.6's
+    // scan said neither: no note.
+    for (const [name, scan] of [["whole", { lost: [], walked: { stopped: "", down: 5_000, height: 5_000 } }], ["older", {}]]) {
+      const plain = read(name, scan);
+      assert.equal(plain.status, 0, plain.stderr);
+      assert.deepEqual(JSON.parse(plain.stdout).notes, [], name);
     }
   } finally {
     fs.rmSync(parent, { recursive: true, force: true });
@@ -1614,8 +1857,8 @@ test("a wrapper in the browser's place that prints a warning first, and one with
   const chrome = findChrome();
   try {
     for (const [name, text] of [
-      ["warns", `#!/bin/sh\necho "warning: this wrapper is old" >&2\nexec "${chrome}" "$@"\n`],
-      ["bare", `exec "${chrome}" "$@"\n`],
+      ["warns", `#!/bin/sh\necho "warning: this wrapper is old" >&2\nexec ${shText(chrome)} "$@"\n`],
+      ["bare", `exec ${shText(chrome)} "$@"\n`],
     ]) {
       const wrapper = path.join(parent, name);
       fs.writeFileSync(wrapper, text, { mode: 0o755 });
@@ -1661,16 +1904,18 @@ async function plainSite(t, handle = () => false) {
 // the test's own server, at a name the browser maps to it, on every port,
 // as the wrapper in the browser's place starts it with
 // --host-resolver-rules, so its tries of https reach a server that speaks
-// plain http alone. The wrapper turns HTTPS-First's own turn-on on as well,
-// as Chrome 155 leaves it off, so the test holds on each: the run's
-// --disable-features still leaves it off, as Chrome takes a feature that
-// both switches name as off.
+// plain http alone. The run gives that switch a value of its own, and
+// Chrome reads the last one it is given, so the wrapper's comes after the
+// run's arguments and holds the run's rule as well. The wrapper turns
+// HTTPS-First's own turn-on on too, as Chrome 155 leaves it off, so the
+// test holds on each: the run's --disable-features still leaves it off, as
+// Chrome takes a feature that both switches name as off.
 test("a site that serves plain http only, at a name the browser tries over https first, is read at its http address, also with HTTPS-First's own turn-on on, as Chrome 156 and 157 have it", { skip: noBrowser || noSignals, timeout: 120_000 }, async (t) => {
   const site = await plainSite(t);
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-http-"));
   t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
   const wrapper = path.join(parent, "chrome");
-  fs.writeFileSync(wrapper, `#!/bin/sh\nexec "${findChrome()}" --enable-features=HttpsFirstBalancedModeAutoEnable "--host-resolver-rules=MAP fonts.example.com 127.0.0.1:${site.port}" "$@"\n`, { mode: 0o755 });
+  fs.writeFileSync(wrapper, `#!/bin/sh\nexec ${shText(findChrome())} --enable-features=HttpsFirstBalancedModeAutoEnable "$@" ${shText(`--host-resolver-rules=MAP fonts.example.com 127.0.0.1:${site.port}, MAP update.googleapis.com ^NOTFOUND`)}\n`, { mode: 0o755 });
   const dir = path.join(parent, "kit");
   const cli = await run(["http://fonts.example.com/", "--out", dir, "--json"], { ...process.env, CHROME_PATH: wrapper });
   assert.equal(cli.status, 0, cli.stderr);
@@ -1680,6 +1925,62 @@ test("a site that serves plain http only, at a name the browser tries over https
   assert.deepEqual(fs.readdirSync(dir).sort(), ["FONTS.md", "files", "fonts.css", "fonts.json"]);
   assert.ok(site.tls() > 0, "the browser tried the address over https first");
   assert.ok(site.asked.includes("fonts.example.com/") && site.asked.includes("fonts.example.com/fonts/inter.woff2"), site.asked.join(" "));
+});
+
+// Chrome closes the connections of a browser that has just started when its
+// certificate verifier is built anew, and a page asked for at that moment
+// is not opened: a run stopped with "Could not open ...:
+// net::ERR_CONNECTION_CLOSED". The run asks for such a page once more (see
+// navigate in chrome.js). The first GET of the page here is answered with a
+// redirect to an https address of a server that ends every connection as it
+// begins, which the browser tells in those words, and every later GET with
+// the page. The run that asked for the page twice gives what a run gives
+// that got it at once: the two kits differ in nothing but their time,
+// which FONTS.md and fonts.css carry as its day, and neither says a word
+// of a try that failed. The page is PAGE whole, with its two families that
+// both draw headings: they stand in a kit by how much of the headings each
+// draws, whichever of their files came first (see buildFamilies).
+test("a page whose connection is closed under the first try is asked for once more, and the run reads it and gives what a run gives that got the page at once", { skip: noBrowser, timeout: 120_000 }, async (t) => {
+  let ended = 0;
+  const closing = net.createServer((socket) => {
+    ended++;
+    socket.on("error", () => {});
+    socket.on("data", () => {});
+    socket.end();
+  });
+  await new Promise((resolve) => closing.listen(0, "127.0.0.1", resolve));
+  t.after(() => closing.close());
+  let first = true;
+  const site = await plainSite(t, (req, res) => {
+    if (req.url !== "/") return false;
+    if (first) res.writeHead(302, { location: `https://127.0.0.1:${closing.address().port}/` }).end();
+    else res.writeHead(200, { "content-type": "text/html" }).end(PAGE["/"].body);
+    first = false;
+    return true;
+  });
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-again-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const address = `http://127.0.0.1:${site.port}/`;
+  const pages = () => site.asked.filter((one) => one === `127.0.0.1:${site.port}/`).length;
+  const read = async (name) => {
+    const dir = path.join(parent, name);
+    const cli = await run([address, "--out", dir, "--json"]);
+    assert.equal(cli.status, 0, cli.stderr);
+    const kit = JSON.parse(cli.stdout);
+    const day = kit.capturedAt.slice(0, 10);
+    const written = ["FONTS.md", "fonts.css"].map((file) => fs.readFileSync(path.join(dir, file), "utf8"));
+    for (const text of [cli.stdout, cli.stderr, ...written]) assert.doesNotMatch(text, /net::|ERR_/, "nothing of a try that failed");
+    return { kit: { ...kit, capturedAt: "" }, stderr: cli.stderr, written: written.map((text) => text.replaceAll(day, "the day")), files: fs.readdirSync(path.join(dir, "files")).sort() };
+  };
+  const again = await read("again");
+  assert.ok(ended > 0, "the first try was led to the server that ends every connection");
+  assert.equal(pages(), 2, `the page was asked for twice: ${site.asked.join(" ")}`);
+  const atOnce = await read("at-once");
+  assert.equal(pages(), 3, `the page was asked for once: ${site.asked.join(" ")}`);
+  assert.equal(again.kit.url, address);
+  assert.deepEqual([again.kit.roles.heading.family, again.kit.roles.body.family], ["Acme Display", "Inter"]);
+  assert.ok(again.files.length > 0, "the page's font files were saved");
+  assert.deepEqual(again, atOnce);
 });
 
 // The UDP sockets on mDNS's port, 5353, that this process and the processes
@@ -1745,9 +2046,11 @@ function mdnsSockets() {
 
 // With Chrome's default, a page that made an RTCPeerConnection had the
 // browser send STUN requests to any address and port the page named, a UDP
-// port of this machine too, from sockets bound to no address. The browser
-// sends UDP only through a proxy, and it has none, so such a page sends
-// nothing to the STUN server it names on 127.0.0.1. Nor does the browser
+// port of this machine too, from sockets bound to no address. WebRTC sends
+// UDP only through a proxy that carries UDP; with no proxy and behind an
+// HTTP proxy the browser was seen to send none (Chrome 155), so such a page,
+// read here with no proxy, sends nothing to the STUN server it names on
+// 127.0.0.1. Nor does the browser
 // bind a socket on mDNS's port, 5353, for WebRTC's names of this machine's
 // own addresses, as it did with WebRtcHideLocalIpsWithMdns, which joined
 // mDNS's group on every network of the machine: its sockets are looked at
@@ -1782,6 +2085,112 @@ test("a page's WebRTC sends no UDP: a connection the page makes with a STUN serv
   assert.deepEqual(got, [], "nothing reached the STUN server");
   assert.ok(site.asked.some((one) => one.endsWith("/gathered")), `the page's connection looked for its addresses: ${site.asked.join(" ")}`);
   assert.deepEqual(bound, [], "no socket on mDNS's port");
+});
+
+// A Chrome that has just started asks Google's servers for much by itself:
+// the time, its variations seed, the accounts signed in, what the fields of
+// a form on the page are, and ten seconds later its models. Each of those
+// requests is off or ends inside the browser (see launch in chrome.js).
+// What left the browser is read here from Chrome's own log of its network,
+// which a wrapper in the browser's place has it write. The page is the
+// test's own, with a form to fill in and fonts of its own, and the browser
+// is kept for 13 seconds and then closed as a run closes it. A browser that
+// was killed leaves the log's list of events open, and it is closed here.
+// The log may hold no name looked up, by Chrome's own DNS client or by any
+// resolver, no connection but to the test's server, no UDP sent, no QUIC
+// session, and no request to another address that got further than the
+// browser itself, where it ends as a request to the port Chrome sends
+// nothing to (net::ERR_UNSAFE_PORT at http://127.0.0.1:9/, where the kit
+// sends Google's accounts and the like) or to update.googleapis.com, which
+// the kit gives no address (net::ERR_NAME_NOT_RESOLVED). UDP_CONNECT alone
+// is allowed: Chrome looks whether the machine has a route over IPv6 with a
+// UDP socket it sends nothing through. A Chrome that brings a new request
+// of its own fails this test, and the message names the address, the
+// browser and its version, as the log gives them, and where UDP went. A
+// request still under way as the browser closes is told as cancelled, as
+// Chrome 155 logged CANCELLED for it and ended it with no error, not as
+// answered.
+// A type of event the log does not know would be read as none at all, so
+// each one read must be in the log's list of types.
+test("the browser of a run asks the network for the page, what the page loads and the site's icon, and for nothing else of its own: it looks up no name, connects to the page's server alone, sends no UDP, starts no QUIC session, and its own requests end inside it", { skip: noBrowser || noSignals, timeout: 120_000 }, async (t) => {
+  const form = `<form action="/sign-up" method="post"><label>Name <input name="name" autocomplete="name"></label><label>Email <input type="email" name="email" autocomplete="email"></label><label>Address <input name="address" autocomplete="street-address"></label><button>Sign up</button></form>`;
+  const site = await plainSite(t, (req, res) => {
+    if (req.url !== "/form") return false;
+    res.writeHead(200, { "content-type": "text/html" }).end(PAGE["/"].body.replace("</body>", `${form}</body>`));
+    return true;
+  });
+  const origin = `http://127.0.0.1:${site.port}/`;
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-netlog-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const log = path.join(parent, "net.json");
+  const wrapper = path.join(parent, "chrome");
+  fs.writeFileSync(wrapper, `#!/bin/sh\nexec ${shText(findChrome())} ${shText(`--log-net-log=${log}`)} "$@"\n`, { mode: 0o755 });
+  const saved = process.env.CHROME_PATH;
+  process.env.CHROME_PATH = wrapper;
+  let chrome;
+  try {
+    setTimeLimit(60_000);
+    chrome = await launch({ width: 800, height: 600 });
+    const cdp = await openPage(chrome, { width: 800, height: 600 });
+    await navigate(cdp, `${origin}form`);
+    await sleep(13_000);
+    cdp.close();
+  } finally {
+    if (chrome) await chrome.close();
+    if (saved === undefined) delete process.env.CHROME_PATH;
+    else process.env.CHROME_PATH = saved;
+    setTimeLimit(120_000);
+  }
+  assert.ok(site.asked.includes(`127.0.0.1:${site.port}/form`) && site.asked.includes(`127.0.0.1:${site.port}/fonts/inter.woff2`), `the page and its font were asked for: ${site.asked.join(" ")}`);
+  let text = fs.readFileSync(log, "utf8");
+  let cut = false;
+  try {
+    JSON.parse(text);
+  } catch {
+    cut = true;
+    text = `${text.trimEnd().replace(/,$/, "")}]}`;
+  }
+  const { constants, events } = JSON.parse(text);
+  const type = Object.fromEntries(Object.entries(constants.logEventTypes).map(([name, number]) => [number, name]));
+  const error = Object.fromEntries(Object.entries(constants.netError).map(([name, number]) => [number, name]));
+  const of = (name) => {
+    assert.ok(name in constants.logEventTypes, `Chrome's log knows no event named ${name}`);
+    return events.filter((event) => type[event.type] === name);
+  };
+  const begun = (name) => of(name).filter((event) => event.phase === 1);
+  const alive = of("REQUEST_ALIVE");
+  const cancelled = new Set(of("CANCELLED").map((event) => event.source.id));
+  assert.ok(begun("REQUEST_ALIVE").some((event) => event.params.url === `${origin}form`), "the log holds the page's own request");
+  assert.ok(begun("TCP_CONNECT_ATTEMPT").some((event) => event.params && event.params.address === `127.0.0.1:${site.port}`), "the log holds the connection to the page's server");
+  // Everything the log holds that it may not, the requests first, as they
+  // name the address that was asked for, each without its query, which can
+  // hold a key of Chrome's.
+  const found = [];
+  for (const begin of begun("REQUEST_ALIVE")) {
+    const url = String(begin.params && begin.params.url);
+    if (url.startsWith(origin)) continue;
+    const end = alive.find((event) => event.phase === 2 && event.source.id === begin.source.id);
+    // A log that was cut can hold the beginning of a request and not its
+    // end. One to the port Chrome sends nothing to went nowhere either way.
+    if (!end && cut && url.startsWith("http://127.0.0.1:9/")) continue;
+    const how = !end ? (cut ? "not ended where the log was cut" : "not ended when the browser closed") : end.params && end.params.net_error ? error[end.params.net_error] || `error ${end.params.net_error}` : cancelled.has(begin.source.id) ? "cancelled" : "answered";
+    const inside = (how === "ERR_UNSAFE_PORT" && url.startsWith("http://127.0.0.1:9/")) || (how === "ERR_NAME_NOT_RESOLVED" && /^https?:\/\/update\.googleapis\.com\//.test(url));
+    if (!inside) found.push(`asked for ${url.split("?")[0]} (${how})`);
+  }
+  for (const event of begun("DNS_TRANSACTION")) if (event.params && event.params.hostname) found.push(`looked up ${event.params.hostname} (query type ${event.params.query_type})`);
+  for (const event of begun("HOST_RESOLVER_MANAGER_JOB")) if (event.params && event.params.host) found.push(`had ${event.params.host} looked up`);
+  for (const event of begun("TCP_CONNECT_ATTEMPT")) if (!event.params || event.params.address !== `127.0.0.1:${site.port}`) found.push(`connected to ${event.params && event.params.address}`);
+  // A connected socket's address is in its UDP_CONNECT event, an
+  // unconnected one's in the send event itself.
+  for (const name of ["UDP_BYTES_SENT", "UDP_SEND_ERROR"]) {
+    for (const event of of(name)) {
+      const socket = begun("UDP_CONNECT").find((connect) => connect.source.id === event.source.id);
+      found.push(`sent UDP to ${(event.params && event.params.address) || (socket && socket.params && socket.params.address) || "an address the log does not name"} (${name})`);
+    }
+  }
+  if (begun("QUIC_SESSION").length) found.push(`started ${begun("QUIC_SESSION").length} QUIC sessions`);
+  const { name, version } = constants.clientInfo || {};
+  assert.deepEqual(found, [], `the browser (${name} ${version}) ${[...new Set(found)].join(", ")}`);
 });
 
 test("the page's address goes into fonts.css only inside its comment, also when the page puts */ in it", { skip: noBrowser }, async () => {
@@ -2679,6 +3088,617 @@ test("a page that waits for a style sheet that never comes draws nothing and is 
   }
 });
 
+// Pages styled in the page itself that also link /held.css, which the server
+// never answers, and whose window has nothing below it: an app shell whose
+// html and body hide what overflows them, its content 3,000 pixels high in an
+// element that fills the window (/shell), and a short page whose window does
+// not scroll, with a panel 600 pixels high that scrolls 3,000 (/panel). The
+// walk sends neither page a wheel on its way down: it steps the element by
+// its scrollTop in easyfontkit's own world, which does not wait for the page
+// to draw. The wheel that follows the walk, up at the window's left edge,
+// does, so the run is refused as for any page that waits for a style sheet
+// that never comes. On Chrome 155 0.1.6 refused both; without that wheel
+// each was read as it stood, and its kit named Times New Roman, the
+// browser's default, for the heading and the body, with only the note that
+// the sheet did not load.
+test("a page that waits for a style sheet that never comes is refused, and the earlier kit stays, also where its window has nothing below it and its content scrolls in a large element, as in an app shell or a short page with a panel that scrolls", { skip: noBrowser, timeout: 120_000 }, async (t) => {
+  const stall = (style, body) => ({ body: `<!doctype html><html><head><meta charset="utf-8"><title>Stalls</title><link rel="stylesheet" href="/held.css"><style>${style}</style></head><body>${body}</body></html>` });
+  const { server, origin } = await serve({
+    "/shell": stall("html, body { overflow: hidden; height: 100%; margin: 0; } #app { height: 100%; overflow: auto; }", '<div id="app"><h1>Stalls</h1><p>A style sheet that never comes.</p><div style="height:3000px"></div><p>The end.</p></div>'),
+    "/panel": stall("html, body { margin: 0; } #panel { height: 600px; overflow: auto; }", '<h1>Stalls</h1><p>A style sheet that never comes.</p><div id="panel"><div style="height:3000px">Panel</div></div>'),
+    "/held.css": { hold: true },
+  });
+  t.after(() => server.close());
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-stallshell-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  for (const route of ["/shell", "/panel"]) {
+    const dir = path.join(parent, route.slice(1));
+    earlierKitIn(dir);
+    const before = snapshot(dir);
+    await assert.rejects(makeFontKit(`${origin}${route}`, { dir, timeLimit: 60_000 }), {
+      message: `${origin}${route} stayed blank: it waits for its style sheet ${origin}/held.css, which did not come, so no kit was made. Try again later, or check the page in a normal browser.`,
+    }, route);
+    assert.deepEqual(snapshot(dir), before, `${route}: the earlier kit stays`);
+  }
+});
+
+// The servers below cut a style sheet's connection once the page is in. One
+// ends every connection as it begins, so a sheet at an https address of it
+// fails with net::ERR_CONNECTION_CLOSED, one of the four errors a connection
+// closed under it gives (CLOSED_UNDER in chrome.js), as when an address of
+// the machine changes after the page came. The other reads the sheet's
+// request and ends the connection with no answer, which Chrome 155 tells as
+// net::ERR_EMPTY_RESPONSE, which is not one of them. Either way Chrome 155
+// drew the page in its default fonts, and 0.1.6 named those with no note.
+test("a page that lost a style sheet while it was read, its connection closed under it, gets no kit and the run names the least such sheet by address with its error, whatever order the page asked for them in, and one that lost a sheet with another error gets its kit with a note that names it, where both named the browser's default fonts and said nothing", { skip: noBrowser, timeout: 120_000 }, async (t) => {
+  const closing = net.createServer((socket) => {
+    socket.on("error", () => {});
+    socket.on("data", () => {});
+    socket.end();
+  });
+  await new Promise((resolve) => closing.listen(0, "127.0.0.1", resolve));
+  t.after(() => closing.close());
+  const empty = net.createServer((socket) => {
+    socket.on("error", () => {});
+    let got = "";
+    socket.on("data", (chunk) => {
+      got += chunk;
+      if (got.includes("\r\n\r\n")) socket.end();
+    });
+  });
+  await new Promise((resolve) => empty.listen(0, "127.0.0.1", resolve));
+  t.after(() => empty.close());
+  const linking = (...sheets) => ({ body: `<!doctype html><html><head><meta charset="utf-8"><title>Sheets</title>${sheets.map((sheet) => `<link rel="stylesheet" href="${sheet}">`).join("")}</head><body><h1>Sheets</h1><p>A page whose style sheets do not come.</p></body></html>` });
+  const [a, b] = ["a.css", "b.css"].map((name) => `https://127.0.0.1:${closing.address().port}/${name}`);
+  const unanswered = `http://127.0.0.1:${empty.address().port}/site.css`;
+  const { server, origin } = await serve({ "/ab": linking(a, b), "/ba": linking(b, a), "/empty": linking(unanswered) });
+  t.after(() => server.close());
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-lostsheet-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  for (const name of ["ab", "ba"]) {
+    const dir = path.join(parent, name);
+    await assert.rejects(makeFontKit(`${origin}/${name}`, { dir }), {
+      message: `${origin}/${name} lost its style sheet ${a} while it was read (net::ERR_CONNECTION_CLOSED), so no kit was made: read without it, the page may not draw the fonts it asks for. Try again, or check the page in a normal browser.`,
+    });
+    assert.equal(fs.existsSync(dir), false, "nothing was written");
+  }
+  const { kit } = await makeFontKit(`${origin}/empty`, { dir: path.join(parent, "empty") });
+  assert.deepEqual(kit.notes, [`The style sheet ${unanswered} did not load while the page was read (net::ERR_EMPTY_RESPONSE): fonts it asks for may be missing from the kit.`]);
+});
+
+// A server that ends every connection as it begins, so a style sheet at an
+// https address of it fails with net::ERR_CONNECTION_CLOSED, one of the four
+// errors a connection closed under it gives, and how many connections it
+// got.
+async function closingServer(t) {
+  const closing = net.createServer((socket) => {
+    closing.got = (closing.got || 0) + 1;
+    socket.on("error", () => {});
+    socket.on("data", () => {});
+    socket.end();
+  });
+  await new Promise((resolve) => closing.listen(0, "127.0.0.1", resolve));
+  t.after(() => closing.close());
+  return { closing, at: (name) => `https://127.0.0.1:${closing.address().port}/${name}` };
+}
+
+// Pages whose headings are in Arial and whose body text is in Georgia by the
+// rules of a style element, with what more the given head and body hold.
+const PLAIN_RULES = "<style>body{font-family:Georgia,serif}h1{font-family:Arial,sans-serif}</style>";
+const plainPage = (head = "", body = "") => ({ body: `<!doctype html><html><head><meta charset="utf-8"><title>Sheets</title>${PLAIN_RULES}${head}</head><body><h1>Sheets</h1><p>A page whose fonts come from its own style element.</p>${body}</body></html>` });
+
+// Measured in Chrome 155: the browser asked for a print sheet, an alternate
+// one, one whose media the window of 1600 by 900 does not match, a preload,
+// a sheet an @import for print in a sheet of the page's origin names, and one
+// an @import in a print sheet of another origin names, each as a request of
+// the type Stylesheet of the page's own document, as it did for a sheet a
+// script links. A page can switch a print sheet or a preload on once it
+// loads, by its link's own load handler or by a load listener of the
+// document in the capture phase, and none of them is passed over.
+test("a style sheet of the page lost with its connection closed under it makes no kit whatever asked for it and whether or not the page applies it on screen: a print link, an alternate link, a link whose media the window does not match, a preload that its own load handler or a load listener of the document in the capture phase would switch on, an @import for print in a sheet of the page's origin, an @import in a print sheet of another origin and a link a script adds, where every case made the kit the page gives without the sheet", { skip: noBrowser, timeout: 240_000 }, async (t) => {
+  const { at } = await closingServer(t);
+  const link = (href, more = "") => `<link rel="stylesheet" href="${href}"${more}>`;
+  const css = (body) => ({ type: "text/css", body });
+  // A sheet of another origin, as one of another port is, which the page
+  // links without leave to read its rules.
+  const other = await serve({ "/far.css": css(`@import url("${at("far-child.css")}");`) });
+  t.after(() => other.server.close());
+  const { server, origin } = await serve({
+    "/print": plainPage(link(at("print.css"), ' media="print"')),
+    "/alternate": plainPage(`<link rel="alternate stylesheet" title="Other" href="${at("alternate.css")}">`),
+    "/narrow": plainPage(link(at("narrow.css"), ' media="(max-width: 1px)"')),
+    "/preload": plainPage(`<link rel="preload" as="style" id="pp" href="${at("preload.css")}"><script>document.getElementById("pp").onload = function () { this.rel = "stylesheet"; };</script>`),
+    "/capture": plainPage(`<script>document.addEventListener("load", (event) => { const link = event.target; if (link.rel === "preload" && link.as === "style") link.rel = "stylesheet"; }, true);</script><link rel="preload" as="style" href="${at("capture.css")}">`),
+    "/importprint": plainPage(link("/parent-print.css")),
+    "/parent-print.css": css(`@import url("${at("child-print.css")}") print;`),
+    "/farprint": plainPage(link(`${other.origin}/far.css`, ' media="print"')),
+    "/made": plainPage("", `<script>const made = document.createElement("link"); made.rel = "stylesheet"; made.href = ${JSON.stringify(at("made.css"))}; document.head.append(made);</script>`),
+  });
+  t.after(() => server.close());
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-anysheet-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  // What each run ended with, every page read before any is judged, so that
+  // a failure names each kind of sheet that was passed over.
+  const wanted = {};
+  const found = {};
+  const written = [];
+  for (const [name, sheet] of [
+    ["print", at("print.css")],
+    ["alternate", at("alternate.css")],
+    ["narrow", at("narrow.css")],
+    ["preload", at("preload.css")],
+    ["capture", at("capture.css")],
+    ["importprint", at("child-print.css")],
+    ["farprint", at("far-child.css")],
+    ["made", at("made.css")],
+  ]) {
+    const dir = path.join(parent, name);
+    wanted[name] = `${origin}/${name} lost its style sheet ${sheet} while it was read (net::ERR_CONNECTION_CLOSED), so no kit was made: read without it, the page may not draw the fonts it asks for. Try again, or check the page in a normal browser.`;
+    found[name] = await makeFontKit(`${origin}/${name}`, { dir }).then(
+      ({ kit }) => `a kit of ${kit.families.map(({ name: family }) => family).join(", ")}`,
+      (err) => err.message,
+    );
+    if (fs.existsSync(dir)) written.push(name);
+  }
+  assert.deepEqual(found, wanted);
+  assert.deepEqual(written, [], "nothing was written");
+});
+
+// A page that links a print sheet from its load event, whose server holds
+// the sheet, so that it is still on its way when the read ends, and one
+// whose own Content-Security-Policy keeps out a sheet of another origin,
+// which Chrome 155 told as failed with no error text and the blocked reason
+// csp. Then a sheet of another origin linked with crossorigin, whose server
+// sends no Access-Control-Allow-Origin, which CORS refuses, and one served
+// as text/plain with nosniff, which ORB blocks: Chrome 155 told the first as
+// failed with net::ERR_FAILED and a CORS error, the second with
+// net::ERR_BLOCKED_BY_ORB, neither with a blocked reason.
+test("a style sheet still on its way when the read ends is noted as one that did not load, and one the page's own Content-Security-Policy keeps out, one CORS refuses and one ORB blocks are not, as every visitor's browser keeps them out, where none got a note", { skip: noBrowser, timeout: 120_000 }, async (t) => {
+  const other = await serve({
+    "/kept-out.css": { type: "text/css", body: "h1{font-family:Verdana,sans-serif}" },
+    "/no-cors.css": { type: "text/css", body: "h1{font-family:Verdana,sans-serif}" },
+    "/plain.css": { type: "text/plain", headers: { "x-content-type-options": "nosniff" }, body: "h1{font-family:Verdana,sans-serif}" },
+  });
+  t.after(() => other.server.close());
+  const { server, origin } = await serve({
+    "/plain": plainPage(),
+    "/coming": plainPage("", '<script>addEventListener("load", () => { const link = document.createElement("link"); link.rel = "stylesheet"; link.media = "print"; link.href = "/held.css"; document.head.append(link); });</script>'),
+    "/held.css": { hold: true },
+    "/policy": plainPage(`<meta http-equiv="Content-Security-Policy" content="style-src 'self' 'unsafe-inline'"><link rel="stylesheet" href="${other.origin}/kept-out.css">`),
+    "/cors": plainPage(`<link rel="stylesheet" crossorigin href="${other.origin}/no-cors.css">`),
+    "/orb": plainPage(`<link rel="stylesheet" href="${other.origin}/plain.css">`),
+  });
+  t.after(() => server.close());
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-coming-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const read = async (name) => {
+    const { kit } = await makeFontKit(`${origin}/${name}`, { dir: path.join(parent, name) });
+    return { roles: kit.roles, families: kit.families, notes: kit.notes };
+  };
+  const plain = await read("plain");
+  assert.deepEqual(plain.notes, []);
+  assert.deepEqual(await read("coming"), { ...plain, notes: [`The style sheet ${origin}/held.css did not load while the page was read: fonts it asks for may be missing from the kit.`] });
+  assert.deepEqual(await read("policy"), plain);
+  assert.deepEqual(await read("cors"), plain);
+  assert.deepEqual(await read("orb"), plain);
+});
+
+test("a bot check served instead of the page that lost a style sheet with its connection closed under it is told as a bot check, as 0.1.6 told it", { skip: noBrowser }, async (t) => {
+  const { at } = await closingServer(t);
+  const { server, origin } = await serve({ "/": { body: `<!doctype html><html><head><title>Just a moment...</title><link rel="stylesheet" href="${at("check.css")}"></head><body><p>Checking your browser.</p></body></html>` } });
+  t.after(() => server.close());
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-checklost-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  await assert.rejects(makeFontKit(origin, { dir: path.join(parent, "kit") }), {
+    message: `${origin}/ answered with a bot check ("Just a moment...") instead of its page, so no kit was made. Open the site in a normal browser and try again later.`,
+  });
+});
+
+// A page three screens high whose scroll, once the walk has brought it back
+// to the top, starts a font the server holds and then adds a style sheet at
+// the given address a second later: the read waits for the font, so the
+// sheet is lost after the walk and before the read ends. The font is
+// answered, with 404, only once the sheet's server has been reached and a
+// second more has passed, so the read cannot end before the sheet is lost.
+function lateSheetPage(sheet) {
+  return {
+    body: `<!doctype html><html><head><meta charset="utf-8"><title>Late</title>${PLAIN_RULES}</head><body><h1>Late</h1><p>A page that adds a style sheet once it is scrolled back to its top.</p><div style="height:2700px"></div><p>End.</p><script>
+let most = 0;
+addEventListener("scroll", () => {
+  most = Math.max(most, scrollY);
+  if (scrollY !== 0 || most === 0 || window.late) return;
+  window.late = true;
+  const face = new FontFace("Late", "url(/late.woff2)");
+  document.fonts.add(face);
+  face.load().catch(() => {});
+  setTimeout(() => {
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = ${JSON.stringify(sheet)};
+    document.head.append(link);
+  }, 1000);
+});
+</script></body></html>`,
+  };
+}
+
+// The page of lateSheetPage at the address the promise gives, its font held
+// until the sheet's server has been reached (reached, how many times it was
+// so far) and a second more has passed, five seconds at most.
+async function lateSheetSite(t, sheet, reached) {
+  const held = [];
+  const server = http.createServer((req, res) => {
+    if (req.url === "/") return void res.writeHead(200, { "content-type": "text/html" }).end(lateSheetPage(sheet).body);
+    if (req.url !== "/late.woff2") return void res.writeHead(404).end();
+    const before = reached();
+    const until = Date.now() + 4_000;
+    const timer = setInterval(() => {
+      if (reached() === before && Date.now() < until) return;
+      clearInterval(timer);
+      setTimeout(() => res.writeHead(404).end(), 1_000);
+    }, 50);
+    held.push(timer);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    held.forEach(clearInterval);
+    server.closeAllConnections();
+    server.close();
+  });
+  return `http://127.0.0.1:${server.address().port}/`;
+}
+
+test("a style sheet lost after the walk down the page, while the read still waits for a font, makes no kit when its connection was closed under it, as the check comes at the end of the read, where the kit said nothing of it", { skip: noBrowser, timeout: 120_000 }, async (t) => {
+  const { closing, at } = await closingServer(t);
+  const page = await lateSheetSite(t, at("late.css"), () => closing.got || 0);
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-latesheet-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const dir = path.join(parent, "kit");
+  await assert.rejects(makeFontKit(page, { dir }), {
+    message: `${page} lost its style sheet ${at("late.css")} while it was read (net::ERR_CONNECTION_CLOSED), so no kit was made: read without it, the page may not draw the fonts it asks for. Try again, or check the page in a normal browser.`,
+  });
+  assert.equal(fs.existsSync(dir), false, "nothing was written");
+});
+
+test("a style sheet lost after the walk down the page, while the read still waits for a font, with an error that leaves a kit is noted in it, as the check comes at the end of the read, where the kit said nothing of it", { skip: noBrowser, timeout: 120_000 }, async (t) => {
+  // Reads a request and ends the connection with no answer, which Chrome
+  // 155 told as net::ERR_EMPTY_RESPONSE.
+  const empty = net.createServer((socket) => {
+    socket.on("error", () => {});
+    let got = "";
+    socket.on("data", (chunk) => {
+      got += chunk;
+      if (!got.includes("\r\n\r\n")) return;
+      empty.got = (empty.got || 0) + 1;
+      socket.end();
+    });
+  });
+  await new Promise((resolve) => empty.listen(0, "127.0.0.1", resolve));
+  t.after(() => empty.close());
+  const unanswered = `http://127.0.0.1:${empty.address().port}/late.css`;
+  const page = await lateSheetSite(t, unanswered, () => empty.got || 0);
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-latesheet-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const { kit } = await makeFontKit(page, { dir: path.join(parent, "kit") });
+  assert.deepEqual(
+    kit.notes.filter((note) => note.startsWith("The style sheet")),
+    [`The style sheet ${unanswered} did not load while the page was read (net::ERR_EMPTY_RESPONSE): fonts it asks for may be missing from the kit.`],
+  );
+});
+
+test("a page that keeps the wheel from moving it gets no note on the walk when the run is short of time before its first step, as it gets none with time enough, and one the wheel can move is said to have run short, where neither got a note", { skip: noBrowser, timeout: 120_000 }, async (t) => {
+  // Pages exactly 18,000 pixels high in a window 900 high; one whose html
+  // hides what overflows it, and one whose body does, with html leaving both
+  // ways visible, so that the window takes the body's overflow.
+  const page = (more) => ({ body: `<!doctype html><html><head><meta charset="utf-8"><title>Tall</title>${PLAIN_RULES}<style>html,body,h1,p{margin:0}body{height:18000px}${more}</style></head><body><h1>Tall</h1><p>A page higher than the window.</p></body></html>` });
+  const { server, origin } = await serve({ "/still": page("html{overflow:hidden}"), "/still-body": page("body{overflow:hidden}"), "/moves": page("") });
+  t.after(() => server.close());
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-still-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  // The least time a run is given, as by --timeout 30, which leaves the walk
+  // less than the 30 s it keeps for reading the page.
+  const still = await makeFontKit(`${origin}/still`, { dir: path.join(parent, "still"), timeLimit: 30_000 });
+  assert.deepEqual(still.kit.notes, []);
+  const stillBody = await makeFontKit(`${origin}/still-body`, { dir: path.join(parent, "still-body"), timeLimit: 30_000 });
+  assert.deepEqual(stillBody.kit.notes, [], "a page whose body hides what overflows it");
+  const moves = await makeFontKit(`${origin}/moves`, { dir: path.join(parent, "moves"), timeLimit: 30_000 });
+  assert.deepEqual(moves.kit.notes, ["The run's time ran short before the page was scrolled to its end (read down to 900 of 18,000 pixels): fonts used only further down may be missing from the kit. Give it more time with --timeout."]);
+});
+
+// An app shell as many are: html and body hide what overflows them, and the
+// content scrolls in an element that fills the window. A script adds a code
+// block in a web font once a mark 6,000 pixels down that element comes into
+// view, as pages that render their sections on the way down do. On Chrome
+// 155 the kit of such a page had no code role, no file of its font and no
+// note, where the same content in a page whose window scrolls gave both.
+// The element can stand in an open shadow root, as Ionic's ion-content has
+// its scroller: with the content slotted into it (/slotted), with a spacer in
+// the shadow root of an element inside it (/nested), or in the shadow root
+// of an element that stands in the shadow root of the page's element
+// (/deep); or the page's own element scrolls and holds an element whose
+// shadow root holds the spacer (/host-out). The walk looks for the large
+// elements that scroll in the document and in every open shadow root in it,
+// and without the look into shadow roots it found none of /slotted, /nested
+// and /deep on Chrome 155. In /shell-pre the element holds a block of code
+// 300 pixels high with 3,000 inside across the window's middle at the first
+// step, too small to be walked: the element is walked past it to its end, so
+// the code block the script adds is in the kit, while the code role stays
+// the browser's monospace that the block's lines are drawn in.
+test("a page that scrolls in an element filling the window, in the page or in an open shadow root, is walked in that element, so a code block its script adds on the way down, in a web font, is in the kit, as it is where the window scrolls, where it was missing and nothing said so", { skip: noBrowser, timeout: 120_000 }, async (t) => {
+  const mono = interAs({ names: { 1: "Probe Mono", 2: "Regular", 4: "Probe Mono Regular", 6: "ProbeMono-Regular" } });
+  const lazy = `<script>new IntersectionObserver((entries, observer) => { if (!entries.some((entry) => entry.isIntersecting)) return; observer.disconnect(); const code = document.createElement("code"); code.style.fontFamily = '"Probe Mono", monospace'; code.textContent = "const answer = 42;"; const pre = document.createElement("pre"); pre.append(code); document.getElementById("s").append(pre); }).observe(document.getElementById("s"));</script>`;
+  const page = (shell) => ({ body: `<!doctype html><html><head><meta charset="utf-8"><title>Lazy</title>${PLAIN_RULES}<style>@font-face { font-family: "Probe Mono"; src: url("/m.ttf") format("truetype"); }${shell ? "html, body { overflow: hidden; height: 100%; margin: 0; }" : ""}</style></head><body><div style="${shell ? "height:100%;overflow:auto" : ""}"><h1>Lazy</h1><p>The code comes further down.</p><div style="height:6000px"></div><div id="s"></div></div>${lazy}</body></html>` });
+  // An element with an open shadow root that holds the given markup.
+  const define = (name, inside) => `<script>customElements.define(${JSON.stringify(name)}, class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: "open" }).innerHTML = ${JSON.stringify(inside)}; } });</script>`;
+  const scroller = (inside) => `<div style="height:100%;overflow-y:auto">${inside}</div>`;
+  const shadowPage = (body) => ({ body: `<!doctype html><html><head><meta charset="utf-8"><title>Lazy</title>${PLAIN_RULES}<style>@font-face { font-family: "Probe Mono"; src: url("/m.ttf") format("truetype"); }html, body { overflow: hidden; height: 100%; margin: 0; } app-content, app-spacer, app-root { display: block; } app-content, app-root { height: 100%; }</style></head><body>${body}${lazy}</body></html>` });
+  const slotted = shadowPage(`${define("app-content", scroller("<slot></slot>"))}<app-content><h1>Lazy</h1><p>The code comes further down.</p><div style="height:6000px"></div><div id="s"></div></app-content>`);
+  const nested = shadowPage(`${define("app-spacer", '<div style="height:6000px"></div>')}${define("app-content", scroller('<slot name="top"></slot><app-spacer></app-spacer><slot></slot>'))}<app-content><div slot="top"><h1>Lazy</h1><p>The code comes further down.</p></div><div id="s"></div></app-content>`);
+  const deep = shadowPage(`${define("app-layout", scroller('<slot name="top"></slot><div style="height:6000px"></div><slot></slot>'))}${define("app-root", '<style>app-layout { display: block; height: 100%; }</style><app-layout><slot name="top" slot="top"></slot><slot></slot></app-layout>')}<app-root><div slot="top"><h1>Lazy</h1><p>The code comes further down.</p></div><div id="s"></div></app-root>`);
+  const hostOut = shadowPage(`${define("app-spacer", '<div style="height:6000px"></div>')}<div style="height:100%;overflow:auto"><h1>Lazy</h1><p>The code comes further down.</p><app-spacer></app-spacer><div id="s"></div></div>`);
+  const block = `<pre style="max-height:300px;overflow:auto;margin:0">${Array.from({ length: 200 }, (_, i) => `line ${i} of a long block`).join("\n")}</pre>`;
+  const shellPre = { body: `<!doctype html><html><head><meta charset="utf-8"><title>Lazy</title>${PLAIN_RULES}<style>@font-face { font-family: "Probe Mono"; src: url("/m.ttf") format("truetype"); }html, body { overflow: hidden; height: 100%; margin: 0; } body > div { padding: 0 8px; }</style></head><body><div style="height:100%;overflow:auto"><h1>Lazy</h1><p>The code comes further down.</p><div style="height:200px"></div>${block}<div style="height:6000px"></div><div id="s"></div></div>${lazy}</body></html>` };
+  const { server, origin } = await serve({ "/shell": page(true), "/window": page(false), "/slotted": slotted, "/nested": nested, "/deep": deep, "/host-out": hostOut, "/shell-pre": shellPre, "/m.ttf": { type: "font/ttf", body: mono } });
+  t.after(() => server.close());
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-shell-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  for (const route of ["/window", "/shell", "/slotted", "/nested", "/deep", "/host-out"]) {
+    const { kit } = await makeFontKit(`${origin}${route}`, { dir: path.join(parent, route.slice(1)), timeLimit: 60_000 });
+    assert.equal(kit.roles.code && kit.roles.code.family, "Probe Mono", `${route}: the code block's font is the code role's`);
+    assert.ok(kit.families.some((family) => family.name === "Probe Mono" && family.files.length === 1), `${route}: its file is in the kit`);
+    assert.deepEqual(kit.notes, [], route);
+  }
+  const { kit } = await makeFontKit(`${origin}/shell-pre`, { dir: path.join(parent, "shell-pre"), timeLimit: 60_000 });
+  assert.ok(kit.families.some((family) => family.name === "Probe Mono" && family.files.length === 1), "/shell-pre: the code block's font and its file are in the kit");
+  assert.deepEqual(kit.notes, [], "/shell-pre");
+});
+
+// The pages of the walk's tests below, as pages that render their sections on
+// the way down: each holds a mark (#s) past which a script adds a code block
+// in Probe Mono, a web font, once the mark comes into view. walkKits serves
+// them and makes the kit of each route, a path with a fragment where given,
+// and hasMono says whether a kit holds that font's file.
+const WALK_MONO = interAs({ names: { 1: "Probe Mono", 2: "Regular", 4: "Probe Mono Regular", 6: "ProbeMono-Regular" } });
+const WALK_LAZY = `<script>new IntersectionObserver((entries, observer) => { if (!entries.some((entry) => entry.isIntersecting)) return; observer.disconnect(); const code = document.createElement("code"); code.style.fontFamily = '"Probe Mono", monospace'; code.textContent = "const answer = 42;"; const pre = document.createElement("pre"); pre.append(code); document.getElementById("s").append(pre); }).observe(document.getElementById("s"));</script>`;
+const walkPage = (style, body, more = "") => ({ body: `<!doctype html><html><head><meta charset="utf-8"><title>Lazy</title>${PLAIN_RULES}<style>@font-face { font-family: "Probe Mono"; src: url("/m.ttf") format("truetype"); }${style}</style></head><body>${body}${WALK_LAZY}${more}</body></html>` });
+const WALK_SHELL = "html, body { overflow: hidden; height: 100%; margin: 0; }";
+const WALK_TOP = "<h1>Lazy</h1><p>The code comes further down.</p>";
+// A block of code 300 pixels high with 200 lines in it, about 3,000 pixels.
+const WALK_BLOCK = `<pre style="max-height:300px;overflow:auto;margin:0">${Array.from({ length: 200 }, (_, i) => `line ${i} of a long block`).join("\n")}</pre>`;
+// A frame 400 pixels high, as wide as the page, whose document scrolls.
+const walkFrame = (inside) => `<iframe style="display:block;width:100%;height:400px;border:0" srcdoc="${inside.replace(/"/g, "&quot;")}"></iframe>`;
+const WALK_FRAMED = `<div style="height:300px;overflow:hidden">${WALK_TOP}</div>${walkFrame(`<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0">${Array.from({ length: 300 }, (_, i) => `<p>Inside ${i}</p>`).join("")}</body></html>`)}<div style="height:6000px"></div><div id="s"></div>`;
+// A script that takes every wheel over the element of the given class and
+// moves nothing, as a map or a code editor of its own does.
+const walkTaker = (name) => `<script>document.querySelector(${JSON.stringify(`.${name}`)}).addEventListener("wheel", (event) => event.preventDefault(), { passive: false });</script>`;
+async function walkKits(t, pages, routes) {
+  const { server, origin } = await serve({ ...pages, "/m.ttf": { type: "font/ttf", body: WALK_MONO } });
+  t.after(() => server.close());
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-walk-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const kits = {};
+  for (const route of routes) {
+    const { kit } = await makeFontKit(`${origin}${route}`, { dir: path.join(parent, route.slice(1).replace(/[^a-z0-9-]/g, "-")), timeLimit: 60_000 });
+    kits[route] = kit;
+  }
+  return kits;
+}
+const hasMono = (kit) => kit.families.some((family) => family.name === "Probe Mono" && family.files.length === 1);
+
+// A page whose window scrolls, with something at the window's middle that
+// takes the wheel on the way down: a block of code as wide as the body under
+// its default margins, where it lies across the middle at the first step
+// (/pre) or at the second (/pre-low), or at the first step of a page 27,622
+// pixels high (/mid-pre); a frame as wide as the window (/frame); a box that
+// takes every wheel and moves nothing, as a map does (/map); and a block of
+// code in the content beside a nav fixed at the left, across the middle at
+// the fourth step (/docs-wheel). The step the wheel does not make is made by
+// scrollBy in easyfontkit's own world, and the window walked on to its end.
+// On Chrome 155 0.1.6 stopped at each of them but the map, which its try at
+// the window's left edge passed, and those kits had no file of the code
+// block's font and no note.
+test("a page whose window scrolls past a block of code, a frame or a map at the window's middle that takes the wheel is walked on to its end by scrollBy, so a code block its script adds further down, in a web font, is in the kit with no note, where the walk stopped at the block of code and the frame", { skip: noBrowser, timeout: 180_000 }, async (t) => {
+  const kits = await walkKits(t, {
+    "/pre": walkPage("", `${WALK_TOP}<div style="height:200px"></div>${WALK_BLOCK}<div style="height:6000px"></div><div id="s"></div>`),
+    "/pre-low": walkPage("", `${WALK_TOP}<div style="height:900px"></div>${WALK_BLOCK}<div style="height:6000px"></div><div id="s"></div>`),
+    "/mid-pre": walkPage("", `${WALK_TOP}<div style="height:200px"></div>${WALK_BLOCK}<div style="height:27000px"></div><div id="s"></div>`),
+    "/frame": walkPage("html, body { margin: 0; }", WALK_FRAMED),
+    "/map": walkPage("html, body { margin: 0; }", `${WALK_TOP}<div style="height:200px"></div><div class="map" style="width:600px;height:400px;margin:0 auto">Map</div><div style="height:6000px"></div><div id="s"></div>`, walkTaker("map")),
+    "/docs-wheel": walkPage("html, body { margin: 0; } nav { position: fixed; top: 0; left: 0; width: 250px; height: 100vh; overflow-y: auto; } main { margin-left: 260px; }", `<nav><div style="height:12000px">Nav</div></nav><main>${WALK_TOP}<div style="height:2400px"></div>${WALK_BLOCK}<div style="height:18000px"></div><div id="s"></div></main>`),
+  }, ["/pre", "/pre-low", "/mid-pre", "/frame", "/map", "/docs-wheel"]);
+  for (const [route, kit] of Object.entries(kits)) {
+    assert.ok(hasMono(kit), `${route}: the code block's font and its file are in the kit`);
+    assert.deepEqual(kit.notes, [], route);
+  }
+});
+
+// Pages that scroll their content in a large element: app shells whose html
+// and body hide what overflows them, with the element filling the window and
+// holding a frame as wide as it (/shell-frame), a box at its middle that
+// takes the wheel, as a map does (/shell-map), a box 600 pixels wide that
+// scrolls with such content in it (/shell-narrow), a block of code across the
+// middle 900 pixels down (/shell-pre-low), or an element as wide that scrolls
+// 600 pixels high with a frame in it whose document 40 steps never take to
+// its end (/shell-nested); one whose element is 100vh high under the body's
+// default margins, so the window's content is 916 pixels high and cannot move
+// (/margin-frame); one beside a nav 250 pixels wide that scrolls
+// (/shell-sidebar); a page under the body's default margins whose element
+// beside a nav that does not scroll leaves the window 16 pixels to move
+// (/margin-nav); and one whose body scrolls under html that hides what
+// overflows it (/body-scroller). Each large element is walked from its top to
+// its end by its scrollTop, the largest first, after the window. On Chrome
+// 155 0.1.6 walked none of them, and its kits had no file of the code
+// block's font and no note.
+test("a page that scrolls its content in a large element, as an app shell does, beside a nav or holding a frame, a map, a box that scrolls or a second large element, is walked in each such element to its end, so a code block its script adds further down, in a web font, is in the kit with no note, where it was not walked and the code block's font was missing from the kit, with no note", { skip: noBrowser, timeout: 180_000 }, async (t) => {
+  const shell = (inside) => walkPage(WALK_SHELL, `<div style="height:100%;overflow:auto">${inside}</div>`);
+  const endless = `<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0;height:200000px"><p>Inside</p></body></html>`;
+  const kits = await walkKits(t, {
+    "/shell-frame": shell(WALK_FRAMED),
+    "/shell-map": walkPage(WALK_SHELL, `<div style="height:100%;overflow:auto">${WALK_TOP}<div style="height:200px"></div><div class="map" style="width:600px;height:400px;margin:0 auto">Map</div><div style="height:6000px"></div><div id="s"></div></div>`, walkTaker("map")),
+    "/shell-narrow": walkPage(WALK_SHELL, `<div style="height:100%;overflow:auto">${WALK_TOP}<div style="height:200px"></div><div style="width:600px;height:300px;margin:0 auto;overflow:auto"><div class="editor" style="height:3000px">Editor</div></div><div style="height:6000px"></div><div id="s"></div></div>`, walkTaker("editor")),
+    "/shell-pre-low": shell(`${WALK_TOP}<div style="height:900px"></div>${WALK_BLOCK}<div style="height:6000px"></div><div id="s"></div>`),
+    "/shell-nested": shell(`<div style="height:300px;overflow:hidden">${WALK_TOP}</div><div style="max-height:600px;overflow:auto">${walkFrame(endless)}<div style="height:1000px"></div></div><div style="height:6000px"></div><div id="s"></div>`),
+    "/margin-frame": walkPage("html, body { overflow: hidden; }", `<div style="height:100vh;overflow:auto">${WALK_FRAMED}</div>`),
+    "/shell-sidebar": walkPage(WALK_SHELL, `<div style="display:flex;height:100%"><nav style="width:250px;overflow:auto"><div style="height:3000px">Nav</div></nav><div style="flex:1;overflow:auto">${WALK_FRAMED}</div></div>`),
+    "/margin-nav": walkPage("", `<div style="display:flex;height:100vh"><nav style="width:250px">Nav</nav><main style="flex:1;overflow:auto">${WALK_TOP}<div style="height:6000px"></div><div id="s"></div></main></div>`),
+    "/body-scroller": walkPage("html { overflow: hidden; height: 100%; } body { overflow: auto; height: 100%; margin: 0; }", `${WALK_TOP}<div style="height:6000px"></div><div id="s"></div>`),
+  }, ["/shell-frame", "/shell-map", "/shell-narrow", "/shell-pre-low", "/shell-nested", "/margin-frame", "/shell-sidebar", "/margin-nav", "/body-scroller"]);
+  for (const [route, kit] of Object.entries(kits)) {
+    assert.ok(hasMono(kit), `${route}: the code block's font and its file are in the kit`);
+    assert.deepEqual(kit.notes, [], route);
+  }
+});
+
+// What the walk leaves out: a nav fixed at the left, 250 pixels wide with
+// 12,000 inside, that the page scrolls to 1,500 on load as a docs site scrolls
+// its active link into view (/docs-scrolled); a box 400 pixels high with
+// 12,000 inside at the page's foot, which the page scrolls to 1,500
+// (/end-box); an element as large as the one that holds the content, first in
+// the document, with 60,000 pixels inside, hidden (/hidden-first) or with its
+// overflow hidden (/stage-first); body with overflow-y auto where the window
+// takes its overflow, as html leaves both ways visible (/body-window); a
+// window whose html hides what overflows it, which a visitor cannot scroll,
+// with the mark 6,000 pixels down (/still-mark); and a block of code 600
+// pixels wide and 300 high at the foot of a page whose window scrolls
+// (/window-pre-end), too small to be walked. Walked, the nav and the box
+// would be read once the window is at its end: on Chrome 155, with the rule
+// on an element's size taken out of the walk, the kit of /docs-scrolled said
+// that the run stopped at its 40th screen, 9,540 pixels down the nav's
+// 12,000, though the page was read to its end. 0.1.6, which walked no
+// element, gave both the file and no note. Walked, the hidden element or the
+// one whose overflow is hidden would take the 40 steps or stop the walk
+// before the content is read.
+test("the walk leaves out a nav at the side and a box at the page's foot, though the page scrolled them, an element hidden or whose overflow is hidden, body where the window takes its overflow, and a window that hides what overflows it, so a page read to its end gets no note", { skip: noBrowser, timeout: 180_000 }, async (t) => {
+  const kits = await walkKits(t, {
+    "/docs-scrolled": walkPage("html, body { margin: 0; } nav { position: fixed; top: 0; left: 0; width: 250px; height: 100vh; overflow-y: auto; } main { margin-left: 260px; }", `<nav><div style="height:12000px">Nav</div></nav><main>${WALK_TOP}<div style="height:20000px"></div><div id="s"></div></main>`, `<script>document.querySelector("nav").scrollTop = 1500;</script>`),
+    "/end-box": walkPage("html, body { margin: 0; }", `${WALK_TOP}<div style="height:20000px"></div><div id="s"></div><div class="log" style="height:400px;overflow:auto"><div style="height:12000px">Log</div></div><div style="height:250px"></div>`, `<script>document.querySelector(".log").scrollTop = 1500;</script>`),
+    "/hidden-first": walkPage(WALK_SHELL, `<div style="position:absolute;inset:0;overflow:auto;visibility:hidden"><div style="height:60000px">Hidden</div></div><div style="height:100%;overflow:auto">${WALK_TOP}<div style="height:6000px"></div><div id="s"></div></div>`),
+    "/stage-first": walkPage(WALK_SHELL, `<div style="position:absolute;inset:0;overflow:hidden"><div style="height:60000px">Stage</div></div><div style="position:relative;height:100%;overflow:auto">${WALK_TOP}<div style="height:6000px"></div><div id="s"></div></div>`),
+    "/body-window": walkPage("html { height: 100%; } body { overflow-y: auto; height: 100%; margin: 0; }", `${WALK_TOP}<div style="height:6000px"></div><div id="s"></div>`),
+    "/still-mark": walkPage("html { overflow: hidden; } html, body { margin: 0; }", `${WALK_TOP}<div style="height:6000px"></div><div id="s"></div>`),
+    "/window-pre-end": walkPage("", `${WALK_TOP}<div style="height:6000px"></div><div id="s"></div><div style="height:200px"></div>${WALK_BLOCK.replace("margin:0", "width:600px;margin:0 auto")}<div style="height:300px"></div>`),
+  }, ["/docs-scrolled", "/end-box", "/hidden-first", "/stage-first", "/body-window", "/still-mark", "/window-pre-end"]);
+  for (const route of ["/docs-scrolled", "/end-box", "/hidden-first", "/stage-first", "/body-window", "/window-pre-end"]) {
+    assert.ok(hasMono(kits[route]), `${route}: the code block's font and its file are in the kit`);
+    assert.deepEqual(kits[route].notes, [], route);
+  }
+  assert.ok(!hasMono(kits["/still-mark"]), "/still-mark: the window a visitor cannot scroll is not scrolled to the mark");
+  assert.deepEqual(kits["/still-mark"].notes, [], "/still-mark");
+});
+
+// The walk starts from the top, brings each element it walks into view, and
+// walks the largest first. A page asked for with a fragment that names an
+// element at its foot (/end-anchor#end) opens there, with the mark 3,000
+// pixels down: on Chrome 155 0.1.6 walked it from its foot, and its kit had no
+// file of the code block's font and no note. A panel 600 pixels high that
+// scrolls, with the mark at its foot, 3,000 pixels down a page whose window
+// scrolls (/window-panel), is out of view once the window is at its end;
+// walked there, the mark would never come into view. Two sections side by side
+// that scroll, each with 20,000 pixels inside, the one 600 pixels wide first
+// in the document and the one 1,000 wide, which holds the mark, second
+// (/two-panels): the larger one, 20,400 pixels of fixed heights inside, is
+// walked to its end first in 28 steps and the other gets the 12 left of the
+// 40, so the note names it with its figures. An app shell whose script scrolls
+// its element 3,000 pixels down as the page loads, as one that puts back where
+// a visitor was, with the mark 1,500 pixels down (/shell-restored): the
+// element too is walked from its top.
+test("the walk starts from the top of the page, brings each element it walks into view and walks the largest first, so a page asked for with a fragment near its foot and a panel further up the page give their code blocks, and a walk cut at its 40th step names the element it ended in, where the walk went down from the fragment", { skip: noBrowser, timeout: 180_000 }, async (t) => {
+  const kits = await walkKits(t, {
+    "/end-anchor": walkPage("html, body { margin: 0; }", `${WALK_TOP}<div style="height:3000px"></div><div id="s"></div><div style="height:6000px"></div><p id="end">The end</p><div style="height:300px"></div>`),
+    "/window-panel": walkPage("html, body { margin: 0; }", `${WALK_TOP}<div style="height:3000px"></div><div style="height:600px;overflow:auto"><div style="height:5000px">Panel</div><div id="s"></div></div><div style="height:3000px"></div>`),
+    "/two-panels": walkPage(WALK_SHELL, `<div style="display:flex;height:100%"><section id="small" style="width:600px;height:100%;overflow:auto"><div style="height:20000px">Small</div></section><section id="big" style="flex:1;height:100%;overflow:auto"><div style="height:300px;overflow:hidden">${WALK_TOP}</div><div style="height:20000px"></div><div style="height:100px;overflow:hidden"><div id="s"></div></div></section></div>`),
+    "/shell-restored": walkPage(WALK_SHELL, `<div id="app" style="height:100%;overflow:auto">${WALK_TOP}<div style="height:1500px"></div><div id="s"></div><div style="height:6000px"></div></div>`, `<script>document.getElementById("app").scrollTop = 3000;</script>`),
+  }, ["/end-anchor#end", "/window-panel", "/two-panels", "/shell-restored"]);
+  for (const route of ["/end-anchor#end", "/window-panel", "/shell-restored"]) {
+    assert.ok(hasMono(kits[route]), `${route}: the code block's font and its file are in the kit`);
+    assert.deepEqual(kits[route].notes, [], route);
+  }
+  assert.ok(hasMono(kits["/two-panels"]), "/two-panels: the larger section walked first");
+  assert.deepEqual(kits["/two-panels"].notes, ["The run scrolls at most 40 screens, of the page and of the elements that scroll inside it, which took it 9,540 of the 20,000 pixels of the element section#small down: fonts used only further down in it may be missing from the kit."]);
+});
+
+// A page of fixed heights, 6,200 pixels in all, whose script hides the
+// overflow of what scrolls it once a mark 2,200 pixels down comes into view:
+// its body, which the window takes (/window-lock), or the element of an app
+// shell (/shell-lock), at the second step. The walk ends where it stopped,
+// with that one's figures, the element named by its id. On Chrome 155 0.1.6
+// said nothing of either.
+test("a page whose script stops its scrolling on the way down, in its window or in the element it scrolls in, gets a note that says how far down that one was read, the element named, where the kit said nothing", { skip: noBrowser, timeout: 120_000 }, async (t) => {
+  const locked = `<div style="height:300px;overflow:hidden">${WALK_TOP}</div><div style="height:1900px"></div><div id="lock"></div><div style="height:4000px"></div><div id="s"></div>`;
+  const lock = (target) => `<script>new IntersectionObserver((entries, observer) => { if (!entries.some((entry) => entry.isIntersecting)) return; observer.disconnect(); ${target}.style.overflow = "hidden"; }).observe(document.getElementById("lock"));</script>`;
+  const kits = await walkKits(t, {
+    "/window-lock": walkPage("html, body { margin: 0; }", locked, lock("document.body")),
+    "/shell-lock": walkPage(WALK_SHELL, `<div id="app" style="height:100%;overflow:auto">${locked}</div>`, lock('document.getElementById("app")')),
+  }, ["/window-lock", "/shell-lock"]);
+  assert.deepEqual(kits["/window-lock"].notes, ["The page stopped scrolling before its end (read down to 2,340 of 6,200 pixels), as when its script stops it on the way down: fonts used only further down may be missing from the kit."]);
+  assert.deepEqual(kits["/shell-lock"].notes, ["The element div#app, which scrolls inside the page, stopped moving before its end (read down to 2,340 of its 6,200 pixels), as when the page's script stops it on the way down: fonts used only further down in it may be missing from the kit."]);
+});
+
+// A page whose script puts its heading in, in a web font, or builds it from
+// data it asks for, where that script or that data is lost as its
+// connection is closed under the browser: at an https address of a server
+// that ends every connection, which Chrome 155 told as
+// net::ERR_CONNECTION_CLOSED. Read without it, the page has its paragraph
+// and no heading, and the heading's font is missing from the kit, which is
+// made with a note that names what was lost. Where the page shows nothing
+// without it, the run names it in place of saying the page has no text. A
+// script lost otherwise, as one whose server sends no answer
+// (net::ERR_EMPTY_RESPONSE), gets no note.
+test("a script of the page, or data its script asked for, lost as its connection was closed under the browser is named in a note of the kit, which says the fonts of what it builds may be missing and to run again, and in the message of a run whose page shows nothing without it, where the kit was made in silence", { skip: noBrowser, timeout: 180_000 }, async (t) => {
+  const { at } = await closingServer(t);
+  const empty = net.createServer((socket) => {
+    let got = "";
+    socket.on("error", () => {});
+    socket.on("data", (chunk) => {
+      got += chunk;
+      if (got.includes("\r\n\r\n")) socket.end();
+    });
+  });
+  await new Promise((resolve) => empty.listen(0, "127.0.0.1", resolve));
+  t.after(() => empty.close());
+  const silent = `http://127.0.0.1:${empty.address().port}/silent.js`;
+  const built = interAs({ names: { 1: "Built Sans", 2: "Regular", 4: "Built Sans Regular", 6: "BuiltSans-Regular" } });
+  const heading = `const h = document.createElement("h1"); h.textContent = "Built by a script"; h.style.fontFamily = '"Built Sans", sans-serif'; document.body.prepend(h);`;
+  const page = (body) => ({ body: `<!doctype html><html><head><meta charset="utf-8"><title>Built</title><style>@font-face { font-family: "Built Sans"; src: url("/built.ttf") format("truetype"); } body { font-family: Georgia, serif; }</style></head><body>${body}</body></html>` });
+  const { server, origin } = await serve({
+    "/built.ttf": { type: "font/ttf", body: built },
+    "/build.js": { type: "text/javascript", body: heading },
+    "/kept": page(`<p>A page whose heading its script puts in.</p><script src="/build.js"></script>`),
+    "/script": page(`<p>A page whose heading its script puts in.</p><script src="${at("build.js")}"></script><script src="${silent}"></script>`),
+    "/data": page(`<p>A page whose heading its script builds from data.</p><script>fetch(${JSON.stringify(at("heading.json"))}).then((answer) => answer.json()).then(() => { ${heading} }).catch(() => {});</script>`),
+    "/nothing": page(`<script src="${at("build.js")}"></script>`),
+  });
+  t.after(() => server.close());
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-scripts-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const kitOf = async (route) => (await makeFontKit(`${origin}${route}`, { dir: path.join(parent, route.slice(1)), timeLimit: 60_000 })).kit;
+  // With its script, the heading is in Built Sans, whose file is in the kit.
+  const kept = await kitOf("/kept");
+  assert.equal(kept.roles.heading && kept.roles.heading.family, "Built Sans");
+  assert.deepEqual(kept.notes, []);
+  const script = await kitOf("/script");
+  assert.ok(!script.families.some((family) => family.name === "Built Sans"), "the heading's font is not in the kit");
+  assert.deepEqual(script.notes, [`The script ${at("build.js")} did not load while the page was read (net::ERR_CONNECTION_CLOSED): fonts of what it puts on the page may be missing from the kit. Run easyfontkit again.`]);
+  const data = await kitOf("/data");
+  assert.deepEqual(data.notes, [`The data ${at("heading.json")} that a script of the page asked for did not load while the page was read (net::ERR_CONNECTION_CLOSED): fonts of what the script makes of it may be missing from the kit. Run easyfontkit again.`]);
+  await assert.rejects(kitOf("/nothing"), { message: `${origin}/nothing lost its script ${at("build.js")} while it was read (net::ERR_CONNECTION_CLOSED), so no kit was made: read without it, the page showed no text and loaded no fonts. Try again, or check the page in a normal browser.` });
+  assert.equal(fs.existsSync(path.join(parent, "nothing")), false, "nothing written");
+});
+
+test("a page that stays blank as its style sheet never comes is named by that sheet and not by a print sheet that never comes either, whose address is less by text", { skip: noBrowser, timeout: 120_000 }, async (t) => {
+  const { server, origin } = await serve({
+    "/": { body: `<!doctype html><html><head><title>Stalls</title><link rel="stylesheet" href="/held-s.css"><link rel="stylesheet" media="print" href="/held-p.css"></head><body><h1>Stalls</h1><p>Style sheets that never come.</p></body></html>` },
+    "/held-s.css": { hold: true },
+    "/held-p.css": { hold: true },
+  });
+  t.after(() => server.close());
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-stallsprint-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  await assert.rejects(makeFontKit(origin, { dir: path.join(parent, "kit"), timeLimit: 60_000 }), {
+    message: `${origin}/ stayed blank: it waits for its style sheet ${origin}/held-s.css, which did not come, so no kit was made. Try again later, or check the page in a normal browser.`,
+  });
+});
+
 test("a bot check served instead of the page fails with a reason and leaves nothing behind", { skip: noBrowser }, async () => {
   const html = "<!doctype html><html><head><title>Just a moment...</title></head><body><p>Checking your browser.</p></body></html>";
   // Also with the error status a bot check often comes with: it is still
@@ -3135,11 +4155,11 @@ function recordingHandlers(root) {
   fs.mkdirSync(dir, { recursive: true });
   const log = path.join(root, "started.log");
   for (const name of ["xdg-open", "xdg-email", "xdg-settings", "x-www-browser", "www-browser", "sensible-browser", "gio", "kde-open", "gnome-open", "exo-open"]) {
-    fs.writeFileSync(path.join(dir, name), `#!/bin/sh\necho "$0 $*" >> '${log}'\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(dir, name), `#!/bin/sh\necho "$0 $*" >> ${shText(log)}\n`, { mode: 0o755 });
   }
   const runtime = path.join(root, "run");
   fs.mkdirSync(runtime, { recursive: true, mode: 0o700 });
-  const env = { ...process.env, PATH: `${dir}${path.delimiter}${process.env.PATH}`, DBUS_SESSION_BUS_ADDRESS: `unix:path=${path.join(runtime, "no-bus")}`, XDG_RUNTIME_DIR: runtime };
+  const env = { ...process.env, PATH: `${dir}${path.delimiter}${process.env.PATH}`, DBUS_SESSION_BUS_ADDRESS: `unix:path=${busText(path.join(runtime, "no-bus"))}`, XDG_RUNTIME_DIR: runtime };
   for (const name of ["DISPLAY", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "DESKTOP_SESSION", "BROWSER"]) delete env[name];
   return { env, started: () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8") : "") };
 }
@@ -3164,17 +4184,24 @@ print("owned", flush=True)
 GLib.MainLoop().run()
 `;
 
-// A session bus of the test's own in `root`, that starts no service of the
-// machine's, with the stand-in portal on it, as a desktop has: { address,
-// runtime, calls, close }, calls giving each call the portal got so far.
-// null where there is no dbus-daemon or no Python with Gio.
-async function privateBus(root) {
+// A session bus of the test's own, that starts no service of the machine's,
+// with the stand-in portal on it, as a desktop has: { address, runtime,
+// calls, close }, calls giving each call the portal got so far, or { skip }
+// with why there is none: no dbus-daemon, no Python with Gio, or no folder
+// whose path leaves dbus-daemon room for its socket (socketFolder). The
+// socket is the bus file of its runtime folder, where a desktop's is. The
+// address writes the socket's path as D-Bus reads it (busText), whatever
+// the temp folder's name holds. With a temp folder of 66 bytes or more, the
+// socket's path passed the 99 bytes dbus-daemon takes, and the portal never
+// came.
+async function privateBus() {
   const python = spawnSync("python3", ["-I", "-c", "import gi; gi.require_version('Gio', '2.0'); from gi.repository import Gio"], { stdio: "ignore" });
-  if (python.status !== 0 || spawnSync("dbus-daemon", ["--version"], { stdio: "ignore" }).status !== 0) return null;
-  const runtime = path.join(root, "bus");
-  fs.mkdirSync(runtime, { recursive: true, mode: 0o700 });
+  if (python.status !== 0 || spawnSync("dbus-daemon", ["--version"], { stdio: "ignore" }).status !== 0) return { skip: "no dbus-daemon, or no Python with Gio, to make a bus with a portal on it" };
+  const room = socketFolder("easyfontkit-portal-", "bus", 99);
+  if (room.skip) return room;
+  const runtime = room.folder;
   const socket = path.join(runtime, "bus");
-  fs.writeFileSync(path.join(runtime, "bus.conf"), `<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">\n<busconfig><type>session</type><listen>unix:path=${socket}</listen><auth>EXTERNAL</auth><policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy></busconfig>\n`);
+  fs.writeFileSync(path.join(runtime, "bus.conf"), `<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">\n<busconfig><type>session</type><listen>unix:path=${busText(socket)}</listen><auth>EXTERNAL</auth><policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy></busconfig>\n`);
   fs.writeFileSync(path.join(runtime, "portal.py"), PORTAL);
   const bare = { PATH: "/usr/bin:/bin" };
   const daemon = spawn("dbus-daemon", [`--config-file=${path.join(runtime, "bus.conf")}`, "--nofork", "--nopidfile"], { stdio: "ignore", env: bare });
@@ -3182,9 +4209,14 @@ async function privateBus(root) {
   const close = () => {
     if (portal) portal.kill();
     daemon.kill();
+    fs.rmSync(runtime, { recursive: true, force: true });
   };
   for (let waited = 0; waited < 10_000 && !fs.existsSync(socket); waited += 50) await sleep(50);
-  const address = `unix:path=${socket}`;
+  if (!fs.existsSync(socket)) {
+    close();
+    throw new Error(`dbus-daemon made no socket at ${socket}`);
+  }
+  const address = `unix:path=${busText(socket)}`;
   portal = spawn("python3", ["-I", path.join(runtime, "portal.py"), address], { stdio: ["ignore", "pipe", "ignore"], env: bare });
   let said = "";
   portal.stdout.on("data", (chunk) => (said += chunk));
@@ -3208,7 +4240,7 @@ test("a browser installed as a snap or a Flatpak is not said to have opened noth
   const exports = path.join(parent, "share", "flatpak", "exports", "bin");
   fs.mkdirSync(exports, { recursive: true });
   const browser = path.join(exports, "org.chromium.Chromium");
-  fs.writeFileSync(browser, `#!/bin/sh\nexec "${findChrome()}" "$@"\n`, { mode: 0o755 });
+  fs.writeFileSync(browser, `#!/bin/sh\nexec ${shText(findChrome())} "$@"\n`, { mode: 0o755 });
   const { server, origin } = await serve({
     "/": { body: '<!doctype html><html><head><title>Mail</title></head><body><h1>Write to us</h1><p>A page that wants you to write.</p><iframe src="mailto:frame@example.com" style="width:1px;height:1px;border:0"></iframe><script>setTimeout(() => (location.href = "mailto:own@example.com"), 300);</script></body></html>' },
     "/to-mail": { status: 302, headers: { location: "mailto:redirect@example.com" } },
@@ -3217,7 +4249,8 @@ test("a browser installed as a snap or a Flatpak is not said to have opened noth
   const { env, started } = recordingHandlers(parent);
   const result = await run([`${origin}/`, "--out", path.join(parent, "kit"), "--json"], { ...env, CHROME_PATH: browser });
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(JSON.parse(result.stdout).notes.sort(), [
+  // The address that reached the browser is named first, as the notes stand.
+  assert.deepEqual(JSON.parse(result.stdout).notes, [
     "The page tried to open mailto:frame@example.com, which is not a web address, in a way easyfontkit may not stop in a browser installed as a snap or a Flatpak, so the system may have opened it with a program of its own, such as the mail program.",
     "The page tried to open mailto:own@example.com, which is not a web address: it was not opened.",
   ]);
@@ -3237,8 +4270,8 @@ test("a browser installed as a snap or a Flatpak is not said to have opened noth
 test("on Linux a site's mailto: reaches no desktop portal, also when this process has a session bus with one on it: not by a frame, a frame's redirect, another site's frame that moves there, the page's own move or a redirect of the address given", { skip: noBrowser || (process.platform !== "linux" && "the desktop's portal is on Linux"), timeout: 300_000 }, async (t) => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-portal-"));
   t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
-  const bus = await privateBus(parent);
-  if (!bus) return t.skip("no dbus-daemon, or no Python with Gio, to make a bus with a portal on it");
+  const bus = await privateBus();
+  if (bus.skip) return t.skip(bus.skip);
   t.after(bus.close);
   // The bus works, and its portal writes down what it is asked to open.
   spawnSync("python3", ["-I", "-c", "import sys, gi; gi.require_version('Gio', '2.0'); from gi.repository import Gio, GLib; c = Gio.DBusConnection.new_for_address_sync(sys.argv[1], Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None); c.call_sync('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop', 'org.freedesktop.portal.OpenURI', 'OpenURI', GLib.Variant('(ssa{sv})', ('', 'mailto:control@example.com', {})), None, Gio.DBusCallFlags.NONE, 5000, None)", bus.address], { stdio: "ignore", timeout: 10_000, env: { PATH: "/usr/bin:/bin" } });
@@ -3298,15 +4331,15 @@ test("no page makes the browser start a program of this machine, by moving to ma
     const moves = await run([`${origin}/moves`, "--out", path.join(parent, "moves"), "--json"], env);
     assert.equal(moves.status, 0, moves.stderr);
     const { notes } = JSON.parse(moves.stdout);
-    // The first three of the four the page tried are named, in the order
-    // the browser told of them, which a busy machine can change, and the
-    // fourth is counted past them.
-    const four = ["mailto:hello@example.com?subject=Hi", "mailto:window@example.com", "news:comp.lang.c", "mailto:frame@example.com"];
-    const named = notes.map((note) => /^The page tried to open (.+), which is not a web address: it was not opened\.$/.exec(note)).filter(Boolean).map(([, url]) => url);
-    assert.equal(named.length, 3, notes.join("\n"));
-    assert.equal(new Set(named).size, 3, notes.join("\n"));
-    for (const url of named) assert.ok(four.includes(url), `${url}\n${notes.join("\n")}`);
-    assert.ok(notes.includes("It tried 1 more address that is not a web address as well."), notes.join("\n"));
+    // Of the four the page tried, the first three by their text are named,
+    // whatever order the browser told of them in, which a busy machine can
+    // change, and the fourth, news:comp.lang.c, is counted past them.
+    const named = ["mailto:frame@example.com", "mailto:hello@example.com?subject=Hi", "mailto:window@example.com"];
+    assert.deepEqual(
+      notes.filter((note) => /^(The page tried to open|It tried) /.test(note)),
+      [...named.map((url) => `The page tried to open ${url}, which is not a web address: it was not opened.`), "It tried 1 more address that is not a web address as well."],
+      notes.join("\n"),
+    );
     const refresh = await run([`${origin}/refresh`, "--out", path.join(parent, "refresh"), "--json"], env);
     assert.equal(refresh.status, 0, refresh.stderr);
     assert.ok(JSON.parse(refresh.stdout).notes.includes("The page tried to open mailto:refresh@example.com, which is not a web address: it was not opened."), refresh.stdout);
@@ -3342,6 +4375,99 @@ test("a page's own move to an address that is not a web address is cancelled in 
     await sleep(500);
     assert.deepEqual(await triedSoFar(cdp), [{ url: "mailto:hello@example.com", how: "cancelled" }]);
     cdp.close();
+    assert.equal(started(), "", "no program of the machine was started");
+  } finally {
+    if (chrome) await chrome.close();
+    for (const name of Object.keys(process.env)) if (!(name in saved)) delete process.env[name];
+    Object.assign(process.env, saved);
+    setTimeLimit(120_000);
+    server.close();
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+// A page that tries 55 addresses that are not web addresses, by a script
+// that sets location.href to each, in one order, the other, and each twice:
+// the guard cancels every one, and Chrome 155 told every one to the run's own
+// record as asked as well. The guard's own list is read in its world, as
+// triedSoFar reads no more than 50 of it: it holds 50 also when each address
+// the page tries is less than all it holds, as in the second order.
+test("of more than 50 addresses that are not web addresses one document tries, the guard keeps the 50 least by their text, each once, as the run's own list of them does, so the notes made of what it kept are the same whatever order the page tried them in and name no address the guard cancelled as one the system may have opened, where it kept the first 20 it cancelled and the notes said that of the 21st to the 23rd the page tried", { skip: noBrowser, timeout: 120_000 }, async () => {
+  const { record } = require("../skills/easyfontkit/scripts/lib/scan");
+  const addresses = Array.from({ length: 55 }, (_, i) => `mailto:a${String(i).padStart(2, "0")}@example.invalid`);
+  const tries = (list) => ({ body: `<!doctype html><html><head><title>Tries</title></head><body><h1>Tries</h1><p>A page that tries addresses that are not web addresses.</p><script>for (const url of ${JSON.stringify(list)}) location.href = url;</script></body></html>` });
+  const { server, origin } = await serve({ "/up": tries(addresses), "/down": tries([...addresses].reverse()), "/twice": tries([...addresses, ...addresses].reverse()) });
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-tries-"));
+  const { env, started } = recordingHandlers(parent);
+  const saved = { ...process.env };
+  Object.assign(process.env, env);
+  for (const name of Object.keys(saved)) if (!(name in env)) delete process.env[name];
+  let chrome;
+  try {
+    setTimeLimit(60_000);
+    chrome = await launch({ width: 800, height: 600 });
+    const seen = {};
+    for (const name of ["up", "down", "twice"]) {
+      const cdp = await openPage(chrome, { width: 800, height: 600 });
+      const recorded = record(cdp);
+      await navigate(cdp, `${origin}/${name}`);
+      await sleep(500);
+      const kept = await triedSoFar(cdp);
+      const tried = [...recorded.tried, ...kept];
+      const { frameTree } = await cdp.send("Page.getFrameTree", {}, 5_000);
+      const { executionContextId } = await cdp.send("Page.createIsolatedWorld", { frameId: frameTree.frame.id, worldName: GUARD_WORLD }, 5_000);
+      const { result } = await cdp.send("Runtime.evaluate", { expression: "globalThis.easyfontkitTried.length", contextId: executionContextId, returnByValue: true }, 5_000);
+      seen[name] = { kept, holds: result.value, notes: triedNotes(tried), sandboxed: triedNotes(tried, { sandboxed: true }) };
+      cdp.close();
+    }
+    // With a browser installed as a snap or a Flatpak, where an address the
+    // guard did not keep is named first, as one the system may have opened.
+    assert.deepEqual(seen.up.sandboxed.slice(0, 3), addresses.slice(0, 3).map((url) => `The page tried to open ${url}, which is not a web address: it was not opened.`));
+    assert.deepEqual(seen.up.kept, addresses.slice(0, 50).map((url) => ({ url, how: "cancelled" })));
+    assert.deepEqual([seen.up.holds, seen.down.holds, seen.twice.holds], [50, 50, 50], "the guard's own list holds 50");
+    assert.deepEqual(seen.down, seen.up);
+    assert.deepEqual(seen.twice, seen.up);
+    assert.equal(started(), "", "no program of the machine was started");
+  } finally {
+    if (chrome) await chrome.close();
+    for (const name of Object.keys(process.env)) if (!(name in saved)) delete process.env[name];
+    Object.assign(process.env, saved);
+    setTimeLimit(120_000);
+    server.close();
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+// A page that tries 55 addresses of the browser's own, at chrome-extension:,
+// and then one at mailto:, by a script that sets location.href to each. The
+// guard cancels every one and keeps those the run's own list keeps
+// (handedOut in chrome.js), the mailto: address alone. In 0.1.6 the first
+// 20 of the browser's own took its place in the guard, and the run's list,
+// which keeps it, made it one the system may have opened.
+test("the guard keeps only the addresses the run's own list of them keeps, and still cancels the others, so a page that tries more than 50 addresses of the browser's own, at chrome-extension:, and then one at mailto: gets that address named as not opened, where the guard kept the first 20 of the browser's own in its place and the notes said the system may have opened it", { skip: noBrowser, timeout: 120_000 }, async () => {
+  const { record } = require("../skills/easyfontkit/scripts/lib/scan");
+  const own = Array.from({ length: 55 }, (_, i) => `chrome-extension://${"a".repeat(32)}/${String(i).padStart(2, "0")}.html`);
+  const mail = "mailto:a@example.invalid";
+  const { server, origin } = await serve({
+    "/": { body: `<!doctype html><html><head><title>Tries</title></head><body><h1>Tries</h1><p>A page that tries addresses that are not web addresses.</p><script>for (const url of ${JSON.stringify([...own, mail])}) location.href = url;</script></body></html>` },
+  });
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-own-"));
+  const { env, started } = recordingHandlers(parent);
+  const saved = { ...process.env };
+  Object.assign(process.env, env);
+  for (const name of Object.keys(saved)) if (!(name in env)) delete process.env[name];
+  let chrome;
+  try {
+    setTimeLimit(60_000);
+    chrome = await launch({ width: 800, height: 600 });
+    const cdp = await openPage(chrome, { width: 800, height: 600 });
+    const recorded = record(cdp);
+    await navigate(cdp, `${origin}/`);
+    await sleep(500);
+    const kept = await triedSoFar(cdp);
+    cdp.close();
+    assert.deepEqual(kept, [{ url: mail, how: "cancelled" }]);
+    assert.deepEqual(triedNotes([...recorded.tried, ...kept], { sandboxed: true }), [`The page tried to open ${mail}, which is not a web address: it was not opened.`]);
     assert.equal(started(), "", "no program of the machine was started");
   } finally {
     if (chrome) await chrome.close();
@@ -3442,8 +4568,162 @@ test("of the addresses that are not web addresses a page tried, those the system
   const window = { url: "mailto:e@example.invalid", how: "window" };
   assert.deepEqual(triedNotes([...cancelled, window, started], { sandboxed: true }), [mayHave(started.url), notOpened(cancelled[0].url), notOpened(cancelled[1].url), "It tried 2 more addresses that are not web addresses as well."]);
   // Where every such address found the stand-ins, as on Linux in a browser
-  // outside a sandbox, the first three tried are named.
+  // outside a sandbox, the first three by their text are named.
   if (STAND_INS) assert.deepEqual(triedNotes([...cancelled, started]), [...cancelled.map(({ url }) => notOpened(url)), "It tried 1 more address that is not a web address as well."]);
+});
+
+// Every order of a few things.
+const orders = (items) => (items.length <= 1 ? [items] : items.flatMap((item, at) => orders([...items.slice(0, at), ...items.slice(at + 1)]).map((rest) => [item, ...rest])));
+
+test("the notes on the addresses that are not web addresses a page tried name the same three, by their text, whatever order the browser told of them in, those the system may have opened first, where the three named and their order followed the order told", () => {
+  const notOpened = (address) => `The page tried to open ${address}, which is not a web address: it was not opened.`;
+  const mayHave = (address) => `The page tried to open ${address}, which is not a web address, in a way easyfontkit may not stop in a browser installed as a snap or a Flatpak, so the system may have opened it with a program of its own, such as the mail program.`;
+  // The four addresses the page of the mailto test tries, each cancelled by
+  // the guard, in every order several sessions of the browser can tell of
+  // them in.
+  const four = ["news:comp.lang.c", "mailto:window@example.com", "mailto:hello@example.com?subject=Hi", "mailto:frame@example.com"].map((url) => ({ url, how: "cancelled" }));
+  for (const order of orders(four)) {
+    assert.deepEqual(
+      triedNotes(order),
+      [...["mailto:frame@example.com", "mailto:hello@example.com?subject=Hi", "mailto:window@example.com"].map(notOpened), "It tried 1 more address that is not a web address as well."],
+      order.map(({ url }) => url).join(" "),
+    );
+  }
+  // In a browser in a sandbox of its own, two frames' first addresses reached
+  // it: they are named first, each group by its text.
+  const tried = [{ url: "mailto:b@example.com", how: "started" }, { url: "mailto:a@example.com", how: "cancelled" }, { url: "mailto:c@example.com", how: "started" }];
+  for (const order of orders(tried)) {
+    assert.deepEqual(triedNotes(order, { sandboxed: true }), [mayHave("mailto:b@example.com"), mayHave("mailto:c@example.com"), notOpened("mailto:a@example.com")], order.map(({ url }) => url).join(" "));
+  }
+});
+
+test("the notes on the font files a run did not read name the first of each kind by address, or key, as text, and the notes on those that were not usable stand in that order, and one address's by reason, whatever order the files came in and however their labels sort, where both followed the order the browser's answers came in", () => {
+  const key = (n) => `data:sha1,${String(n).repeat(40)}`;
+  const at = (name) => `https://acme.example/fonts/${name}`;
+  const unread = [
+    { url: at("b.woff2"), label: at("b.woff2"), why: "big" },
+    { url: at("c.woff2"), label: at("c.woff2"), why: "dropped" },
+    { url: at("a.woff2"), label: at("a.woff2"), why: "big" },
+    { url: key(7), label: "a font the page gave as a data: address (font/woff2, 3 KB)", why: "dropped" },
+  ];
+  for (const order of orders(unread)) {
+    assert.deepEqual(
+      unreadNotes(order),
+      [
+        `2 font files, the first of them ${at("a.woff2")}, were not read, as each is larger than the 64 MB easyfontkit reads of one font file.`,
+        "2 font files, the first of them a font the page gave as a data: address (font/woff2, 3 KB), were not read, as the browser no longer held them when easyfontkit asked for them, which can happen when a page's font files come at the same moment.",
+      ],
+      order.map(({ url }) => url).join(" "),
+    );
+  }
+  // Two fonts given as data: addresses whose labels sort the other way from
+  // their keys: the first by key.
+  const given = (size, type) => `a font the page gave as a data: address (${type}, ${size} KB)`;
+  const keyed = [
+    { url: key(1), label: given(9, "font/woff2"), why: "big" },
+    { url: key(2), label: given(1, "font/ttf"), why: "big" },
+  ];
+  for (const order of orders(keyed)) {
+    assert.deepEqual(unreadNotes(order), [`2 font files, the first of them ${given(9, "font/woff2")}, were not read, as each is larger than the 64 MB easyfontkit reads of one font file.`], order.map(({ url }) => url).join(" "));
+  }
+  const skipped = [
+    { url: at("page.woff2"), label: at("page.woff2"), reason: "not a font file" },
+    { url: at("gone.woff2"), label: at("gone.woff2"), reason: "the server answered 404" },
+    { url: key(3), label: "a font the page gave as a data: address (font/ttf, 1 KB)", reason: "not a font file" },
+  ];
+  for (const order of orders(skipped)) {
+    assert.deepEqual(
+      skippedNotes(order),
+      [
+        "A font the page gave as a data: address (font/ttf, 1 KB) was not a usable font file: not a font file.",
+        `${at("gone.woff2")} was not a usable font file: the server answered 404.`,
+        `${at("page.woff2")} was not a usable font file: not a font file.`,
+      ],
+      order.map(({ url }) => url).join(" "),
+    );
+  }
+  // The same two fonts that were no font file, and one address whose two
+  // answers were not usable for two reasons.
+  const twice = [
+    { url: key(1), label: given(9, "font/woff2"), reason: "not a font file" },
+    { url: key(2), label: given(1, "font/ttf"), reason: "not a font file" },
+    { url: at("twice.woff2"), label: at("twice.woff2"), reason: "the server sent an empty file" },
+    { url: at("twice.woff2"), label: at("twice.woff2"), reason: "not a font file" },
+  ];
+  for (const order of orders(twice)) {
+    assert.deepEqual(
+      skippedNotes(order),
+      [
+        `A font the page gave as a data: address (font/woff2, 9 KB) was not a usable font file: not a font file.`,
+        `A font the page gave as a data: address (font/ttf, 1 KB) was not a usable font file: not a font file.`,
+        `${at("twice.woff2")} was not a usable font file: not a font file.`,
+        `${at("twice.woff2")} was not a usable font file: the server sent an empty file.`,
+      ],
+      order.map(({ url, reason }) => `${url} ${reason}`).join(" "),
+    );
+  }
+});
+
+test("the notes on the page's style sheets that did not load while it was read name each sheet once with the least of its errors, and of its blocked reasons, three by address as text and the rest counted, whatever order they came in, and a page the walk left with page below it, for lack of time, at its 40th screen or where it stopped moving, is noted with how far down it was read, in the page or in the element of it the walk ended in, which the note names, where a run said nothing of either", () => {
+  const at = (name) => `https://acme.example/${name}`;
+  const didNot = (sheet, why) => `The style sheet ${sheet} did not load while the page was read (${why}): fonts it asks for may be missing from the kit.`;
+  const lost = [
+    { sheet: at("d.css"), error: "net::ERR_EMPTY_RESPONSE" },
+    { sheet: at("b.css"), error: "net::ERR_INVALID_CHUNKED_ENCODING" },
+    { sheet: "https://cdn.example/fonts.css", error: "", blocked: "other" },
+    { sheet: at("b.css"), error: "net::ERR_EMPTY_RESPONSE" },
+    { sheet: at("a.css"), error: "net::ERR_CONTENT_LENGTH_MISMATCH" },
+  ];
+  for (const order of orders(lost)) {
+    assert.deepEqual(
+      lostNotes(order),
+      [didNot(at("a.css"), "net::ERR_CONTENT_LENGTH_MISMATCH"), didNot(at("b.css"), "net::ERR_EMPTY_RESPONSE"), didNot(at("d.css"), "net::ERR_EMPTY_RESPONSE"), "1 more of the page's style sheets did not load while it was read."],
+      order.map(({ sheet, error }) => `${sheet} ${error}`).join(" "),
+    );
+  }
+  assert.deepEqual(lostNotes([{ sheet: "https://cdn.example/fonts.css", error: "", blocked: "other" }]), [didNot("https://cdn.example/fonts.css", "blocked: other")]);
+  // One sheet blocked for two reasons with one error: the least reason.
+  const blocked = [
+    { sheet: at("x.css"), error: "", blocked: "other" },
+    { sheet: at("x.css"), error: "", blocked: "inspector" },
+  ];
+  for (const order of orders(blocked)) assert.deepEqual(lostNotes(order), [didNot(at("x.css"), "blocked: inspector")], order.map(({ blocked: why }) => why).join(" "));
+  // A sheet still on its way when the read ended, which has no error.
+  assert.deepEqual(lostNotes([{ sheet: at("e.css"), error: "" }]), [`The style sheet ${at("e.css")} did not load while the page was read: fonts it asks for may be missing from the kit.`]);
+  assert.deepEqual(lostNotes([]), []);
+  assert.deepEqual(walkNotes({ stopped: "time", down: 14_580, height: 18_164 }), ["The run's time ran short before the page was scrolled to its end (read down to 14,580 of 18,164 pixels): fonts used only further down may be missing from the kit. Give it more time with --timeout."]);
+  assert.deepEqual(walkNotes({ stopped: "screens", down: 29_700, height: 1_061_000 }), ["The run scrolls at most 40 screens, which took it 29,700 of the page's 1,061,000 pixels down: fonts used only further down may be missing from the kit."]);
+  assert.deepEqual(walkNotes({ stopped: "wheel", down: 2_340, height: 6_114 }), ["The page stopped scrolling before its end (read down to 2,340 of 6,114 pixels), as when its script stops it on the way down: fonts used only further down may be missing from the kit."]);
+  // Where the walk ended in an element that scrolls inside the page, the
+  // note names it and gives its figures.
+  assert.deepEqual(walkNotes({ stopped: "time", down: 2_340, height: 6_114, element: "div#app" }), ["The run's time ran short before the element div#app, which scrolls inside the page, was scrolled to its end (read down to 2,340 of its 6,114 pixels): fonts used only further down in it may be missing from the kit. Give it more time with --timeout."]);
+  assert.deepEqual(walkNotes({ stopped: "screens", down: 9_540, height: 20_000, element: "section#small" }), ["The run scrolls at most 40 screens, of the page and of the elements that scroll inside it, which took it 9,540 of the 20,000 pixels of the element section#small down: fonts used only further down in it may be missing from the kit."]);
+  assert.deepEqual(walkNotes({ stopped: "wheel", down: 2_340, height: 6_114, element: "main.content" }), ["The element main.content, which scrolls inside the page, stopped moving before its end (read down to 2,340 of its 6,114 pixels), as when the page's script stops it on the way down: fonts used only further down in it may be missing from the kit."]);
+  assert.deepEqual(walkNotes({ stopped: "", down: 6_700, height: 6_700, element: "div" }), [], "an element read to its end");
+  assert.deepEqual(walkNotes({ stopped: "", down: 900, height: 18_164 }), [], "a page that did not move under the wheel, which says the wheel cannot move it");
+  assert.deepEqual(walkNotes({ stopped: "", down: 5_000, height: 5_000 }), [], "a page read to its end");
+});
+
+test("the notes on the page's scripts, and the data its scripts asked for, that the browser lost as their connections were closed under it name each address once with the least of its errors, three by address as text and the rest counted, whatever order they came in, and say the kit may lack the fonts of what they build and to run again", () => {
+  const at = (name) => `https://acme.example/${name}`;
+  const script = (url, error) => `The script ${url} did not load while the page was read (${error}): fonts of what it puts on the page may be missing from the kit. Run easyfontkit again.`;
+  const data = (url, error) => `The data ${url} that a script of the page asked for did not load while the page was read (${error}): fonts of what the script makes of it may be missing from the kit. Run easyfontkit again.`;
+  const lost = [
+    { url: at("d.js"), kind: "script", error: "net::ERR_CONNECTION_CLOSED" },
+    { url: at("b.json"), kind: "data", error: "net::ERR_NETWORK_CHANGED" },
+    { url: at("b.json"), kind: "data", error: "net::ERR_CONNECTION_CLOSED" },
+    { url: at("a.js"), kind: "script", error: "net::ERR_SOCKET_NOT_CONNECTED" },
+    { url: at("e.js"), kind: "script", error: "net::ERR_CONNECTION_CLOSED" },
+  ];
+  for (const order of orders(lost)) {
+    assert.deepEqual(
+      scriptNotes(order),
+      [script(at("a.js"), "net::ERR_SOCKET_NOT_CONNECTED"), data(at("b.json"), "net::ERR_CONNECTION_CLOSED"), script(at("d.js"), "net::ERR_CONNECTION_CLOSED"), "1 more of the page's scripts and data did not load while it was read."],
+      order.map(({ url, error }) => `${url} ${error}`).join(" "),
+    );
+  }
+  assert.deepEqual(scriptNotes([]), []);
+  assert.deepEqual(scriptNotes(), []);
 });
 
 test("the browser listens on no port, so no other program on the machine can read or drive it, and is driven over its pipe", { skip: noBrowser || (process.platform !== "linux" && "a process's sockets are read from /proc on Linux only") }, async () => {
@@ -3561,5 +4841,351 @@ test("a run refused for an error page leaves nothing in the temp folder, also on
   } finally {
     server.close();
     fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("a kit made twice of one page whose style sheets and font files answer in the opposite order is the same byte for byte, but for the moment it was made: two sheets, two files of one weight in one family, and a file that hides its name under a CSS name in each sheet", { skip: noBrowser }, async (t) => {
+  const routes = {
+    "/": {
+      type: "text/html",
+      body: `<!doctype html><html><head><meta charset="utf-8"><title>Acme</title>
+        <link rel="stylesheet" href="/css/a.css">
+        <link rel="stylesheet" href="/css/b.css">
+        <style>
+          h1 { font-family: "Brand Text", sans-serif; }
+          p { font-family: "Acme Sans", sans-serif; }
+          button { font-family: "Brand Body", sans-serif; }
+        </style></head>
+        <body>
+          <h1>Plan and launch</h1>
+          <p>Zażółć gęślą jaźń: every part of the work stays where the team can see it, from the first sketch to the release notes.</p>
+          <button>Start free</button>
+        </body></html>`,
+    },
+    "/css/a.css": {
+      type: "text/css",
+      body: `@font-face { font-family: "Acme Sans"; src: url("/fonts/acme-latin.ttf") format("truetype"); unicode-range: U+0000-00FF; }
+        @font-face { font-family: "Brand Body"; src: url("/fonts/brand.ttf") format("truetype"); }`,
+    },
+    "/css/b.css": {
+      type: "text/css",
+      body: `@font-face { font-family: "Acme Sans"; src: url("/fonts/acme-ext.ttf") format("truetype"); unicode-range: U+0100-024F; }
+        @font-face { font-family: "Brand Text"; src: url("/fonts/brand.ttf") format("truetype"); }`,
+    },
+    // The latin and latin-ext parts of one weight, and a file whose name is
+    // a stand-in, declared as Brand Body in one sheet and Brand Text in the
+    // other.
+    "/fonts/acme-latin.ttf": { type: "font/ttf", body: interAs({ names: { 1: "Acme Sans", 5: "Version 1.0 latin" } }) },
+    "/fonts/acme-ext.ttf": { type: "font/ttf", body: interAs({ names: { 1: "Acme Sans", 5: "Version 1.0 latin-ext" } }) },
+    "/fonts/brand.ttf": { type: "font/ttf", body: interAs({ names: { 1: "Webfont for web use only", 6: "Webfont" } }) },
+  };
+  // Of each pair, the second's answer is held back until the first's has
+  // gone out, and the pairs are turned for the second kit. went: the
+  // addresses whose answers went out, in that order. A hold that lasts 20
+  // s lets the answer go, so that a browser that waits for the held one
+  // first ends the test with the order it saw, not with the run's time.
+  let pairs = [
+    ["/css/a.css", "/css/b.css"],
+    ["/fonts/acme-latin.ttf", "/fonts/acme-ext.ttf"],
+  ];
+  let went = [];
+  let gone = new Map();
+  const goneOut = (at) => {
+    if (!gone.has(at)) {
+      let resolve;
+      const promise = new Promise((done) => (resolve = done));
+      gone.set(at, { promise, resolve });
+    }
+    return gone.get(at);
+  };
+  const server = http.createServer(async (req, res) => {
+    const at = req.url.split("?")[0];
+    const route = routes[at];
+    if (!route) return void res.writeHead(404, { "content-type": "text/plain" }).end("not found");
+    const pair = pairs.find(([, second]) => second === at);
+    if (pair) {
+      let timer;
+      await Promise.race([goneOut(pair[0]).promise, new Promise((resolve) => (timer = setTimeout(resolve, 20_000)))]);
+      clearTimeout(timer);
+    }
+    res.on("finish", () => {
+      went.push(at);
+      goneOut(at).resolve();
+    });
+    res.writeHead(200, { "content-type": route.type }).end(route.body);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-twice-"));
+  // The kit as written, its moment left out: the time in fonts.json and the
+  // day in the first lines of FONTS.md and fonts.css.
+  const kitOf = async (name) => {
+    went = [];
+    gone = new Map();
+    const dir = path.join(parent, name);
+    await makeFontKit(`${origin}/`, { dir, timeLimit: 60_000 });
+    const read = (file) => fs.readFileSync(path.join(dir, file), "utf8");
+    const day = / on \d{4}-\d{2}-\d{2} by easyfontkit /;
+    return {
+      went,
+      json: read("fonts.json").replace(/"capturedAt": "[^"]*"/, '"capturedAt": ""'),
+      md: read("FONTS.md").replace(day, " on (the day) by easyfontkit "),
+      css: read("fonts.css").replace(day, " on (the day) by easyfontkit "),
+      files: fs
+        .readdirSync(path.join(dir, "files"))
+        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+        .map((file) => [file, crypto.createHash("sha1").update(fs.readFileSync(path.join(dir, "files", file))).digest("hex")]),
+    };
+  };
+  try {
+    const first = await kitOf("first");
+    pairs = pairs.map(([a, b]) => [b, a]);
+    const second = await kitOf("second");
+    t.diagnostic(`the answers went out as ${first.went.join(", ")}, then as ${second.went.join(", ")}`);
+    const before = (list, a, b) => list.includes(a) && list.includes(b) && list.indexOf(a) < list.indexOf(b);
+    assert.ok(before(first.went, "/css/a.css", "/css/b.css") && before(first.went, "/fonts/acme-latin.ttf", "/fonts/acme-ext.ttf"), first.went.join(" "));
+    assert.ok(before(second.went, "/css/b.css", "/css/a.css") && before(second.went, "/fonts/acme-ext.ttf", "/fonts/acme-latin.ttf"), second.went.join(" "));
+    assert.equal(second.json, first.json);
+    assert.equal(second.md, first.md);
+    assert.equal(second.css, first.css);
+    assert.deepEqual(second.files, first.files);
+    // What the kit says: the stand-in file is named as the headings' stack
+    // names it, the first role whose stack names one of its CSS names, and
+    // of the two parts of Acme Sans the latin one has the plain name, by its
+    // unicode-range.
+    const kit = JSON.parse(first.json);
+    assert.deepEqual([kit.roles.heading.family, kit.roles.button.family, kit.roles.body.family], ["Brand Text", "Brand Text", "Acme Sans"]);
+    const acme = kit.families.find((f) => f.name === "Acme Sans");
+    assert.deepEqual(
+      acme.files.map((f) => [f.file, f.url.split("/").pop(), f.unicodeRange]),
+      [
+        ["files/acme-sans-400.ttf", "acme-latin.ttf", "U+0000-00FF"],
+        ["files/acme-sans-400-2.ttf", "acme-ext.ttf", "U+0100-024F"],
+      ],
+    );
+    assert.deepEqual(acme.cssNames, ["Acme Sans"]);
+    assert.deepEqual(kit.families.find((f) => f.name === "Brand Text").cssNames, ["Brand Body", "Brand Text"]);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+// A server on 127.0.0.1 for routes as serve() takes them, which answers the
+// second address of each pair begin() was given only once the first one's
+// answer has gone out, or after 20 s, so that a browser that waits for the
+// held one ends the test with the order it saw, not with the run's time.
+// went: the addresses whose answers went out since begin(), in that order.
+async function heldInPairs(routes) {
+  let pairs = [];
+  let went = [];
+  let gone = new Map();
+  const goneOut = (at) => {
+    if (!gone.has(at)) {
+      let resolve;
+      const promise = new Promise((done) => (resolve = done));
+      gone.set(at, { promise, resolve });
+    }
+    return gone.get(at);
+  };
+  const server = http.createServer(async (req, res) => {
+    const at = req.url.split("?")[0];
+    const route = routes[at];
+    if (!route) return void res.writeHead(404, { "content-type": "text/plain" }).end("not found");
+    const pair = pairs.find(([, second]) => second === at);
+    if (pair) {
+      let timer;
+      await Promise.race([goneOut(pair[0]).promise, new Promise((resolve) => (timer = setTimeout(resolve, 20_000)))]);
+      clearTimeout(timer);
+    }
+    res.on("finish", () => {
+      went.push(at);
+      goneOut(at).resolve();
+    });
+    res.writeHead(200, { "content-type": route.type || "text/html" }).end(route.body || "");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    origin: `http://127.0.0.1:${server.address().port}`,
+    begin(order) {
+      pairs = order;
+      went = [];
+      gone = new Map();
+    },
+    get went() {
+      return [...went];
+    },
+    close() {
+      server.closeAllConnections();
+      server.close();
+    },
+  };
+}
+
+// A kit made of a page and read back as written, its moment left out: the
+// time in fonts.json and the day in the first lines of FONTS.md and
+// fonts.css, with the names and digests of what files/ holds.
+async function kitAsWritten(url, dir) {
+  await makeFontKit(url, { dir, timeLimit: 60_000 });
+  const read = (file) => fs.readFileSync(path.join(dir, file), "utf8");
+  const day = / on \d{4}-\d{2}-\d{2} by easyfontkit /;
+  const saved = path.join(dir, "files");
+  return {
+    json: read("fonts.json").replace(/"capturedAt": "[^"]*"/, '"capturedAt": ""'),
+    md: read("FONTS.md").replace(day, " on (the day) by easyfontkit "),
+    css: read("fonts.css").replace(day, " on (the day) by easyfontkit "),
+    files: fs.existsSync(saved)
+      ? fs
+          .readdirSync(saved)
+          .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+          .map((file) => [file, crypto.createHash("sha1").update(fs.readFileSync(path.join(saved, file))).digest("hex")])
+      : [],
+  };
+}
+
+const before = (list, a, b) => list.includes(a) && list.includes(b) && list.indexOf(a) < list.indexOf(b);
+
+test("a kit made twice of one page that adopts the style sheets a script built as each one's answer comes is the same byte for byte, but for the moment it was made, whichever sheet answered first: a file declared under a name in each, which no role's stack names, takes the least of the names and its unicode-range, where it took those of the sheet that came first", { skip: noBrowser }, async () => {
+  const server = await heldInPairs({
+    "/": {
+      body: `<!doctype html><html><head><meta charset="utf-8"><title>Acme</title>
+        <script>
+          for (const name of ["/css/a.css", "/css/b.css"]) {
+            fetch(name).then((answer) => answer.text()).then((text) => {
+              const sheet = new CSSStyleSheet();
+              sheet.replaceSync(text);
+              document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+            });
+          }
+        </script>
+        <style>h1, p, button { font-family: Georgia, serif; } .x { font-family: "Brand A", sans-serif; } .y { font-family: "Brand B", sans-serif; }</style></head>
+        <body><h1>Plan and launch</h1><p>Every part of the work stays where the team can see it.</p><button>Start free</button>
+        <div class="x">Icons and a few words</div><div class="y">More words here</div></body></html>`,
+    },
+    "/css/a.css": { type: "text/css", body: '@font-face { font-family: "Brand A"; src: url(/fonts/brand.ttf) format("truetype"); unicode-range: U+0000-00FF; }' },
+    "/css/b.css": { type: "text/css", body: '@font-face { font-family: "Brand B"; src: url(/fonts/brand.ttf) format("truetype"); unicode-range: U+0000-024F; }' },
+    "/fonts/brand.ttf": { type: "font/ttf", body: interAs({ names: { 1: "Webfont for web use only", 6: "Webfont" } }) },
+  });
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-adopted-"));
+  try {
+    server.begin([["/css/a.css", "/css/b.css"]]);
+    const first = await kitAsWritten(`${server.origin}/`, path.join(parent, "first"));
+    const firstWent = server.went;
+    server.begin([["/css/b.css", "/css/a.css"]]);
+    const second = await kitAsWritten(`${server.origin}/`, path.join(parent, "second"));
+    const secondWent = server.went;
+    assert.ok(before(firstWent, "/css/a.css", "/css/b.css"), firstWent.join(" "));
+    assert.ok(before(secondWent, "/css/b.css", "/css/a.css"), secondWent.join(" "));
+    assert.equal(second.json, first.json);
+    assert.equal(second.md, first.md);
+    assert.equal(second.css, first.css);
+    assert.deepEqual(second.files, first.files);
+    // The CSS object model writes U+0000-00FF as U+0-FF.
+    const brand = JSON.parse(first.json).families.find((family) => family.files && family.files.length);
+    assert.deepEqual([brand.name, brand.cssNames, brand.files.map((file) => [file.file, file.unicodeRange])], ["Brand A", ["Brand A", "Brand B"], [["files/brand-a-400.ttf", "U+0-FF"]]]);
+  } finally {
+    server.close();
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test("a heading whose stack names first a family whose file has Greek capitals only, two files that hide their names behind one stand-in, is said to be set in the family whose file the browser drew its Latin text with, whichever file answered first, where it was said to be set in the first of the stack", { skip: noBrowser }, async () => {
+  const { cmap12 } = require("./helpers");
+  const standIn = { 1: "Webfont for web use only", 6: "Webfont" };
+  const server = await heldInPairs({
+    "/": {
+      body: `<!doctype html><html><head><meta charset="utf-8"><title>Acme</title>
+        <link rel="stylesheet" href="/css/fonts.css">
+        <style>h1 { font-family: "Brand Display", "Brand Text", sans-serif; font-weight: 400; } p { font-family: "Brand Text", sans-serif; } button { font-family: Georgia, serif; }</style></head>
+        <body><h1>Plan and launch</h1><p>Every part of the work stays where the team can see it.</p><button>Start free</button></body></html>`,
+    },
+    "/css/fonts.css": {
+      type: "text/css",
+      body: `@font-face { font-family: "Brand Display"; src: url(/fonts/display.ttf) format("truetype"); }
+        @font-face { font-family: "Brand Text"; src: url(/fonts/text.ttf) format("truetype"); }`,
+    },
+    // Α to Ω and nothing else, and the whole of the Latin part of Inter.
+    "/fonts/display.ttf": { type: "font/ttf", body: interAs({ names: standIn, cmap: cmap12(25, (i) => 0x391 + i) }) },
+    "/fonts/text.ttf": { type: "font/ttf", body: interAs({ names: standIn }) },
+  });
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-glyphs-"));
+  try {
+    const kits = [];
+    for (const order of [[["/fonts/display.ttf", "/fonts/text.ttf"]], [["/fonts/text.ttf", "/fonts/display.ttf"]]]) {
+      server.begin(order);
+      const kit = await kitAsWritten(`${server.origin}/`, path.join(parent, `kit-${kits.length}`));
+      kits.push({ kit, went: server.went });
+    }
+    assert.ok(before(kits[0].went, "/fonts/display.ttf", "/fonts/text.ttf"), kits[0].went.join(" "));
+    assert.ok(before(kits[1].went, "/fonts/text.ttf", "/fonts/display.ttf"), kits[1].went.join(" "));
+    assert.equal(kits[1].kit.json, kits[0].kit.json);
+    assert.equal(kits[1].kit.md, kits[0].kit.md);
+    const { roles, families } = JSON.parse(kits[0].kit.json);
+    assert.deepEqual([roles.heading.family, roles.body.family], ["Brand Text", "Brand Text"]);
+    assert.deepEqual(
+      families.filter((family) => family.files && family.files.length).map((family) => [family.name, family.roles, family.files.map((file) => file.url.split("/").pop())]),
+      [
+        ["Brand Text", ["heading", "body"], ["text.ttf"]],
+        ["Brand Display", [], ["display.ttf"]],
+      ],
+    );
+  } finally {
+    server.close();
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test("a kit made twice of one page that gives two fonts of one family and weight as blob: addresses it made is the same byte for byte, but for the moment it was made, though the browser draws new ids for those addresses in every run: each file is known by the page's origin and its digest, takes the unicode-range its face gives, and is served from the site itself, where its address with its id was written and it was said to be served from a data URL", { skip: noBrowser }, async () => {
+  const latin = interAs({ names: { 1: "Brand Blob", 5: "Version 1.0 latin" } });
+  const ext = interAs({ names: { 1: "Brand Blob", 5: "Version 1.0 latin-ext" } });
+  const server = await heldInPairs({
+    "/": {
+      body: `<!doctype html><html><head><meta charset="utf-8"><title>Acme</title>
+        <script>
+          for (const [name, unicodeRange] of [["/raw/latin.bin", "U+0000-00FF"], ["/raw/ext.bin", "U+0100-024F"]]) {
+            fetch(name).then((answer) => answer.blob()).then((bytes) => {
+              const face = new FontFace("Brand Blob", "url(" + URL.createObjectURL(new Blob([bytes], { type: "font/ttf" })) + ")", { unicodeRange });
+              document.fonts.add(face);
+              return face.load();
+            });
+          }
+        </script>
+        <style>h1, p, button { font-family: "Brand Blob", sans-serif; }</style></head>
+        <body><h1>Plan and launch</h1><p>Zażółć gęślą jaźń: every part of the work stays where the team can see it.</p><button>Start free</button></body></html>`,
+    },
+    "/raw/latin.bin": { type: "application/octet-stream", body: latin },
+    "/raw/ext.bin": { type: "application/octet-stream", body: ext },
+  });
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-blob-"));
+  try {
+    server.begin([["/raw/latin.bin", "/raw/ext.bin"]]);
+    const first = await kitAsWritten(`${server.origin}/`, path.join(parent, "first"));
+    server.begin([["/raw/ext.bin", "/raw/latin.bin"]]);
+    const second = await kitAsWritten(`${server.origin}/`, path.join(parent, "second"));
+    assert.equal(second.json, first.json);
+    assert.equal(second.md, first.md);
+    assert.equal(second.css, first.css);
+    assert.deepEqual(second.files, first.files);
+    const sha = (buffer) => crypto.createHash("sha1").update(buffer).digest("hex");
+    const [family] = JSON.parse(first.json).families.filter((one) => one.files && one.files.length);
+    assert.deepEqual(
+      [family.name, family.source, family.host, family.files.map((file) => [file.file, file.url])],
+      [
+        "Brand Blob",
+        "self-hosted",
+        "127.0.0.1",
+        [
+          ["files/brand-blob-400.ttf", `blob:${server.origin}/sha1,${sha(latin)}`],
+          ["files/brand-blob-400-2.ttf", `blob:${server.origin}/sha1,${sha(ext)}`],
+        ],
+      ],
+    );
+    assert.ok(family.files.every((file) => file.unicodeRange) && family.files[0].unicodeRange !== family.files[1].unicodeRange, JSON.stringify(family.files.map((file) => file.unicodeRange)));
+    assert.match(first.md, /- Served from: the site itself \(127\.0\.0\.1\)/);
+    assert.doesNotMatch(first.md, /data URL/);
+  } finally {
+    server.close();
+    fs.rmSync(parent, { recursive: true, force: true });
   }
 });

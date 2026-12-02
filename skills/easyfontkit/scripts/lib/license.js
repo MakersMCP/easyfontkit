@@ -53,14 +53,24 @@ function redactUrl(url) {
   return at === -1 ? bare : bare.slice(0, at);
 }
 
-// Where a font file was served from, by its address.
-function sourceOf(url, pageUrl) {
-  let host = "";
+// The host of an address, and of a blob: address the host of the origin it
+// names, the page's that made it; or nothing.
+function hostOf(url) {
   try {
-    host = new URL(url).hostname.toLowerCase();
+    const address = new URL(url);
+    return (address.protocol === "blob:" ? new URL(address.pathname).hostname : address.hostname).toLowerCase();
   } catch {
-    return "inline";
+    return "";
   }
+}
+
+// Where a font file was served from, by its address. A font the page made
+// as a blob: address is served from the site that made it, by the origin
+// the address names: one of an origin with no host, as a sandboxed frame's,
+// by the site itself. It was called a data URL in the page.
+function sourceOf(url, pageUrl) {
+  const host = hostOf(url);
+  if (String(url).startsWith("blob:") && !host) return "self-hosted";
   if (!host) return "inline";
   if (/(^|\.)(fonts\.gstatic\.com|fonts\.googleapis\.com)$/.test(host)) return "google";
   if (/(^|\.)fonts\.bunny\.net$/.test(host)) return "bunny";
@@ -119,4 +129,4 @@ function licenseOf(raw, { source = "", listed = null } = {}) {
   return { status: "unknown", name: "", url: "", maker, basis: "nothing in the file or where it came from says how it is licensed" };
 }
 
-module.exports = { licenseOf, sourceOf, redact, redactUrl, SOURCE_NAMES };
+module.exports = { licenseOf, sourceOf, hostOf, redact, redactUrl, SOURCE_NAMES, OPEN_LIBRARIES, PAID_SERVICES };

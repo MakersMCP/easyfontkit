@@ -61,8 +61,11 @@ function standIns(profile, made) {
 // Whether an address is one the browser does not open as a page but hands
 // to a program of the machine, as mailto:, news: or a scheme of an app: any
 // with a scheme of its own that is no web address and none of the
-// browser's own.
-const handedOut = (url) => /^[a-z][a-z0-9+.-]*:/i.test(String(url || "")) && !/^(https?|about|data|blob|javascript|file|filesystem|chrome|chrome-error|chrome-extension|devtools|view-source):/i.test(String(url));
+// browser's own. The guard below keeps the addresses it cancels by the same
+// two tests, written into it from these.
+const SCHEMED = /^[a-z][a-z0-9+.-]*:/i;
+const BROWSERS_OWN = /^(https?|about|data|blob|javascript|file|filesystem|chrome|chrome-error|chrome-extension|devtools|view-source):/i;
+const handedOut = (url) => SCHEMED.test(String(url || "")) && !BROWSERS_OWN.test(String(url));
 
 // The world each document of the tab gets before its own scripts run, and
 // the guard it runs there: a move to an address that is not a web address,
@@ -81,12 +84,30 @@ const handedOut = (url) => /^[a-z][a-z0-9+.-]*:/i.test(String(url || "")) && !/^
 // address or a sandboxed one, that moves itself, as the browser fires no
 // navigate event in such a document, or a redirect: those reach the browser,
 // and no DevTools call cancels them. On Linux the browser's stand-ins take
-// those (see launch).
+// those (see launch). A document keeps the 50 least by their text of the
+// addresses it cancelled that handedOut counts, each once, as they come:
+// each is put in its place and the greatest past 50 let go, so the work
+// stays bounded on a page that tries without end, and which are kept does
+// not follow the order the page tried them in. That is the bound of the
+// run's own list of the addresses a page tried (scan.js record), which keeps
+// those handedOut counts and which Chrome 155 told of the addresses the guard
+// cancelled, so an address the guard cancelled that the run's list keeps is
+// among those the guard kept, and is not named as one that may have opened.
+// An address of the browser's own that the guard cancels, as one at
+// chrome-extension:, is not kept, as the run's list does not keep it. Kept,
+// the 50 least of a page's 55 such addresses would take the place of a
+// mailto: address it tries after them, which the run's list keeps, and the
+// notes would name that address as one that may have opened with a browser
+// in a snap or a Flatpak. In 0.1.6 the guard kept the first 20 addresses
+// it cancelled, the browser's own too, and the notes named that mailto:
+// address so in Chrome 155.
 const GUARD_WORLD = "easyfontkit-guard";
 const GUARD = `(() => {
   if (typeof navigation === "undefined") return;
   const tried = (globalThis.easyfontkitTried = []);
   const web = /^(https?|data|blob|about|javascript):$/i;
+  const schemed = new RegExp(${JSON.stringify(SCHEMED.source)}, "i");
+  const browsersOwn = new RegExp(${JSON.stringify(BROWSERS_OWN.source)}, "i");
   navigation.addEventListener("navigate", (event) => {
     let scheme = "";
     try {
@@ -94,7 +115,13 @@ const GUARD = `(() => {
     } catch {}
     if (web.test(scheme) || !event.cancelable) return;
     event.preventDefault();
-    if (tried.length < 20) tried.push(String(event.destination.url).slice(0, 300));
+    const url = String(event.destination.url).slice(0, 300);
+    if (!schemed.test(url) || browsersOwn.test(url)) return;
+    let at = tried.length;
+    while (at > 0 && tried[at - 1] > url) at--;
+    if (at >= 50 || (at > 0 && tried[at - 1] === url)) return;
+    tried.splice(at, 0, url);
+    if (tried.length > 50) tried.pop();
   });
 })();`;
 
@@ -124,7 +151,7 @@ async function triedSoFar(cdp) {
         if (Date.now() >= until || asked++ >= 40) break;
         try {
           const { executionContextId } = await session.send("Page.createIsolatedWorld", { frameId, worldName: GUARD_WORLD }, left());
-          const { result = {} } = await session.send("Runtime.evaluate", { expression: "(globalThis.easyfontkitTried || []).slice(0, 20)", contextId: executionContextId, returnByValue: true }, left());
+          const { result = {} } = await session.send("Runtime.evaluate", { expression: "(globalThis.easyfontkitTried || []).slice(0, 50)", contextId: executionContextId, returnByValue: true }, left());
           for (const url of Array.isArray(result.value) ? result.value : []) if (typeof url === "string") found.push({ url: url.slice(0, 300), how: "cancelled" });
         } catch (err) {
           if (err.timedOut || err.closed) break;
@@ -481,35 +508,152 @@ function downloadsIn(profile, made) {
   return { XDG_CONFIG_HOME: config };
 }
 
-// The browser's WebRTC sends UDP only through a proxy, and the browser has
-// none, so it sends no UDP at all: with Chrome's default, a page that made
-// an RTCPeerConnection had it send STUN requests to any address and port
-// the page named, this machine's own too, from sockets bound to no address.
-// The switch the browser is started with says so (see launch), and so does
-// the profile's Preferences (webrtc.ip_handling_policy), with no handling
-// of its own for any site (webrtc.ip_handling_url, an empty list), as
-// easybrandkit writes them: a Chrome policy that recommends WebRTC's
-// handling for some sites alone comes before the switch for those sites,
-// and a user's own setting, as the profile's Preferences are, comes before
-// a recommended policy. A managed policy comes before both. The file is
-// written in the throwaway profile before the browser starts, never in the
-// profile of the user's own browser, and goes with it. Keeps the names it
-// makes in `made`, by the folder's path in the profile.
+// The browser's WebRTC sends UDP only through a proxy that carries UDP;
+// with no proxy and behind an HTTP proxy the browser was seen to send none
+// (Chrome 155). With Chrome's default, a page that made an RTCPeerConnection
+// had it send STUN requests to any address and port the page named, this
+// machine's own too, from sockets bound to no address. The switch the
+// browser is started with keeps WebRTC's UDP to a proxy that carries UDP
+// (see launch), and so does the profile's Preferences
+// (webrtc.ip_handling_policy), with no handling of its own for any site
+// (webrtc.ip_handling_url, an empty list), as easybrandkit writes them: a
+// Chrome policy that recommends WebRTC's handling for some sites alone
+// comes before the switch for those sites, and a user's own setting, as
+// the profile's Preferences are, comes before a recommended policy. A
+// managed policy comes before both.
+//
+// The Preferences also turn off the help of a web service on Chrome's error
+// pages (alternate_error_pages.enabled). With it on, Chrome 155 asked by
+// itself: after a page's name was not found, Google's public resolver
+// (8.8.8.8) and the machine's resolver for google.com; after a certificate
+// error, for http://connectivitycheck.gstatic.com/generate_204; and for
+// that address as well when an https page had not come 30 s after it was
+// asked for, whether Chrome then ended the navigation with
+// net::ERR_TIMED_OUT (a server that took the connection and never
+// answered) or the navigation went on (a server that took the request and
+// held its answer, and one that answered after 40 s, whose page then
+// came). The error page still asks for the page again by itself (see
+// CLOSED_UNDER).
+//
+// The browser's Local State, the file of the settings it keeps for all its
+// profiles, turns DNS over HTTPS off (dns_over_https.mode): a second hold
+// beside the feature left off for it (DnsOverHttpsUpgrade in FEATURES_OFF),
+// as Chrome passes over a feature name it does not know without a word.
+//
+// The files are written in the throwaway profile before the browser starts,
+// never in the profile of the user's own browser, and go with it. Keeps the
+// names it makes in `made`, by the folder's path in the profile.
 function preferencesIn(profile, made) {
-  made[""].push("Default");
+  made[""].push("Default", "Local State");
   made.Default = ["Preferences"];
   fs.mkdirSync(path.resolve(profile, "Default"));
-  fs.writeFileSync(path.resolve(profile, "Default", "Preferences"), JSON.stringify({ webrtc: { ip_handling_policy: "disable_non_proxied_udp", ip_handling_url: [] } }));
+  fs.writeFileSync(path.resolve(profile, "Default", "Preferences"), JSON.stringify({ webrtc: { ip_handling_policy: "disable_non_proxied_udp", ip_handling_url: [] }, alternate_error_pages: { enabled: false } }));
+  fs.writeFileSync(path.resolve(profile, "Local State"), JSON.stringify({ dns_over_https: { mode: "off" } }));
 }
+
+// The features the browser is started without, each with what the browser
+// did with it. Chrome reads one value of --disable-features, the last one
+// it is given, so all of them go in the one (see launch).
+const FEATURES_OFF = [
+  // Chrome tries an http address on port 80 of a name under a public suffix
+  // over https first, and Chrome 156 and 157 turn their HTTPS-First mode on
+  // by themselves, which then shows its warning in place of a site that
+  // serves no https: a run on a site that serves plain http only stopped
+  // with net::ERR_BLOCKED_BY_CLIENT. With that turn-on left off, as Chrome
+  // 155 has it, the browser reads such a site over http once its try of
+  // https fails.
+  "HttpsFirstBalancedModeAutoEnable",
+  // A page that asked whether a screen to cast to was there had the browser
+  // open sockets on every network of the machine to look for Cast and DIAL
+  // devices.
+  "MediaRouter",
+  // WebRTC's names for the machine's own addresses: with them, a page that
+  // made an RTCPeerConnection had the browser bind sockets on mDNS's port,
+  // 5353, and join mDNS's group on every network of the machine, though its
+  // WebRTC gathers no address of the machine's to name (see launch).
+  "WebRtcHideLocalIpsWithMdns",
+  // Chrome 158 makes its certificate verifier anew whenever a time from the
+  // network reaches it, and with each new one closes the connections of all
+  // its network contexts. Two such times reached the browser of a run in
+  // its first second, the second as the page was opened. A request whose
+  // connection was being made then ended with net::ERR_CONNECTION_CLOSED or
+  // net::ERR_SOCKET_NOT_CONNECTED, one already sent with
+  // net::ERR_CERT_VERIFIER_CHANGED, and with such an answer the navigation
+  // is over: a run stopped now and then with "Could not open", and one that
+  // ended well could have read the page without one of its files. With the
+  // feature off, a time from the network makes no new verifier, and a
+  // certificate is judged by the machine's clock, as it was before Chrome
+  // had the feature.
+  "CertVerificationNetworkTime",
+  // The first of those two times was the answer to the browser's own
+  // question to Google (http://clients2.google.com/time/1/current), which
+  // it does not ask now. The second came all the same while this alone was
+  // off (see --disable-background-networking in launch).
+  "NetworkTimeServiceQuerying",
+  // Beside the address of each host, the browser asked the DNS for the
+  // host's HTTPS record. It asks for the host's addresses alone.
+  "UseDnsHttpsSvcb",
+  // The browser asked Google's autofill server about the forms of the page
+  // it read (https://content-autofill.googleapis.com/v1/pages/...).
+  "AutofillServerCommunication",
+  // The browser asked Google about its AI Mode as it started
+  // (https://www.google.com/async/folae).
+  "AimEnabled",
+  // The browser fetched a key for Safe Browsing's lookups as it started
+  // (https://www.gstatic.com/ohttp_gateway/hpke_public_keys/v1/sbc_prod).
+  "SafeBrowsingHashPrefixRealTimeLookups",
+  // The browser opened a connection to https://www.google.com/ ahead of any
+  // use of it.
+  "PreconnectToSearch",
+  // Ten seconds after it started, the browser asked Google's optimization
+  // guide for its models
+  // (https://optimizationguide-pa.googleapis.com/v1:GetModels) and
+  // downloaded nine of them.
+  "OptimizationHints",
+  // Where the machine's resolver is a public resolver Chrome knows (seen
+  // with Google's 8.8.8.8 and Cloudflare's 1.1.1.1 on Chrome 155; Docker
+  // gives a container 8.8.8.8 when the host's resolver is a loopback
+  // address, as its documentation says), the browser looked up the
+  // provider's DNS over HTTPS server and asked it from five seconds after
+  // its start; with 9.9.9.9 it asked nothing. The throwaway profile's Local
+  // State turns DNS over HTTPS off as well (see preferencesIn).
+  "DnsOverHttpsUpgrade",
+  // When a site's certificate was one the browser trusts but named only the
+  // host with www. before it, or only the host without it, the browser
+  // asked that other host by itself (a HEAD request) and, when that host
+  // answered with 200 within about three seconds, left the run's page for
+  // the page there, so a run stopped with net::ERR_ABORTED. When it answered
+  // with 404, or had not answered by then, the browser stayed on the run's
+  // page, and the run stopped with net::ERR_CERT_COMMON_NAME_INVALID after
+  // the HEAD (Chrome 155, names under .com; under .test it asked nothing).
+  // With this off the run stops with net::ERR_CERT_COMMON_NAME_INVALID, and
+  // that host is not asked.
+  "SSLCommonNameMismatchHandling",
+];
 
 // --use-mock-keychain and --password-store=basic keep Chrome on macOS from
 // asking for the login keychain, which it does for a fresh profile. The
 // profile is a temp folder; the user's own home and browser are untouched.
-// Chrome's component updater is sent to a closed port, so it downloads
-// nothing during a run: a download it had begun when a run ends early, as
-// on an error page, leaves an empty folder in the temp folder on every
-// system, which removing the profile does not reach. Chrome on Linux has its
-// crash handler keep its reports in the user's own browser's folder
+// The browser asks for the page and for what the page loads, for the icon
+// the page names, or of the page's own host for /favicon.ico where it names
+// none, and, for an http address on port 80 of a name under a public
+// suffix, for its https address first (see FEATURES_OFF); and, when a site's
+// server leaves a certificate of its
+// chain out, for that certificate at the address the site's certificate
+// names. What Chrome asks of Google's servers by itself is turned off or
+// ends inside the browser, each request by a switch below, by a feature
+// left off (FEATURES_OFF) or by the throwaway profile's settings
+// (preferencesIn), where it is said what the request was; behind a proxy
+// that the desktop's settings name, or that a PAC file named in auto_proxy
+// or AUTO_PROXY gives, or that the browser finds as wpad when that variable
+// is set but empty, the name its report of use goes to is handed to that
+// proxy (see --host-resolver-rules below).
+// Chrome's component updater is off, and sent to a port Chrome refuses to
+// send to (net::ERR_UNSAFE_PORT) besides, so it downloads nothing during a
+// run: a download it had begun when a run ends early, as on an error page,
+// leaves an empty folder in the temp folder on every system, which removing
+// the profile does not reach. Chrome on Linux has its crash handler keep
+// its reports in the user's own browser's folder
 // (~/.config/google-chrome/Crash Reports), where nothing removes them, and
 // Ctrl-\ asks for one from each of the browser's processes:
 // BREAKPAD_DUMP_LOCATION puts them in the profile, which goes when the run
@@ -601,6 +745,27 @@ async function launch({ width, height }) {
     throw parted("the path of the stand-ins' folder", standing);
   }
   const browserEnv = { ...env, ...config, BREAKPAD_DUMP_LOCATION: path.resolve(profile, "Crash Reports") };
+  // Behind a proxy that the environment names, the browser hands a name to
+  // the proxy, and the resolver rule that fails the name of its report of
+  // use (see --host-resolver-rules below) never sees it: the report went to
+  // the proxy in the runs where Chrome made it, and a page on that host was
+  // read through the proxy. So that name goes in the browser's no_proxy,
+  // after the entries Chrome would have read. Chrome reads no_proxy for a
+  // proxy named in http_proxy, https_proxy, all_proxy or SOCKS_SERVER, each
+  // in either case, and with that name in it such a proxy was asked for
+  // nothing on that host. It reads no_proxy before NO_PROXY, and keeps a
+  // no_proxy that is set but empty and then ignores NO_PROXY, so NO_PROXY
+  // goes. It matches an entry as the end of a host's name, so a host whose
+  // name ends so, as xupdate.googleapis.com, is asked for without the proxy
+  // too. It reads no_proxy for no other proxy: not for one that a PAC file
+  // named in auto_proxy (Chrome reads it in either case, as the others)
+  // gives, which it takes before a proxy that http_proxy names beside it,
+  // nor for one looked for as wpad when auto_proxy or AUTO_PROXY is set but
+  // empty, where the browser asked the machine's resolver for wpad (all
+  // seen on Chrome 155).
+  const own = browserEnv.no_proxy !== undefined ? browserEnv.no_proxy : browserEnv.NO_PROXY;
+  browserEnv.no_proxy = [own, "update.googleapis.com"].filter(Boolean).join(",");
+  delete browserEnv.NO_PROXY;
   if (STAND_INS) {
     delete browserEnv.DISPLAY;
     delete browserEnv.WAYLAND_SOCKET;
@@ -621,28 +786,89 @@ async function launch({ width, height }) {
         "--no-default-browser-check",
         "--disable-extensions",
         "--disable-sync",
+        // The component updater checks for nothing. Without this switch its
+        // check went to the address the next one gives it, a port of this
+        // machine that Chrome sends nothing to, and ended inside the
+        // browser, so that address stays as a second layer.
+        "--disable-component-update",
         "--component-updater=url-source=http://127.0.0.1:9/",
         "--use-mock-keychain",
         "--password-store=basic",
-        // Chrome tries an http address on port 80 of a name under a public
-        // suffix over https first, and Chrome 156 and 157 turn their
-        // HTTPS-First mode on by themselves, which then shows its warning
-        // in place of a site that serves no https: a run on a site that
-        // serves plain http only stopped with net::ERR_BLOCKED_BY_CLIENT.
-        // With that turn-on left off, as Chrome 155 has it, the browser
-        // reads such a site over http once its try of https fails. No Media
-        // Router either: a page that asked whether a screen to cast to was
-        // there had the browser open sockets on every network of the
-        // machine to look for Cast and DIAL devices. Nor WebRTC's names for
-        // the machine's own addresses (WebRtcHideLocalIpsWithMdns): with
-        // them, a page that made an RTCPeerConnection had the browser bind
-        // sockets on mDNS's port, 5353, and join mDNS's group on every
-        // network of the machine, though its WebRTC gathers no address of
-        // the machine's to name (see below). Chrome reads one value of this
-        // switch, so all three go in it.
-        "--disable-features=HttpsFirstBalancedModeAutoEnable,MediaRouter,WebRtcHideLocalIpsWithMdns",
-        // WebRTC sends UDP only through a proxy, and the browser has none,
-        // so it sends none (see preferencesIn).
+        // Chrome's switch against the requests that several of its parts
+        // make in the background. Without it the browser asked Google for
+        // its variations seed as it started
+        // (https://clientservices.googleapis.com/chrome-variations/seed),
+        // and the answer brought the second of the two times from the
+        // network that closed a run's connections (see FEATURES_OFF).
+        "--disable-background-networking",
+        // No HTTP/3: with it, the browser tried the page's host over UDP on
+        // port 443 beside its connection over TCP. A page's own WebTransport
+        // still opens a QUIC session with the host and port the page names
+        // (seen on Chrome 155, with this switch as without it).
+        "--disable-quic",
+        // Chrome asks Google which accounts are signed in
+        // (https://accounts.google.com/ListAccounts), and no switch was
+        // found that stops the question: --allow-browser-signin=false did
+        // not. So Google's accounts get port 9 of this machine for their
+        // address, a port Chrome holds unsafe and sends nothing to, and the
+        // request ends inside the browser with net::ERR_UNSAFE_PORT.
+        "--gaia-url=http://127.0.0.1:9/",
+        // About two seconds after it starts, Chrome 155 signs up for
+        // Google's push messages: it checks in
+        // (https://android.clients.google.com/checkin), registers three
+        // times (https://android.clients.google.com/c2dm/register3) and
+        // then holds a connection to mtalk.google.com on port 5228 open.
+        // No switch or feature was found that stops it, so the check-in
+        // gets port 9 of this machine for its address as well and ends
+        // inside the browser with net::ERR_UNSAFE_PORT, and a browser that
+        // has not checked in neither registers nor connects. The check-in
+        // came 0.6 to 3.3 s after the start in the runs measured, near 3.2 s
+        // when the page had not come by then, and again about 25 to 28 s,
+        // 73 s and 179 s after the start in a browser kept that long, each
+        // time ended so.
+        "--gcm-checkin-url=http://127.0.0.1:9/",
+        // As it closes (seen on Chrome 155 and 158), and five minutes after
+        // it started (seen on Chrome 158), Chrome reports to Google that it
+        // was used (https://update.googleapis.com/service/update2/json), and
+        // no switch, feature or preference stops that. On Chrome 155 the
+        // report as it closed came in some runs only: in none of 10 runs of
+        // one series, in 6 of 16 of another. With this rule the browser finds
+        // no address for that name, so the request ends inside it with
+        // net::ERR_NAME_NOT_RESOLVED. A page that asks that host for
+        // something gets the same answer. A proxy that http_proxy,
+        // https_proxy, all_proxy or SOCKS_SERVER names is not asked for that
+        // name (see no_proxy above). Behind a proxy that the desktop's
+        // settings name (seen with GNOME's on Chrome 155), or that a PAC
+        // file named in auto_proxy or AUTO_PROXY gives, or that the browser
+        // finds as wpad when that variable is set but empty, the browser
+        // hands the name to that proxy, and a page on that host is read
+        // through the proxy. Behind the desktop's proxy, in the runs where
+        // Chrome makes its report, the report goes through that proxy to
+        // Google. Behind the proxy of a PAC file that one of those variables
+        // names, the report Chrome 155 began as it closed (in 4 of 12 runs of
+        // one series, 5 of 12 of another, 4 of 12 of a third) fetched the PAC
+        // file anew within 3 ms and was still waiting to put it to use when it
+        // was cancelled 9 to 16 ms after it began, as the browser closed, so
+        // only the browser's close kept it from that proxy. Behind a proxy
+        // found as wpad the report did the same: it began as the browser
+        // closed in 7 of 12 runs with auto_proxy set but empty and in 3 of 12
+        // with AUTO_PROXY, fetched wpad.dat anew within 15 ms and was
+        // cancelled 10 to 50 ms after it began, still waiting to put it to
+        // use. No switch was found that covers any of them
+        // (--proxy-bypass-list counts only beside --proxy-server), and the kit
+        // adds none: --no-proxy-server would take away the user's proxy, which
+        // the browser keeps on purpose (see downloadsIn). ^NOTFOUND is the
+        // word Chrome's rules fail a name with. Chrome reads one value of this
+        // switch as well, the last one it is given, so a program in the
+        // browser's place that gives its own after these arguments has to
+        // carry this rule in it.
+        "--host-resolver-rules=MAP update.googleapis.com ^NOTFOUND",
+        // Chrome reads one value of this switch, the last one it is given,
+        // so every feature left off is in the one (see FEATURES_OFF).
+        `--disable-features=${FEATURES_OFF.join(",")}`,
+        // WebRTC sends UDP only through a proxy that carries UDP; with no
+        // proxy and behind an HTTP proxy the browser was seen to send none
+        // (see preferencesIn).
         "--webrtc-ip-handling-policy=disable_non_proxied_udp",
         // Chrome refuses to start as root without it (a container, a CI box).
         ...(process.getuid && process.getuid() === 0 ? ["--no-sandbox"] : []),
@@ -1091,26 +1317,72 @@ async function openPage({ pipe, name }, { width, height }) {
   }
 }
 
-// Opens the address and waits for its load event, at most 30 s: a page that
-// never finishes loading (a stuck tracking script) is read as it stands.
-// The wait's timer is cleared once the page has loaded, or it would keep
-// the process alive for the rest of the 30 s after the kit is done. The
-// server gets the run's time to answer, less a minute for reading the
-// page: 30 s at least, and never more than the run has left. Returns the
-// address the tab ended on, after any redirects, or the one asked when the
-// tab has moved on to one that is not a web address, like about:blank. An
-// error says how many seconds a server that did not answer had (noAnswer),
-// as the one that did not can be one a redirect led to.
-async function navigate(cdp, url) {
-  const loaded = new Promise((resolve) => cdp.on("Page.loadEventFired", resolve));
+// The answers of Page.navigate after which the address is asked for once
+// more. With each of them the connection the page was asked for over was
+// closed before the page came, and the browser can be the one that closed
+// it: Chrome closes its connections as it makes its certificate verifier
+// anew, which it still does once as it starts (see FEATURES_OFF), and as an
+// address of the machine changes, which a container that starts beside the
+// run does. With such an answer the navigation the run asked for is over,
+// whatever Chrome tried by itself before it answered: more handshakes after
+// a closed one (a server that closed every handshake got six to eight
+// connections before the answer when the page was asked for at once, and
+// two when a redirect led to it, on Chrome 155), or the request once more
+// on a new connection when the closed one had been made ahead of the
+// request. Its error page asks again by itself about a second after the
+// error and five seconds after that (seen on Chrome 155), and a run does
+// not stay on that page: it asks again at once or ends. A change that comes
+// in two steps, as the two ends of a new interface pair are announced one
+// after the other, can end the second try too, and the run then stops, as
+// 0.1.6 stopped at the first such answer.
+const CLOSED_UNDER = new Set(["net::ERR_CONNECTION_CLOSED", "net::ERR_SOCKET_NOT_CONNECTED", "net::ERR_CERT_VERIFIER_CHANGED", "net::ERR_NETWORK_CHANGED"]);
+
+// Asks the tab for the address and gives the error the browser answers
+// with, none when the page came. The server gets the run's time to answer,
+// less a minute for reading the page: 30 s at least, and never more than
+// the run has left. An error says how many seconds a server that did not
+// answer had (noAnswer), as the one that did not can be one a redirect led
+// to.
+async function ask(cdp, url) {
   const answer = beforeReading();
-  let errorText;
   try {
-    ({ errorText } = await cdp.send("Page.navigate", { url }, answer));
+    return (await cdp.send("Page.navigate", { url }, answer)).errorText;
   } catch (err) {
     if (!err.timedOut) throw err;
     const seconds = Math.round(answer / 1000);
     throw Object.assign(new Error(`Could not open ${url}: no answer in ${seconds} s. The site may be down or slow; try again later, or give it more time with --timeout.`), { noAnswer: seconds });
+  }
+}
+
+// Opens the address and waits for its load event, at most 30 s: a page that
+// never finishes loading (a stuck tracking script) is read as it stands.
+// The wait's timer is cleared once the page has loaded, or it would keep
+// the process alive for the rest of the 30 s after the kit is done. Returns
+// the address the tab ended on, after any redirects, or the one asked when
+// the tab has moved on to one that is not a web address, like about:blank.
+//
+// An address whose connection was closed under it (CLOSED_UNDER) is asked
+// for once more, with its own time to answer, and the run says nothing of
+// the first try: the page that comes is read as if it had come at once. A
+// second failure is the run's, as a first one of any other kind is.
+async function navigate(cdp, url) {
+  let loaded = new Promise((resolve) => cdp.on("Page.loadEventFired", resolve));
+  let errorText = await ask(cdp, url);
+  if (CLOSED_UNDER.has(errorText)) {
+    // The first try left Chrome's error page in the tab, and that page's
+    // own commit (a Page.frameNavigated with unreachableUrl) and its own
+    // load event can come after the second Page.navigate was sent, where
+    // the first try's wait would take the load event for the page's. So
+    // the second try waits for a load event that comes after the tab took
+    // a page that is not an error page.
+    let committed = false;
+    loaded = new Promise((resolve) => {
+      cdp.on("Page.frameNavigated", ({ frame }) => {
+        if (frame && !frame.parentId && !frame.unreachableUrl) committed = true;
+      });
+      cdp.on("Page.loadEventFired", () => committed && resolve());
+    });
+    errorText = await ask(cdp, url);
   }
   if (errorText) throw Object.assign(new Error(`Could not open ${url}: ${errorText}`), { errorText });
   let timer;
@@ -1134,4 +1406,4 @@ async function currentAddress(cdp) {
   }
 }
 
-module.exports = { findChrome, launch, killBrowsers, connect, openPage, stoppedAnswering, navigate, currentAddress, triedSoFar, handedOut, GUARD_WORLD, STAND_INS, HANDLERS };
+module.exports = { findChrome, launch, killBrowsers, connect, openPage, stoppedAnswering, navigate, currentAddress, triedSoFar, handedOut, GUARD_WORLD, STAND_INS, HANDLERS, CLOSED_UNDER };

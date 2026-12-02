@@ -9,10 +9,11 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const { spawn, spawnSync } = require("node:child_process");
-const { launch, killBrowsers, connect, openPage, navigate, HANDLERS } = require("../skills/easyfontkit/scripts/lib/chrome");
+const { launch, killBrowsers, connect, openPage, navigate, HANDLERS, CLOSED_UNDER } = require("../skills/easyfontkit/scripts/lib/chrome");
 const { makeFontKit } = require("../skills/easyfontkit/scripts/lib/kit");
 const { setTimeLimit, timeLeft } = require("../skills/easyfontkit/scripts/lib/time");
 const { devtools, pipeTo } = require("./devtools");
+const { shText, socketFolder } = require("./helpers");
 
 // The stand-in browser that carries its pipe to the stand-in DevTools end.
 const BROWSER = path.join(__dirname, "browser.js");
@@ -29,7 +30,7 @@ test("on Linux, Chrome's temp folder is its profile where the socket it makes th
     process.env.CHROME_PATH,
     `#!/bin/sh
 for arg in "$@"; do case "$arg" in --user-data-dir=*) profile="\${arg#--user-data-dir=}";; esac; done
-printf '%s\\n%s\\n%s\\n%s\\n' "$TMPDIR" "$profile" "$(pwd -P)" "$BREAKPAD_DUMP_LOCATION" > ${JSON.stringify(seen)}
+printf '%s\\n%s\\n%s\\n%s\\n' "$TMPDIR" "$profile" "$(pwd -P)" "$BREAKPAD_DUMP_LOCATION" > ${shText(seen)}
 `,
     { mode: 0o755 },
   );
@@ -81,7 +82,7 @@ test("on Linux, the browser's download folder is in its profile: its config fold
   fs.writeFileSync(
     process.env.CHROME_PATH,
     `#!/bin/sh
-{ printf '%s\\n' "$XDG_CONFIG_HOME"; cat "$XDG_CONFIG_HOME/user-dirs.dirs"; for entry in "$XDG_CONFIG_HOME"/*; do printf '%s %s\\n' "\${entry##*/}" "$(readlink "$entry")"; done; } > ${JSON.stringify(seen)}
+{ printf '%s\\n' "$XDG_CONFIG_HOME"; cat "$XDG_CONFIG_HOME/user-dirs.dirs"; for entry in "$XDG_CONFIG_HOME"/*; do printf '%s %s\\n' "\${entry##*/}" "$(readlink "$entry")"; done; } > ${shText(seen)}
 `,
     { mode: 0o755 },
   );
@@ -111,7 +112,10 @@ test("on Linux, the browser's download folder is in its profile: its config fold
       const profile = path.dirname(at);
       assert.equal(path.basename(at), "config");
       assert.ok(path.basename(profile).startsWith("easyfontkit-chrome-"), profile);
-      assert.equal(dirs, `XDG_DOWNLOAD_DIR="${path.join(profile, "Downloads")}"`);
+      // The path in quotes, with a backslash before a quote, a backslash, a $
+      // or a backquote, as the file is read.
+      const quoted = path.join(profile, "Downloads").replace(/["\\$`]/g, "\\$&");
+      assert.equal(dirs, `XDG_DOWNLOAD_DIR="${quoted}"`);
       assert.deepEqual(links.sort(), [`fontconfig ${path.join(folder, "fontconfig")}`, `mimeapps.list ${path.join(folder, "mimeapps.list")}`, "user-dirs.dirs"]);
       assert.equal(fs.existsSync(profile), false, "the profile is removed");
       assert.deepEqual(fs.readdirSync(folder).sort(), own, "the user's own config folder is as it was");
@@ -136,12 +140,12 @@ test("on Linux, the browser's PATH starts with a folder in its profile of stand-
   const seen = path.join(parent, "seen");
   const later = path.join(parent, "later");
   fs.mkdirSync(later);
-  for (const name of HANDLERS) fs.writeFileSync(path.join(later, name), `#!/bin/sh\necho "started $0" >> ${JSON.stringify(seen)}\n`, { mode: 0o755 });
+  for (const name of HANDLERS) fs.writeFileSync(path.join(later, name), `#!/bin/sh\necho "started $0" >> ${shText(seen)}\n`, { mode: 0o755 });
   const chrome = path.join(parent, "chrome");
   fs.writeFileSync(
     chrome,
     `#!/bin/sh
-{ printf '%s\\n' "$PATH"; for name in ${HANDLERS.join(" ")}; do printf '%s %s ' "$name" "$(readlink "\${PATH%%:*}/$name")"; out=$("$name" mailto:hello@example.com 2>&1); printf '%s [%s]\\n' "$?" "$out"; done; } >> ${JSON.stringify(seen)}
+{ printf '%s\\n' "$PATH"; for name in ${HANDLERS.join(" ")}; do printf '%s %s ' "$name" "$(readlink "\${PATH%%:*}/$name")"; out=$("$name" mailto:hello@example.com 2>&1); printf '%s [%s]\\n' "$?" "$out"; done; } >> ${shText(seen)}
 `,
     { mode: 0o755 },
   );
@@ -190,11 +194,17 @@ test("on Linux, the browser starts with a session bus where nothing listens, a s
   // session bus is, and a display: a Wayland one that listens in a runtime
   // folder of the test's own, where a Wayland program looks for one with
   // WAYLAND_DISPLAY unset, and the names of an X one and a Wayland socket.
-  const desktop = path.join(path.dirname(parent), "desktop-bus");
+  // Both sockets are made where their paths fit a socket's address
+  // (socketFolder): under a temp folder of 99 bytes, Node cut both paths to
+  // one and the second could not listen (EADDRINUSE).
+  const room = socketFolder("easyfontkit-bus-", path.join("run", "wayland-0"));
+  if (room.skip) return t.skip(room.skip);
+  t.after(() => fs.rmSync(room.folder, { recursive: true, force: true }));
+  const desktop = path.join(room.folder, "desktop-bus");
   const listening = require("node:net").createServer().listen(desktop);
   await new Promise((resolve) => listening.once("listening", resolve));
   t.after(() => listening.close());
-  const runtime = path.join(path.dirname(parent), "run");
+  const runtime = path.join(room.folder, "run");
   fs.mkdirSync(runtime, { mode: 0o700 });
   const wayland = require("node:net").createServer().listen(path.join(runtime, "wayland-0"));
   await new Promise((resolve) => wayland.once("listening", resolve));
@@ -207,14 +217,17 @@ test("on Linux, the browser starts with a session bus where nothing listens, a s
   // A browser that writes down the bus it was given, whether anything is at
   // the path that address names, its displays, whether anything is at its
   // Wayland one, and what a Wayland program it starts finds with no Wayland
-  // socket handed to it, then quits.
+  // socket handed to it, then quits. That program's answer is what it
+  // prints; what it says on its error stream is let go, as libwayland's
+  // words on a display path longer than a socket's address can be, which
+  // the profile's is with a long temp folder.
   const seen = path.join(path.dirname(parent), "seen");
   const chrome = path.join(path.dirname(parent), "chrome");
   fs.writeFileSync(
     chrome,
     `#!/bin/bash
 bus=$(printf '%b' "$(printf '%s' "\${DBUS_SESSION_BUS_ADDRESS#unix:path=}" | sed 's/%/\\\\x/g')")
-{ printf '%s\\n' "$DBUS_SESSION_BUS_ADDRESS"; [ -e "$bus" ] && echo there || echo nothing; printf '%s|%s|%s\\n' "\${DISPLAY-unset}" "\${WAYLAND_DISPLAY-unset}" "\${WAYLAND_SOCKET-unset}"; [ -e "\${WAYLAND_DISPLAY-}" ] && echo there || echo nothing; ${canAsk ? `env -u WAYLAND_SOCKET python3 -I -c ${JSON.stringify(probe)}` : "echo none"}; } > ${JSON.stringify(seen)}
+{ printf '%s\\n' "$DBUS_SESSION_BUS_ADDRESS"; [ -e "$bus" ] && echo there || echo nothing; printf '%s|%s|%s\\n' "\${DISPLAY-unset}" "\${WAYLAND_DISPLAY-unset}" "\${WAYLAND_SOCKET-unset}"; [ -e "\${WAYLAND_DISPLAY-}" ] && echo there || echo nothing; ${canAsk ? `env -u WAYLAND_SOCKET python3 -I -c ${shText(probe)} 2>/dev/null` : "echo none"}; } > ${shText(seen)}
 exit 3
 `,
     { mode: 0o755 },
@@ -250,7 +263,7 @@ test("on Linux, a temp folder whose path has a : in it, which parts the folders 
   // A browser that writes down that it was started.
   const started = path.join(parent, "started");
   const chrome = path.join(parent, "chrome");
-  fs.writeFileSync(chrome, `#!/bin/sh\necho started >> ${JSON.stringify(started)}\n`, { mode: 0o755 });
+  fs.writeFileSync(chrome, `#!/bin/sh\necho started >> ${shText(started)}\n`, { mode: 0o755 });
   const parts = (what, folder) => `easyfontkit: chrome did not start: ${what}, ${folder}, has a : in it, which parts the folders of PATH, so the stand-ins that keep a site from starting a program of this machine could not come first on the browser's PATH. Set TMPDIR to a folder whose path has none.\n`;
   // Runs the kit from `cwd` with TMPDIR `given`, the temp folder `temp`
   // being where that leads, and node given `node` before the script: it
@@ -308,7 +321,7 @@ test("on Linux, a temp folder on a disk that takes no links, as a FAT or exFAT d
   fs.writeFileSync(preload, 'const fs = require("node:fs");\nfs.symlinkSync = (target, at) => {\n  throw Object.assign(new Error(`EPERM: operation not permitted, symlink \'${target}\' -> \'${at}\'`), { code: "EPERM", errno: -1, syscall: "symlink" });\n};\n');
   const started = path.join(parent, "started");
   const chrome = path.join(parent, "chrome");
-  fs.writeFileSync(chrome, `#!/bin/sh\necho started >> ${JSON.stringify(started)}\n`, { mode: 0o755 });
+  fs.writeFileSync(chrome, `#!/bin/sh\necho started >> ${shText(started)}\n`, { mode: 0o755 });
   const out = path.join(parent, "out");
   const run = spawnSync(process.execPath, ["-r", preload, path.resolve(__dirname, "../skills/easyfontkit/scripts/easyfontkit.js"), "http://127.0.0.1:9/", "--out", out], { encoding: "utf8", env: { ...process.env, CHROME_PATH: chrome, TMPDIR: temp }, timeout: 60_000 });
   assert.equal(run.status, 1, run.stderr);
@@ -318,16 +331,33 @@ test("on Linux, a temp folder on a disk that takes no links, as a FAT or exFAT d
   assert.equal(fs.existsSync(out), false, "no out folder");
 });
 
-test("Chrome's component updater is sent to a closed port, so it downloads nothing during a run", { skip: process.platform === "win32" && "the stand-in browser is a shell script" }, async () => {
+// The component updater downloads nothing during a run: a download it had
+// begun when a run ends early leaves an empty folder in the temp folder.
+// The browser of a run made more requests of its own: for its variations
+// seed, for the accounts signed in, to sign up for Google's push messages
+// and to report that it was used, and it tried the page's host over UDP.
+// Each has its switch, and the three that no switch stops end inside the
+// browser: two are given an address Chrome refuses to send to, and the name
+// of the third is given no address (see launch in chrome.js).
+test("the browser is started with its component updater off and sent to a port Chrome refuses to send to (net::ERR_UNSAFE_PORT) besides, with no background networking and no HTTP/3, with Google's accounts and its check-in for push messages at a port it sends nothing to, and with no address for the name its report of use goes to", { skip: process.platform === "win32" && "the stand-in browser is a shell script" }, async () => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-args-"));
   const saved = process.env.CHROME_PATH;
   // A browser that writes down what it was started with, then quits.
   const seen = path.join(parent, "seen");
   process.env.CHROME_PATH = path.join(parent, "chrome");
-  fs.writeFileSync(process.env.CHROME_PATH, `#!/bin/sh\nprintf '%s\\n' "$@" > ${JSON.stringify(seen)}\n`, { mode: 0o755 });
+  fs.writeFileSync(process.env.CHROME_PATH, `#!/bin/sh\nprintf '%s\\n' "$@" > ${shText(seen)}\n`, { mode: 0o755 });
   try {
     await assert.rejects(launch({ width: 800, height: 600 }), /did not start/);
-    assert.ok(fs.readFileSync(seen, "utf8").split("\n").includes("--component-updater=url-source=http://127.0.0.1:9/"));
+    const lines = fs.readFileSync(seen, "utf8").split("\n");
+    const given = (start) => lines.filter((line) => line.startsWith(start));
+    assert.deepEqual(given("--component-updater"), ["--component-updater=url-source=http://127.0.0.1:9/"]);
+    assert.deepEqual(given("--disable-component-update"), ["--disable-component-update"]);
+    assert.deepEqual(given("--disable-background-networking"), ["--disable-background-networking"]);
+    assert.deepEqual(given("--disable-quic"), ["--disable-quic"]);
+    assert.deepEqual(given("--gaia-url"), ["--gaia-url=http://127.0.0.1:9/"]);
+    assert.deepEqual(given("--gcm-checkin-url"), ["--gcm-checkin-url=http://127.0.0.1:9/"]);
+    // Chrome reads one value of this switch as well, the last.
+    assert.deepEqual(given("--host-resolver-rules"), ["--host-resolver-rules=MAP update.googleapis.com ^NOTFOUND"]);
   } finally {
     if (saved === undefined) delete process.env.CHROME_PATH;
     else process.env.CHROME_PATH = saved;
@@ -345,8 +375,8 @@ test("the browser is driven over a pipe on its file descriptors 3 and 4, and is 
   fs.writeFileSync(
     process.env.CHROME_PATH,
     `#!/bin/sh
-printf '%s\\n' "$@" > ${JSON.stringify(seen)}
-for fd in 3 4; do if { : >&$fd; } 2>/dev/null; then echo "open $fd" >> ${JSON.stringify(seen)}; fi; done
+printf '%s\\n' "$@" > ${shText(seen)}
+for fd in 3 4; do if { : >&$fd; } 2>/dev/null; then echo "open $fd" >> ${shText(seen)}; fi; done
 `,
     { mode: 0o755 },
   );
@@ -370,38 +400,64 @@ for fd in 3 4; do if { : >&$fd; } 2>/dev/null; then echo "open $fd" >> ${JSON.st
 // with that turn-on left off, as Chrome 155 has it, with no Media Router,
 // which looks for screens to cast to on every network of the machine, and
 // with no names of WebRTC's for the machine's own addresses, for which it
-// joined mDNS's group on every network; Chrome reads one value of
-// --disable-features, so all three are in it. A page's WebRTC sent STUN
-// requests to any address and port the page named: it sends UDP only
-// through a proxy, and the browser has none, by the switch and by the
-// Preferences of its throwaway profile, which also give no site a handling
-// of its own.
-test("the browser is started with HTTPS-First's own turn-on, the Media Router and WebRTC's names for its addresses left off, in one --disable-features, and with WebRTC sending UDP only through a proxy, which it has none of, by its switch and by the Preferences of its throwaway profile", { skip: process.platform === "win32" && "the stand-in browser is a shell script" }, async () => {
+// joined mDNS's group on every network. The other ten are Chrome's own:
+// Chrome 158 makes its certificate verifier anew whenever a time from the
+// network reaches it, and closes its connections with each new one, so a
+// run stopped now and then with "Could not open ...:
+// net::ERR_CONNECTION_CLOSED". That is left off, and so are the browser's
+// questions to Google that no page asked for: for the time, about the
+// page's forms, about its AI Mode, for Safe Browsing's key and for the
+// optimization guide's models, its connection to Google's search ahead of
+// use, the HTTPS record it asked the DNS for beside each host's address,
+// and the DNS over HTTPS server it asked by itself where the machine's
+// resolver is a public resolver it knows; and so is its own visit of the
+// host with or without www. that a site's certificate named in place of the
+// page's, for which it left the run's page when that host answered with 200
+// within about three seconds.
+// Chrome reads one value of --disable-features, the last, so all thirteen
+// are in the one. A page's WebRTC sent STUN requests to any address and port
+// the page named: it sends UDP only through a proxy that carries UDP, by the
+// switch and by the Preferences of its throwaway profile, which also give no
+// site a handling of its own; with no proxy and behind an HTTP proxy the
+// browser was seen to send none. The Preferences also turn off the help of a
+// web service on Chrome's error pages, with which the browser asked Google's
+// resolver and Google's connectivity check by itself after a name that was
+// not found or a certificate error (see network.test.js), and the profile's
+// Local State turns DNS over HTTPS off, a second hold beside the feature, as
+// Chrome passes over a feature name it does not know without a word.
+test("the browser is started with HTTPS-First's own turn-on, the Media Router, WebRTC's names for its addresses, the certificate verifier's time from the network, DNS over HTTPS by itself, its own visit of the host with or without www. that a site's certificate names and Chrome's own questions to Google left off, in one --disable-features, with WebRTC sending UDP only through a proxy that carries UDP, by its switch and by the Preferences of its throwaway profile, which also turn off the help of a web service on its error pages, and with DNS over HTTPS off in the profile's Local State", { skip: process.platform === "win32" && "the stand-in browser is a shell script" }, async () => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-features-"));
   const saved = process.env.CHROME_PATH;
   // A browser that writes down what it was started with and a copy of its
-  // profile's Preferences, then quits.
+  // profile's Preferences and Local State, then quits.
   const seen = path.join(parent, "seen");
   const preferences = path.join(parent, "Preferences");
+  const localState = path.join(parent, "Local State");
   process.env.CHROME_PATH = path.join(parent, "chrome");
   fs.writeFileSync(
     process.env.CHROME_PATH,
     `#!/bin/sh
-printf '%s\\n' "$@" > ${JSON.stringify(seen)}
+printf '%s\\n' "$@" > ${shText(seen)}
 for arg in "$@"; do case "$arg" in --user-data-dir=*) profile="\${arg#--user-data-dir=}";; esac; done
-cp "$profile/Default/Preferences" ${JSON.stringify(preferences)}
+cp "$profile/Default/Preferences" ${shText(preferences)}
+cp "$profile/Local State" ${shText(localState)}
 `,
     { mode: 0o755 },
   );
   try {
     await assert.rejects(launch({ width: 800, height: 600 }), /did not start/);
     const lines = fs.readFileSync(seen, "utf8").split("\n");
-    assert.deepEqual(lines.filter((line) => line.startsWith("--disable-features=")), ["--disable-features=HttpsFirstBalancedModeAutoEnable,MediaRouter,WebRtcHideLocalIpsWithMdns"]);
+    assert.deepEqual(
+      lines.filter((line) => line.startsWith("--disable-features")),
+      ["--disable-features=HttpsFirstBalancedModeAutoEnable,MediaRouter,WebRtcHideLocalIpsWithMdns,CertVerificationNetworkTime,NetworkTimeServiceQuerying,UseDnsHttpsSvcb,AutofillServerCommunication,AimEnabled,SafeBrowsingHashPrefixRealTimeLookups,PreconnectToSearch,OptimizationHints,DnsOverHttpsUpgrade,SSLCommonNameMismatchHandling"],
+    );
     assert.deepEqual(lines.filter((line) => /^--(force-)?webrtc-/i.test(line)), ["--webrtc-ip-handling-policy=disable_non_proxied_udp"]);
     assert.ok(fs.existsSync(preferences), "the profile has Preferences");
-    assert.deepEqual(JSON.parse(fs.readFileSync(preferences, "utf8")), { webrtc: { ip_handling_policy: "disable_non_proxied_udp", ip_handling_url: [] } });
+    assert.deepEqual(JSON.parse(fs.readFileSync(preferences, "utf8")), { webrtc: { ip_handling_policy: "disable_non_proxied_udp", ip_handling_url: [] }, alternate_error_pages: { enabled: false } });
+    assert.ok(fs.existsSync(localState), "the profile has a Local State");
+    assert.deepEqual(JSON.parse(fs.readFileSync(localState, "utf8")), { dns_over_https: { mode: "off" } });
     // The profile is the throwaway one, in the temp folder, and the
-    // Preferences go with it.
+    // Preferences and the Local State go with it.
     const profile = lines.find((line) => line.startsWith("--user-data-dir=")).slice("--user-data-dir=".length);
     assert.ok(path.basename(profile).startsWith("easyfontkit-chrome-"), profile);
     assert.equal(path.dirname(path.resolve(profile)), path.resolve(os.tmpdir()));
@@ -409,6 +465,48 @@ cp "$profile/Default/Preferences" ${JSON.stringify(preferences)}
   } finally {
     if (saved === undefined) delete process.env.CHROME_PATH;
     else process.env.CHROME_PATH = saved;
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+// Behind a proxy that the environment names, the browser hands a name to
+// the proxy and the resolver rule that fails the name of its report of use
+// never sees it, so that name goes in the browser's no_proxy, after the
+// entries Chrome would have read: those of no_proxy, also when it is set
+// but empty, or else those of NO_PROXY; NO_PROXY itself always goes (see
+// launch in chrome.js). The browser behind such a proxy is in
+// network.test.js.
+test("the browser's no_proxy holds the name its report of use goes to after the entries Chrome would have read, from no_proxy, also when that is set but empty, or else from NO_PROXY, and the browser gets no NO_PROXY", { skip: process.platform === "win32" && "the stand-in browser is a shell script" }, async () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-noproxy-"));
+  const saved = Object.fromEntries(["CHROME_PATH", "no_proxy", "NO_PROXY"].map((name) => [name, process.env[name]]));
+  // A browser that writes down its no_proxy and its NO_PROXY, each as
+  // "unset" when it is not set, then quits.
+  const seen = path.join(parent, "seen");
+  process.env.CHROME_PATH = path.join(parent, "chrome");
+  fs.writeFileSync(process.env.CHROME_PATH, `#!/bin/sh\nprintf '%s|%s\\n' "\${no_proxy-unset}" "\${NO_PROXY-unset}" > ${shText(seen)}\n`, { mode: 0o755 });
+  try {
+    for (const [lower, upper, given] of [
+      [undefined, undefined, "update.googleapis.com|unset"],
+      ["localhost,.corp.example", undefined, "localhost,.corp.example,update.googleapis.com|unset"],
+      [undefined, "10.0.0.0/8", "10.0.0.0/8,update.googleapis.com|unset"],
+      // Chrome keeps a no_proxy that is set but empty and does not read
+      // NO_PROXY then, nor when no_proxy has entries.
+      ["", "intranet.example", "update.googleapis.com|unset"],
+      ["a.example", "b.example", "a.example,update.googleapis.com|unset"],
+    ]) {
+      for (const [name, value] of [["no_proxy", lower], ["NO_PROXY", upper]]) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+      fs.rmSync(seen, { force: true });
+      await assert.rejects(launch({ width: 800, height: 600 }), /did not start/);
+      assert.equal(fs.readFileSync(seen, "utf8").trim(), given, `no_proxy ${lower === undefined ? "unset" : JSON.stringify(lower)}, NO_PROXY ${upper === undefined ? "unset" : JSON.stringify(upper)}`);
+    }
+  } finally {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
     fs.rmSync(parent, { recursive: true, force: true });
   }
 });
@@ -439,7 +537,157 @@ test("a page whose server does not answer gets the run's time less a minute, and
   setTimeLimit(120_000);
 });
 
-const busy = (name, what, seconds) => `${name} did not ${what} in ${seconds} s, so no kit was made. The machine may be busy; try again, or give it more time with --timeout.`;
+// A turn of the event loop, in which navigate goes on with what it was
+// answered or told.
+const turn = () => new Promise((resolve) => setImmediate(resolve));
+
+// A stand-in tab that navigate opens the address in. It keeps what it was
+// sent and the time each Page.navigate was given, answers a Page.navigate
+// when the test says so, with an error's text or as for a page that came,
+// and has the browser say what the test tells it to. `outcome` is how
+// navigate ended, and `ended` whether it has.
+function opening(address) {
+  const listeners = {};
+  const waiting = [];
+  const tab = {
+    sent: [],
+    given: [],
+    ended: false,
+    on(method, listener) {
+      (listeners[method] ||= []).push(listener);
+    },
+    tell(method, params = {}) {
+      for (const listener of listeners[method] || []) listener(params);
+    },
+    send(method, params, timeoutMs) {
+      tab.sent.push(method);
+      if (method !== "Page.navigate") return Promise.resolve({ currentIndex: 0, entries: [{ url: address }] });
+      tab.given.push(timeoutMs);
+      return new Promise((resolve, reject) => waiting.push({ resolve, reject }));
+    },
+    async answer(errorText) {
+      waiting.shift().resolve(errorText ? { frameId: "main", loaderId: "first", errorText } : { frameId: "main", loaderId: "second" });
+      await turn();
+    },
+    async noAnswer() {
+      waiting.shift().reject(Object.assign(new Error("Page.navigate timed out"), { timedOut: true }));
+      await turn();
+    },
+  };
+  tab.outcome = navigate(tab, address).then(
+    (now) => ({ now }),
+    (error) => ({ error }),
+  );
+  tab.outcome.then(() => (tab.ended = true));
+  return tab;
+}
+
+// Chrome closes its connections as it makes its certificate verifier anew,
+// which it does once as it starts, and as an address of the machine
+// changes. A page whose connection was being made then is answered with
+// one of four errors, and with that answer the navigation is over: a run
+// stopped now and then with "Could not open ...:
+// net::ERR_CONNECTION_CLOSED" on a site that was up. The four are those
+// chrome.js gives out as CLOSED_UNDER.
+test("a page whose connection was closed under it is asked for once more and opened, and one that fails again, or fails at first in another way, stops the run, as any failure stopped it in 0.1.6", async () => {
+  const address = "https://acme.example/";
+  const page = { frame: { id: "main", loaderId: "second", url: address } };
+  assert.deepEqual([...CLOSED_UNDER], ["net::ERR_CONNECTION_CLOSED", "net::ERR_SOCKET_NOT_CONNECTED", "net::ERR_CERT_VERIFIER_CHANGED", "net::ERR_NETWORK_CHANGED"]);
+  for (const errorText of CLOSED_UNDER) {
+    const tab = opening(address);
+    await tab.answer(errorText);
+    assert.deepEqual(tab.sent, ["Page.navigate", "Page.navigate"], errorText);
+    await tab.answer();
+    tab.tell("Page.frameNavigated", page);
+    tab.tell("Page.loadEventFired");
+    assert.deepEqual(await tab.outcome, { now: address }, errorText);
+    assert.deepEqual(tab.sent, ["Page.navigate", "Page.navigate", "Page.getNavigationHistory"], errorText);
+  }
+  // A second failure is the run's, whatever its kind, with the message and
+  // the error's text a first failure has. There is no third try.
+  for (const second of ["net::ERR_CONNECTION_CLOSED", "net::ERR_CONNECTION_REFUSED"]) {
+    const tab = opening(address);
+    await tab.answer("net::ERR_NETWORK_CHANGED");
+    await tab.answer(second);
+    // Before the wait for the outcome, which a third try would hold up for
+    // good with nobody to answer it.
+    assert.deepEqual(tab.sent, ["Page.navigate", "Page.navigate"], "no third try");
+    const { error } = await tab.outcome;
+    assert.equal(error.message, `Could not open ${address}: ${second}`);
+    assert.equal(error.errorText, second);
+    assert.deepEqual(tab.sent, ["Page.navigate", "Page.navigate"]);
+  }
+  // A name that is not found is no connection that was closed: the run
+  // stops at once.
+  const unknown = opening(address);
+  await unknown.answer("net::ERR_NAME_NOT_RESOLVED");
+  assert.deepEqual(unknown.sent, ["Page.navigate"], "no second try");
+  const { error } = await unknown.outcome;
+  assert.equal(error.message, `Could not open ${address}: net::ERR_NAME_NOT_RESOLVED`);
+  assert.equal(error.errorText, "net::ERR_NAME_NOT_RESOLVED");
+  assert.deepEqual(unknown.sent, ["Page.navigate"]);
+  // A page that comes at once is asked for once and waited for as it was:
+  // its load event ends the wait, whatever else the tab says.
+  const first = opening(address);
+  await first.answer();
+  assert.equal(first.ended, false, "the page has not loaded yet");
+  first.tell("Page.loadEventFired");
+  assert.deepEqual(await first.outcome, { now: address });
+  assert.deepEqual(first.sent, ["Page.navigate", "Page.getNavigationHistory"]);
+});
+
+// The first try leaves Chrome's error page in the tab, and that page's own
+// commit and load event come after the second Page.navigate was sent: with
+// a server slow to answer the second, long before the page comes. A wait
+// that took that load event would have the page read before it was there.
+test("the page asked for once more is waited for until its own load event, and not until the one of the error page the first try left in the tab", async () => {
+  const address = "https://acme.example/";
+  const errorPage = { frame: { id: "main", loaderId: "first", url: "chrome-error://chromewebdata/", unreachableUrl: address } };
+  // The error page's events come before the browser answers the second
+  // Page.navigate, or after.
+  for (const before of [true, false]) {
+    const tab = opening(address);
+    await tab.answer("net::ERR_CONNECTION_CLOSED");
+    assert.deepEqual(tab.sent, ["Page.navigate", "Page.navigate"]);
+    if (!before) await tab.answer();
+    // A load event with no page taken yet, one after the error page's
+    // commit, and one after the commit of a frame inside a page.
+    tab.tell("Page.loadEventFired");
+    tab.tell("Page.frameNavigated", errorPage);
+    tab.tell("Page.loadEventFired");
+    tab.tell("Page.frameNavigated", { frame: { id: "inner", parentId: "main", loaderId: "third", url: `${address}frame` } });
+    tab.tell("Page.loadEventFired");
+    if (before) await tab.answer();
+    await turn();
+    assert.equal(tab.ended, false, `a load event that was not the page's ended the wait (told ${before ? "before" : "after"} the answer)`);
+    tab.tell("Page.frameNavigated", { frame: { id: "main", loaderId: "second", url: address } });
+    await turn();
+    assert.equal(tab.ended, false, "the page's commit ended the wait before the page had loaded");
+    tab.tell("Page.loadEventFired");
+    assert.deepEqual(await tab.outcome, { now: address });
+    assert.deepEqual(tab.sent, ["Page.navigate", "Page.navigate", "Page.getNavigationHistory"]);
+  }
+});
+
+test("the second try gets the run's time to answer as it is left then, and a server that does not answer it is told as one that did not answer the first", async () => {
+  const address = "https://acme.example/";
+  setTimeLimit(300_000);
+  const tab = opening(address);
+  // The first try took 200 s of the run's 300.
+  setTimeLimit(100_000);
+  await tab.answer("net::ERR_CONNECTION_CLOSED");
+  assert.equal(tab.given.length, 2);
+  assert.ok(Math.abs(tab.given[0] - 240_000) < 1_000, `${tab.given[0]} ms for the first try`);
+  assert.ok(Math.abs(tab.given[1] - 40_000) < 1_000, `${tab.given[1]} ms for the second try`);
+  await tab.noAnswer();
+  const { error } = await tab.outcome;
+  assert.equal(error.message, `Could not open ${address}: no answer in 40 s. The site may be down or slow; try again later, or give it more time with --timeout.`);
+  assert.equal(error.noAnswer, 40);
+  assert.deepEqual(tab.sent, ["Page.navigate", "Page.navigate"]);
+  setTimeLimit(120_000);
+});
+
+const busy = (name, what, seconds) =>`${name} did not ${what} in ${seconds} s, so no kit was made. The machine may be busy; try again, or give it more time with --timeout.`;
 // The message of a wait given a run with three seconds left, which on a
 // busy machine can be two by the time the wait begins.
 const inThreeSeconds = (what) => (err) => [3, 2].some((seconds) => err.message === busy("chrome", what, seconds)) || assert.fail(err.message);

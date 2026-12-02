@@ -1,10 +1,14 @@
 "use strict";
 
 // Test fonts made from the OFL Inter fixture: a TrueType file rebuilt from
-// its WOFF tables, with the names and embedding bits a test asks for. Only
-// tests use this; it is not shipped.
+// its WOFF tables, with the names and embedding bits a test asks for, and
+// what the browser tests share: a path written as sh text, the reading of
+// Chrome's own log of its network, and a certificate of its own for a
+// server on 127.0.0.1. Only tests use this; it is not shipped.
 
+const crypto = require("node:crypto");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const zlib = require("node:zlib");
 
@@ -174,4 +178,157 @@ function woffWith(declared, packed) {
   return file;
 }
 
-module.exports = { fixture, interAs, cmap12, packedZeros, woff2With, woffWith };
+// A text, as a path, written as sh reads it back unchanged: in single
+// quotes, with each single quote in it closed, escaped and opened again. In
+// double quotes, as JSON.stringify writes it, a $ or a backquote in it can
+// start an expansion, so a wrapper of 0.1.6's tests, which wrote paths so,
+// wrote no file where its test looked when the temp folder's path held a $
+// that sh expands, as in $c, $1, ${c}, $$, $! or $-: with $c in a folder's
+// name, sh read the path without the $c, in a folder that was not there.
+// With a $ before %, /, . or =, which sh left as it was, the wrapper wrote
+// its file.
+const shText = (text) => `'${String(text).replace(/'/g, "'\\''")}'`;
+
+// A path as a D-Bus address writes it: each byte but a letter, a digit and
+// one of -_/.\* as % and its two hex digits, as chrome.js writes the bus it
+// gives the browser. Written as it is, a temp folder's path with a space, a '
+// or a % in it is no address: dbus-daemon would not start on one ("In D-Bus
+// address, character ' ' should have been escaped").
+const busText = (text) => Array.from(Buffer.from(String(text), "utf8"), (byte) => (/[-0-9A-Za-z_/.\\*]/.test(String.fromCharCode(byte)) ? String.fromCharCode(byte) : `%${byte.toString(16).padStart(2, "0")}`)).join("");
+
+// A folder of its own for the sockets a test listens on, where the longest
+// path it puts there (longest, from the folder) fits a socket's address of
+// at most `most` bytes: in the temp folder, or in /tmp where the temp
+// folder's path leaves too little room for it. On Linux, dbus-daemon made a
+// socket at a path of 99 bytes and refused one of 100 ("Socket name too
+// long"), and Node made one of 108 and cut one of 109 to 108 bytes without
+// a word, so two paths that start alike became one (EADDRINUSE); a Wayland
+// client takes 107, as it counts the byte that ends the path. { folder } to
+// be removed by the test, or { skip } with why there is none.
+function socketFolder(prefix, longest, most = 107) {
+  for (const base of [os.tmpdir(), "/tmp"]) {
+    if (Buffer.byteLength(path.join(base, `${prefix}XXXXXX`, longest)) > most) continue;
+    try {
+      return { folder: fs.mkdtempSync(path.join(base, prefix)) };
+    } catch {
+      // A folder this user may not write in: the next one, or none.
+    }
+  }
+  return { skip: `no folder whose path leaves room for a socket at ${longest} in ${most} bytes: the temp folder ${os.tmpdir()} is too long, and /tmp could not be written in` };
+}
+
+// What a browser did on the network, read from Chrome's own log of it
+// (--log-net-log). Each request by its address, without its query, which
+// can hold a key of Chrome's, and how it ended: the name of its error,
+// "answered", "cancelled" when it was cut short before it ended, as the
+// browser's close cuts short a request still waiting for its answer (Chrome
+// logs CANCELLED for it and ends it with no error), or "not ended" when the
+// browser was killed first. Each name it looked up, with its own DNS client
+// (by the name and the query type) and with any resolver (by the host it
+// was asked for). Each address it began a TCP connection to, how many times
+// it sent UDP or failed to, and how many QUIC sessions it began. And the
+// browser and its version, as the log names them (browser), for a message.
+// A browser that was killed leaves the log's list of events open, and it is
+// closed here. A type of event the log does not name would be read as none
+// at all, so that a browser that names one otherwise would pass a test that
+// says it did nothing: every type read must be in the log's list of types.
+function netLog(file) {
+  let text = fs.readFileSync(file, "utf8");
+  try {
+    JSON.parse(text);
+  } catch {
+    text = `${text.trimEnd().replace(/,$/, "")}]}`;
+  }
+  const { constants, events } = JSON.parse(text);
+  const type = Object.fromEntries(Object.entries(constants.logEventTypes).map(([name, number]) => [number, name]));
+  const error = Object.fromEntries(Object.entries(constants.netError).map(([name, number]) => [number, name]));
+  const of = (name) => {
+    if (!Object.hasOwn(constants.logEventTypes, name)) throw new Error(`Chrome's log knows no event named ${name}`);
+    return events.filter((event) => type[event.type] === name);
+  };
+  const begun = (name) => of(name).filter((event) => event.phase === 1);
+  const params = (event) => event.params || {};
+  const ends = new Map(of("REQUEST_ALIVE").filter((event) => event.phase === 2).map((event) => [event.source.id, event]));
+  const cancelled = new Set(of("CANCELLED").map((event) => event.source.id));
+  const how = (id) => {
+    const end = ends.get(id);
+    if (!end) return "not ended";
+    if (params(end).net_error) return error[params(end).net_error] || `error ${params(end).net_error}`;
+    return cancelled.has(id) ? "cancelled" : "answered";
+  };
+  return {
+    requests: begun("REQUEST_ALIVE").map((event) => ({ url: String(params(event).url).split("?")[0], how: how(event.source.id) })),
+    lookups: [
+      ...begun("DNS_TRANSACTION").filter((event) => params(event).hostname).map((event) => `${params(event).hostname} (query type ${params(event).query_type})`),
+      ...begun("HOST_RESOLVER_MANAGER_JOB").map((event) => String(params(event).host)),
+    ],
+    connections: begun("TCP_CONNECT_ATTEMPT").map((event) => String(params(event).address)),
+    udpSent: of("UDP_BYTES_SENT").length + of("UDP_SEND_ERROR").length,
+    quic: begun("QUIC_SESSION").length,
+    browser: [(constants.clientInfo || {}).name, (constants.clientInfo || {}).version].filter(Boolean).join(" ") || "a browser the log does not name",
+  };
+}
+
+// A certificate for 127.0.0.1 that signs itself, and its key, made here with
+// node:crypto alone: an X.509 certificate of version 3 with an elliptic
+// curve key (P-256), a day either side of `now` to live, and the address in
+// its subjectAltName, so a browser that does not trust it answers with
+// net::ERR_CERT_AUTHORITY_INVALID. Each part is written as DER: a tag, the
+// length of the body, the body. Its serial is made of the eight bytes of
+// `random`.
+function selfSigned(now = new Date(), random = crypto.randomBytes(8)) {
+  const length = (count) => {
+    if (count < 128) return Buffer.from([count]);
+    const bytes = [];
+    for (let left = count; left > 0; left = Math.floor(left / 256)) bytes.unshift(left % 256);
+    return Buffer.from([0x80 | bytes.length, ...bytes]);
+  };
+  const der = (tag, ...parts) => {
+    const body = Buffer.concat(parts);
+    return Buffer.concat([Buffer.from([tag]), length(body.length), body]);
+  };
+  const oid = (text) => {
+    const [first, second, ...rest] = text.split(".").map(Number);
+    const bytes = [40 * first + second];
+    for (const number of rest) {
+      const digits = [];
+      for (let left = number; ; left = Math.floor(left / 128)) {
+        digits.unshift(left % 128);
+        if (left < 128) break;
+      }
+      bytes.push(...digits.map((digit, i) => (i < digits.length - 1 ? digit | 0x80 : digit)));
+    }
+    return der(0x06, Buffer.from(bytes));
+  };
+  const utcTime = (date) => der(0x17, Buffer.from(`${date.toISOString().replace(/[-:T]/g, "").slice(2, 14)}Z`));
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  // ECDSA with SHA-256, and the name CN=127.0.0.1 as issuer and subject.
+  const signature = der(0x30, oid("1.2.840.10045.4.3.2"));
+  const name = der(0x30, der(0x31, der(0x30, oid("2.5.4.3"), der(0x0c, Buffer.from("127.0.0.1")))));
+  // The serial's first byte is held to 0x40 to 0x7f, so the INTEGER is
+  // positive and has no byte it could do without, as DER asks. With the top
+  // bit alone cleared, a first byte of 0 before a second under 0x80 would
+  // make a certificate OpenSSL refuses ("illegal padding"), one in 256.
+  const serial = Buffer.from(random.subarray(0, 8));
+  serial[0] = 0x40 | (serial[0] & 0x3f);
+  const day = 24 * 60 * 60 * 1000;
+  const body = der(
+    0x30,
+    der(0xa0, der(0x02, Buffer.from([2]))),
+    der(0x02, serial),
+    signature,
+    name,
+    der(0x30, utcTime(new Date(now.getTime() - day)), utcTime(new Date(now.getTime() + day))),
+    name,
+    publicKey.export({ type: "spki", format: "der" }),
+    // subjectAltName: the IP address 127.0.0.1.
+    der(0xa3, der(0x30, der(0x30, oid("2.5.29.17"), der(0x04, der(0x30, der(0x87, Buffer.from([127, 0, 0, 1]))))))),
+  );
+  const whole = der(0x30, body, signature, der(0x03, Buffer.from([0]), crypto.sign("sha256", body, privateKey)));
+  return {
+    cert: `-----BEGIN CERTIFICATE-----\n${whole.toString("base64").replace(/.{1,64}/g, "$&\n")}-----END CERTIFICATE-----\n`,
+    key: privateKey.export({ type: "pkcs8", format: "pem" }),
+  };
+}
+
+module.exports = { fixture, interAs, cmap12, packedZeros, woff2With, woffWith, shText, busText, socketFolder, netLog, selfSigned };

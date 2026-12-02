@@ -33,13 +33,90 @@ function words(name) {
   return text.split(/[\s_\-.,]+/).filter(Boolean);
 }
 
-const key = (parts) =>
-  parts
-    .join("")
+// A name as a key, so that one family written in other ways is found as
+// one: its letters, marks and digits in lower case, without its spaces and
+// punctuation. The accents of a Latin letter go, as people write a Latin
+// name with them and without ("Café" and "Cafe" are one key). Those of a
+// Greek letter go too, as a Greek name in capitals is written without the
+// accents and breathings it has in lower case: "Ελληνικά" and "ΕΛΛΗΝΙΚΑ"
+// are one key, ελληνικα, and one family. In other scripts a mark is part of
+// the letter and stays: か and が, กิน and กัน, и and й are different names.
+// Letters and digits of every script are kept, where only a to z and 0 to 9
+// were, which gave every name written in another script, 思源黑体 and 思源宋体
+// alike, the empty key, so that all such families were one. The key ends
+// composed, as people write the name (Hangul as syllables), so a name
+// written composed or decomposed has one key. None of the 2157 keys of the
+// catalog below changes with it. A name all in ASCII, as most are, takes a
+// shorter way to the same key: a page can give a stack of tens of thousands
+// of names, each looked up.
+// Every letter has the key of its capitals and of its small form. Lower
+// case alone does not give that for a few letters, which a key writes as
+// Unicode's case folding does (CaseFolding.txt). The final sigma ς is σ, as
+// lower case writes Σ as ς only at the end of a word: with lower case alone
+// "ΟΔΟΣ ΣΑΝΣ" and "Οδος Σανς" would be keyed οδοσσανς and οδοςσανς. The
+// iota subscript is ι, written so before the marks go, as capitals write it
+// as a letter: ᾠδή is ὨΙΔΉ in capitals, and the two would be keyed ωδη and
+// ωιδη. ß is ss, as capitals write it SS: "Weiß Antiqua" and "WEISS
+// ANTIQUA" would be keyed weißantiqua and weissantiqua. The Old Cyrillic
+// forms ᲀ to ᲈ are the letters their capitals are: ᲀ, the rounded ve, is в,
+// as its capital is В. The dotless ı is i, which case folding leaves as it
+// is, as its capital is I and İ loses its dot as a mark after a Latin
+// letter: "Kırmızı Sans" and "KIRMIZI SANS" would be keyed kırmızısans and
+// kirmizisans, each such pair two families. With these, every letter of
+// Unicode 17, which Node 22.22.1 has, has the key of its capitals and of its
+// small form. 0.1.6, which kept a to z and 0 to 9 only, keyed "Weiß Antiqua"
+// weiantiqua and "Kırmızı Sans" krmzsans, each a family apart from its
+// capitals, and gave the Greek names the empty key.
+// A spacing accent, as ´ written for an apostrophe in "Acme´s Sans", comes
+// apart into a space and a mark: once the space has gone, the mark stands
+// after a Latin letter and goes too, so the name is keyed acmessans, as
+// "Acme's Sans" is. A key that took a mark away only where it stood after
+// the letter from the start would key it acméssans; 0.1.6, which kept a to
+// z and 0 to 9 only, keyed it acmessans. A mark that comes to stand after a
+// Greek letter that way goes too, so a key keyed again keeps itself.
+// The marks after a digit 0 to 9 go as those after a Latin letter do, also
+// after a digit NFKD writes so, as ¹ or １. NFKD puts U+0301 before the iota
+// subscript U+0345, so a key that kept the marks after a digit would key
+// "Acme1" with U+0345 and U+0301 after it acme1, U+0301 and ι, the accent
+// standing after the 1, while the capitals write the iota as Ι, after which
+// the accent goes, and would be keyed acme1ι: two families. 0.1.6 keyed both
+// acme1. A digit of another script, as ١ or ३, keeps its marks, as the
+// letters of its script keep theirs.
+// The marks go once before the lower case and the folds as well: a mark
+// after a symbol of the Greek script, as U+0301 after the lower numeral sign
+// ͵ (U+0375), goes with the symbol, where it would come to stand after the
+// letter before the symbol once the symbol has gone, and stay there after a
+// letter of another script: ж͵́ is keyed ж, not ж́. After a letter, the
+// second pass drops the same marks.
+const ACCENTED = /([\p{Script=Latin}\p{Script=Greek}0-9])\p{M}+/gu;
+const FOLDED = new Map([
+  ["ß", "ss"],
+  ["ς", "σ"],
+  ["ı", "i"],
+  ["ᲀ", "в"],
+  ["ᲁ", "д"],
+  ["ᲂ", "о"],
+  ["ᲃ", "с"],
+  ["ᲄ", "т"],
+  ["ᲅ", "т"],
+  ["ᲆ", "ъ"],
+  ["ᲇ", "ѣ"],
+  ["ᲈ", "ꙋ"],
+]);
+const FOLDS = new RegExp(`[${[...FOLDED.keys()].join("")}]`, "g");
+const key = (parts) => {
+  const text = parts.join("");
+  if (/^[\x00-\x7f]*$/.test(text)) return text.toLowerCase().replace(/[^a-z0-9]/g, "");
+  return text
     .normalize("NFKD")
-    .replace(/\p{M}/gu, "")
+    .replace(/\u0345/g, "ι")
+    .replace(ACCENTED, "$1")
     .toLowerCase()
-    .replace(/[^a-z0-9]/g, "");
+    .replace(FOLDS, (letter) => FOLDED.get(letter))
+    .replace(/[^\p{L}\p{M}\p{N}]/gu, "")
+    .replace(ACCENTED, "$1")
+    .normalize("NFC");
+};
 
 // Optical sizes ("Google Sans 18pt") go too.
 function strip(parts) {
@@ -197,7 +274,9 @@ function freeMatches({ names = [], stacks = [names], category = "sans", metrics 
         const spread = Math.sqrt(have.reduce((sum, [field, weight]) => sum + weight * (font[field] - m[field]) ** 2, 0) / total);
         return { font, score: spread + PREFER * Math.log10(font.popularity || UNRANKED) + (String(font.weights || "").split(",").length < 3 ? FEW_WEIGHTS : 0) };
       })
-      .sort((a, b) => a.score - b.score)
+      // Of fonts as near, by id as text: the index is sorted so, and some
+      // fonts in it share every measure and their popularity.
+      .sort((a, b) => a.score - b.score || (a.font.id < b.font.id ? -1 : a.font.id > b.font.id ? 1 : 0))
       .slice(0, count);
     return scored.map(({ font }) =>
       described(font, `close in proportions: ${have.map(([field, , label]) => `${label} ${round(font[field])} against ${round(m[field])}`).join(", ")}`),
