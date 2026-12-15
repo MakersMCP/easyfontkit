@@ -113,6 +113,7 @@ In Codex, add the repo as a plugin marketplace and install easyfontkit from it:
 
 ```bash
 codex plugin marketplace add MakersMCP/easyfontkit
+codex plugin add easyfontkit@easyfontkit
 ```
 
 In GitHub Copilot CLI, add the repo as a plugin marketplace and install from it:

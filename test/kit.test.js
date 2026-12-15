@@ -1406,7 +1406,7 @@ test("every version field the package carries is the package's own: the lockfile
 // Gemini CLI picks up by itself: each names the package and says what it
 // does as package.json does, and the plugin's author, homepage, repository,
 // license and keywords are plugin.json's.
-test("the Claude Code plugin manifest and the Gemini CLI extension name the package and say what it does as package.json does, the plugin with the author, homepage, repository, license and keywords of the other manifests", () => {
+test("the Claude Code plugin manifest and the Gemini CLI extension name the package and say what it does as package.json does, the plugin with the author, homepage, repository, license and keywords of the other manifests, and the README installs the plugin from Claude Code's and Codex's marketplaces", () => {
   const root = path.resolve(__dirname, "..");
   const read = (name) => JSON.parse(fs.readFileSync(path.join(root, name), "utf8"));
   const pkg = read("package.json");
@@ -1415,6 +1415,10 @@ test("the Claude Code plugin manifest and the Gemini CLI extension name the pack
   assert.deepEqual(Object.keys(plugin), ["name", "version", "description", "author", "homepage", "repository", "license", "keywords"]);
   assert.deepEqual(plugin, { name: pkg.name, version: pkg.version, description: pkg.description, author: agent.author, homepage: pkg.homepage.replace(/#readme$/, ""), repository: agent.repository, license: pkg.license, keywords: agent.keywords });
   assert.deepEqual(read("gemini-extension.json"), { name: pkg.name, version: pkg.version, description: pkg.description });
+  // The README's installs from a shell, each marketplace with the install
+  // from it after it.
+  const readme = fs.readFileSync(path.join(root, "README.md"), "utf8");
+  for (const lines of [["claude plugin marketplace add MakersMCP/easyfontkit", "claude plugin install easyfontkit@easyfontkit"], ["codex plugin marketplace add MakersMCP/easyfontkit", "codex plugin add easyfontkit@easyfontkit"]]) assert.ok(readme.includes(`\n${lines.join("\n")}\n`), lines[0]);
 });
 
 // Kits made in a process of their own, with a stand-in for the browser, of
