@@ -31,6 +31,7 @@ const { buildFamilies, parseStack } = require("./families");
 const { SOURCE_NAMES } = require("./license");
 const { indexed, styleWords, words } = require("./match");
 const { setTimeLimit, sleep } = require("./time");
+const { cut } = require("./params");
 const version = require("./version");
 
 // Text in the order of its code units, the same on every machine.
@@ -47,17 +48,21 @@ const GENERIC = { sans: "sans-serif", serif: "serif", mono: "monospace" };
 const STATUS = { open: "Open", commercial: "Commercial", unknown: "Unknown", system: "System font" };
 
 // "acme.com", "www.acme.com/pricing" and "https://acme.com" all mean a web
-// address; anything that is not http(s) is refused.
+// address; anything that is not http(s) is refused, the text given cut
+// after 100 characters, as the parameters can bring one of 8192 bytes
+// (easyfontkit.js writes the message on one line). An empty one is refused
+// with an address for an example, not a run, as it can come from the
+// command line or from the parameters.
 function normalizeUrl(raw) {
   const text = String(raw || "").trim();
-  if (!text) throw new Error("Give a website address, for example: easyfontkit acme.com");
+  if (!text) throw new Error("Give a website address, such as acme.com");
   let url;
   try {
     url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`);
   } catch {
-    throw new Error(`Not a web address: ${text}`);
+    throw new Error(`Not a web address: ${cut(text)}`);
   }
-  if (!/^https?:$/.test(url.protocol) || !url.hostname) throw new Error(`Not a web address: ${text}`);
+  if (!/^https?:$/.test(url.protocol) || !url.hostname) throw new Error(`Not a web address: ${cut(text)}`);
   return url.href;
 }
 

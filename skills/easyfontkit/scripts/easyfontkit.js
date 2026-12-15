@@ -3,10 +3,12 @@
 
 const fs = require("fs");
 const os = require("os");
-const { makeFontKit, stopRuns } = require("./lib/kit");
+const path = require("path");
 const version = require("./lib/version");
+const { spellingAt, paramsForm, readParams, cut, cutJson } = require("./lib/params");
 
 const USAGE = `Usage: easyfontkit <url> [options]
+       easyfontkit --params - | --params-once <file> | --params <file>
 
 Reads a website the way a browser draws it and saves its fonts in one
 folder: which font its headings, body text, buttons and code are drawn
@@ -28,32 +30,148 @@ Options:
   -h, --help       show this help
   -v, --version    show the version
 
+The options can come as one JSON object instead, alone on the command
+line: --params - reads it from stdin, --params-once <file> from a file it
+removes before any other work, and --params <file> from a file it keeps.
+Its members are url, the address, and each option by its flag's name
+without the two dashes, a switch as true or false, so {"url": "acme.com",
+"out": "fonts/acme", "timeout": 240, "no-files": true} is acme.com --out
+fonts/acme --timeout 240 --no-files.
+
 Needs Node 22 or newer and Chrome, Chromium, Edge or Brave. Set CHROME_PATH
 to pick the browser, by its path or a name on your PATH.`;
 
-function parse(argv) {
-  const options = { files: true, json: false, timeout: 120 };
-  const rest = [];
+// Each option by its flag's name without the two dashes, as the parameters
+// of --params name it too (see lib/params.js).
+const VALUED_NAMES = ["out", "timeout"];
+const SWITCH_NAMES = ["json", "no-files"];
+const VALUED = new Set(VALUED_NAMES.map((name) => `--${name}`));
+const SWITCHES = new Map(SWITCH_NAMES.map((name) => [`--${name}`, name]));
+// A folder's path is at most 4096 bytes, as the system takes no longer one,
+// and an address at most 8192, launch-film 0.3.5's bound for a page's
+// address: the command line held a value to 128 KiB by itself, and the
+// parameters hold one to 64 MiB.
+const PATH_MOST = 4096;
+const ADDRESS_MOST = 8192;
+
+// The two readers of options, the command line's words (readArgv) and the
+// parameters' JSON object (readObject), fill one record: the raw values by
+// option name, the switches, the addresses and the flags given, in order.
+// build() checks that record and makes the options from it, so each value
+// meets the same checks and the same words, and none goes back through a
+// reader of words.
+const record = (from) => ({ from, raw: new Map(), switches: new Set(), inputs: [], given: [], help: false, version: false });
+
+function readArgv(argv) {
+  const r = record("argv");
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === "-h" || arg === "--help") options.help = true;
-    else if (arg === "-v" || arg === "--version") options.version = true;
-    else if (arg === "--no-files") options.files = false;
-    else if (arg === "--json") options.json = true;
-    else if (arg === "--out" || arg === "--timeout") {
-      const value = argv[++i];
-      if (!value || value.startsWith("-")) throw new Error(`${arg} needs a value`);
-      if (arg === "--out") options.out = value;
-      else options.timeout = Number(value);
-    } else if (arg.startsWith("--out=")) options.out = arg.slice(6);
-    else if (arg.startsWith("--timeout=")) options.timeout = Number(arg.slice(10));
-    else if (arg.startsWith("-")) throw new Error(`Unknown option: ${arg}`);
-    else rest.push(arg);
+    const eq = arg.indexOf("=");
+    const name = arg.startsWith("--") && eq > 0 ? arg.slice(0, eq) : arg;
+    if (arg === "-h" || arg === "--help") r.help = true;
+    else if (arg === "-v" || arg === "--version") r.version = true;
+    // A Map of its own names, so --__proto__ or --constructor is no switch.
+    else if (SWITCHES.has(arg)) {
+      r.switches.add(SWITCHES.get(arg));
+      r.given.push(arg);
+    } else if (VALUED.has(name)) {
+      // The next word, which is none when it is missing, empty or starts
+      // with a dash; after the = the text as it is, which build refuses for
+      // --out when it is empty.
+      const value = name !== arg ? arg.slice(eq + 1) : argv[++i];
+      if (name === arg && (!value || value.startsWith("-"))) throw new Error(`${name} needs a value`);
+      r.raw.set(name.slice(2), value);
+      r.given.push(name);
+    } else if (arg.startsWith("-")) throw new Error(`Unknown option: ${cut(arg)}`);
+    else r.inputs.push(arg);
   }
-  if (!(options.timeout >= 30 && options.timeout <= 600)) throw new Error("--timeout takes 30 to 600 seconds");
-  if (!options.help && !options.version && rest.length !== 1) throw new Error("Give one website address, for example: easyfontkit acme.com");
-  return { ...options, url: rest[0] };
+  return r;
 }
+
+// What each member of the parameters takes: the address, an option's value
+// or a switch. A Map, so __proto__, constructor and toString are no members
+// (kit lessons 3.5).
+const MEMBERS = new Map([["url", "url"], ...VALUED_NAMES.map((name) => [name, "valued"]), ...SWITCH_NAMES.map((name) => [name, "switch"])]);
+
+// A value of the parameters as a message shows it: as JSON writes it, a
+// number as JavaScript writes it, cut.
+const shown = (value) => (typeof value === "number" ? cut(String(value), 60) : cutJson(value, 60));
+
+function readObject(object) {
+  const r = record("params");
+  for (const [name, value] of Object.entries(object)) {
+    if (name === "help" || name === "version") throw new Error(`--${name} is not an option of the parameters; see easyfontkit --${name}`);
+    const kind = MEMBERS.get(name);
+    if (!kind) throw new Error(/^-/.test(name) ? `Unknown option: ${cut(name)}; the parameters name each option by its flag without the two dashes` : `Unknown option: --${cut(name)}`);
+    const label = kind === "url" ? name : `--${name}`;
+    // A NUL ends a text for the system, and no address, folder or number
+    // holds one.
+    if (typeof value === "string" && value.includes("\0")) throw new Error(`${label} holds a NUL character, which no address, no folder's name and no option's value holds`);
+    if (kind === "url") {
+      if (typeof value !== "string") throw new Error(`url takes the website's address as a text, not ${shown(value)}`);
+      r.inputs = [value];
+    } else if (kind === "switch") {
+      if (typeof value !== "boolean") throw new Error(`${label} takes true or false, not ${shown(value)}`);
+      if (value) {
+        r.switches.add(name);
+        r.given.push(label);
+      }
+    } else {
+      // --timeout takes a text or a finite number, --out a text, each read
+      // as the flag's value is read: a number as JavaScript writes it.
+      const number = name === "timeout" && typeof value === "number" && Number.isFinite(value);
+      if (typeof value !== "string" && !number) throw new Error(`${label} takes ${name === "timeout" ? "a text or a finite number" : "a text"}, not ${shown(value)}`);
+      r.raw.set(name, number ? String(value) : value);
+      r.given.push(label);
+    }
+  }
+  return r;
+}
+
+function build(r) {
+  const raw = Object.assign(Object.create(null), Object.fromEntries(r.raw));
+  // --out= with nothing after it is no folder, as --out with no word after
+  // it is none; until 0.2.0 it meant the default folder.
+  if (raw.out === "") throw new Error("--out needs a value");
+  // Number() as the flag has always read it, so 0x40, 1e2 and " 60" are
+  // numbers, and the range is held before --help and --version are.
+  const timeout = raw.timeout !== undefined ? Number(raw.timeout) : 120;
+  if (!(timeout >= 30 && timeout <= 600)) throw new Error("--timeout takes 30 to 600 seconds");
+  const options = { help: r.help, version: r.version, json: r.switches.has("json"), files: !r.switches.has("no-files"), timeout };
+  if (options.help || options.version) return options;
+  // Bounded before any work, the address before it is parsed.
+  const bytes = (value) => Buffer.byteLength(String(value));
+  for (const input of r.inputs) if (bytes(input) > ADDRESS_MOST) throw new Error(`The website's address is ${bytes(input)} bytes, longer than the ${ADDRESS_MOST} bytes easyfontkit takes: ${cut(input)}`);
+  if (raw.out !== undefined && bytes(raw.out) > PATH_MOST) throw new Error(`--out takes a folder's path, and was given ${bytes(raw.out)} bytes, longer than any folder's path: ${cut(raw.out)}`);
+  // An example run as the run itself came: a command line after flags, the
+  // parameters' object after the parameters, which a reader writes to a file.
+  if (r.inputs.length !== 1) throw new Error(`Give one website address, for example: ${r.from === "params" ? '{"url": "acme.com"}' : "easyfontkit acme.com"}`);
+  return { ...options, out: raw.out, url: r.inputs[0] };
+}
+
+// The options a command line gives.
+const parse = (argv) => build(readArgv(argv));
+
+// Text for the terminal, on one line: every character that acts on a
+// terminal or hides in text (C0 and C1 controls, a line break among them,
+// the zero width characters, the direction marks, embeddings, overrides and
+// isolates, the line and paragraph separators and Unicode's tags) stands as
+// ?, so a value a message repeats, an address or a folder's name, sets no
+// title and starts no line of its own (kit lessons 3.18).
+const oneLine = (text) => String(text).replace(/[\x00-\x1f\x7f-\x9f\u{61c}\u{200b}-\u{200f}\u{2028}-\u{202e}\u{2060}-\u{2069}\u{feff}\u{e0000}-\u{e007f}]/gu, "?");
+
+// JSON as stdout gets it for a failure: every character that acts on a
+// terminal or hides in text, which JSON.stringify writes as it is past C0,
+// written as a \u escape, as JSON's own rules allow, so the message reads
+// back the same.
+const HIDES = /[\x7f-\x9f\u{61c}\u{200b}-\u{200f}\u{2028}-\u{202e}\u{2060}-\u{2069}\u{feff}\u{e0000}-\u{e007f}]/gu;
+const toJson = (value) => JSON.stringify(value).replace(HIDES, (c) => Array.from({ length: c.length }, (_, i) => `\\u${c.charCodeAt(i).toString(16).padStart(4, "0")}`).join(""));
+
+// The folder as the summary names it for the reader to open: whole when it
+// is, else from the folder the run was started in after ./, so no folder's
+// name reads as an option, as -x/FONTS.md would to cat or head (kit lessons
+// 3.19).
+const fromStart = (dir) => (path.isAbsolute(dir) || /^\.\.?([\\/]|$)/.test(dir) ? dir : `./${dir}`);
 
 const ROLE_LABELS = { heading: "Headings", body: "Body", button: "Buttons", code: "Code" };
 const STATUS = { open: "open", commercial: "commercial", unknown: "license unknown", system: "system font" };
@@ -61,7 +179,8 @@ const STATUS = { open: "open", commercial: "commercial", unknown: "license unkno
 // unread: how many of the page's font files easyfontkit did not read, which
 // the notes name. With no file in the kit, the Files line says how many
 // they were, as the page did load them.
-function summary({ dir, kit, unread = 0 }) {
+function summary({ dir: given, kit, unread = 0 }) {
+  const dir = oneLine(given);
   const byKey = new Map(kit.families.map((family) => [family.key, family]));
   const host = new URL(kit.url).hostname.replace(/^www\./, "");
   const lines = [`Saved the fonts of ${host} to ${dir}`, ""];
@@ -75,7 +194,7 @@ function summary({ dir, kit, unread = 0 }) {
   const all = kit.families.flatMap((family) => family.files);
   lines.push(`  Files     ${saved.length ? `${saved.length} font file${saved.length === 1 ? "" : "s"} in ${dir}/files` : all.length ? `${all.length} read, none saved` : unread ? `${unread} not read (see the notes)` : "none loaded"}`);
   for (const note of kit.notes) lines.push(`  Note      ${note}`);
-  lines.push("", `Read ${dir}/FONTS.md for the licenses and the free matches.`);
+  lines.push("", `Read ${fromStart(dir)}/FONTS.md for the licenses and the free matches.`);
   return lines.join("\n");
 }
 
@@ -104,14 +223,14 @@ function say(fd, text) {
   }
 }
 
-function stopOnSignals() {
+function stopOnSignals(stopRuns) {
   for (const signal of SIGNALS) {
     process.on(signal, () => {
       if (stopping) return;
       stopping = true;
       const stopped = stopRuns();
       if (!stopped.length) return void process.stdout.write("", () => process.exit(0));
-      for (const run of stopped) say(2, `easyfontkit: ${run.crashed || `stopped by ${signal}, so no kit was made.${run.earlier ? ` The earlier kit in ${run.dir} is as it was.` : ""}`}\n`);
+      for (const run of stopped) say(2, `easyfontkit: ${oneLine(run.crashed || `stopped by ${signal}, so no kit was made.${run.earlier ? ` The earlier kit in ${run.dir} is as it was.` : ""}`)}\n`);
       for (const name of SIGNALS) process.removeAllListeners(name);
       const code = 128 + os.constants.signals[signal];
       try {
@@ -128,20 +247,40 @@ function stopOnSignals() {
 }
 
 async function main() {
+  const argv = process.argv.slice(2);
   let options;
+  // Asked for JSON by --json before any --, or by json in the parameters.
+  let json = (argv.includes("--") ? argv.slice(0, argv.indexOf("--")) : argv).includes("--json");
+  // A run made with one of the parameters' spellings, which a program or an
+  // assistant writes: its refusals come without the usage of the flags.
+  const params = spellingAt(argv, VALUED) >= 0;
   try {
-    options = parse(process.argv.slice(2));
+    // The parameters as one JSON object, read before any other work: a
+    // --params-once file is gone before the folder is looked at and before
+    // the browser starts.
+    const form = paramsForm(argv, VALUED);
+    if (form) {
+      const object = await readParams(form);
+      json = object.json === true;
+      options = build(readObject(object));
+    } else options = parse(argv);
   } catch (err) {
-    process.stderr.write(`easyfontkit: ${err.message}\n\n${USAGE}\n`);
+    // Asked for JSON, a caller reading stdout gets it for a wrong argument
+    // too, as for any other failure. The usage of the flags follows on
+    // stderr after a run made with flags, for the person who typed them, and
+    // not after one made with the parameters.
+    if (json) process.stdout.write(`${toJson({ ok: false, error: err.message })}\n`);
+    process.stderr.write(params ? `easyfontkit: ${oneLine(err.message)}\n` : `easyfontkit: ${oneLine(err.message)}\n\n${USAGE}\n`);
     process.exit(2);
   }
   if (options.help) return void process.stdout.write(`${USAGE}\n`);
   if (options.version) return void process.stdout.write(`${version}\n`);
+  const { makeFontKit, stopRuns } = require("./lib/kit");
   // A progress line nobody reads any more, as when the reader stops after
   // the first line, does not stop the run: what came of it is in its exit
   // status and on stdout.
   process.stderr.on("error", () => {});
-  stopOnSignals();
+  stopOnSignals(stopRuns);
   try {
     const result = await makeFontKit(options.url, {
       dir: options.out,
@@ -157,10 +296,14 @@ async function main() {
   } catch (err) {
     // A stopped run has said so, and ends by its signal.
     if (stopping) return;
-    if (options.json) process.stdout.write(JSON.stringify({ ok: false, error: err.message }) + "\n");
-    process.stderr.write(`easyfontkit: ${err.message}\n`);
+    if (options.json) process.stdout.write(`${toJson({ ok: false, error: err.message })}\n`);
+    process.stderr.write(`easyfontkit: ${oneLine(err.message)}\n`);
     process.exit(1);
   }
 }
 
-main();
+// Run as a program; required, as makersmcp's tests and the kit's own do,
+// it gives its readers and its check of the options and starts nothing.
+if (require.main === module) main();
+
+module.exports = { readArgv, readObject, build, parse, summary, USAGE, MEMBERS, PATH_MOST, ADDRESS_MOST };

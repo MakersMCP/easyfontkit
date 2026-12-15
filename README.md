@@ -4,8 +4,12 @@
 
 Find the fonts a website really uses, save the font files, see how each one is licensed, and get the closest free font for the ones that are not free.
 
+```json
+{"url": "linear.app"}
+```
+
 ```bash
-npx easyfontkit@latest linear.app
+npx easyfontkit@latest --params-once job.json
 ```
 
 ```
@@ -17,8 +21,10 @@ Saved the fonts of linear.app to easyfontkit-linear.app
   Code      Berkeley Mono 400 (commercial, free match: IBM Plex Mono)
   Files     3 font files in easyfontkit-linear.app/files
 
-Read easyfontkit-linear.app/FONTS.md for the licenses and the free matches.
+Read ./easyfontkit-linear.app/FONTS.md for the licenses and the free matches.
 ```
+
+The parameters go as one JSON object in a file, here job.json, which `--params-once` reads and removes before any other work, so the address stays off every command line, where other users of the machine can read it and a shell would act on it. The command runs the same in bash, PowerShell and cmd.exe, as it holds no word of yours. An assistant writes that file with its own file tool and never types a value from you, a page or a file into a shell. Each option is the member named by its flag without the two dashes, as `"out": "fonts/linear"` for `--out fonts/linear` or `"timeout": 240` for `--timeout 240`. People typing their own addresses can give the same as flags, `npx easyfontkit@latest linear.app`, as Use it from the command line shows.
 
 Ask a coding agent to build something in a site's style and it reads the CSS: `font-family: sohne-var, "SF Pro Display", sans-serif`. That is a wish list, not an answer. Which of those did the browser use? Who made it? Can you use it too? easyfontkit opens the site in a headless browser, asks Chrome which font it actually drew the headings, the body text, the buttons and the code with, keeps the font files the page loaded, and reads what each file says about its own license. Your agent gets one Markdown file with the answers.
 
@@ -107,7 +113,7 @@ Then ask as usual:
 
 > Build a pricing page that uses the same fonts as stripe.com
 
-The skill tells the agent to name any commercial font before it goes into published work, and to build with the free match until you say you hold a license.
+The skill tells the agent to name any commercial font before it goes into published work, and to build with the free match until you say you hold a license. It has the agent write each run's parameters into a new file with its own file tool and run easyfontkit with `--params-once` and that file alone, so no address or name from you, a page or a file goes through its shell.
 
 ## Use it from the command line
 
@@ -119,6 +125,10 @@ npx easyfontkit <url> [options]
   --json           print fonts.json instead of a summary
   --timeout <s>    give up after this many seconds (default: 120)
 ```
+
+The options can come as one JSON object instead, alone on the command line: `--params -` reads it from stdin, `--params-once <file>` from a file it removes before any other work, and `--params <file>` from a file it keeps, as a job file of your own. Its members are `url`, the address, and each option by its flag's name without the two dashes, a value as text, `timeout` as a number or text, and a switch as true or false, so `{"url": "acme.com", "out": "fonts/acme", "timeout": 240, "no-files": true}` is `acme.com --out fonts/acme --timeout 240 --no-files`; a member no option has, `help`, `version` and a value of another kind are refused with exit code 2, in the words the flag's own refusal uses. stdin is read to its end within 120 s and 64 MiB, and never from a terminal; a file only as a regular file of 64 MiB at most, not a link, owned by the user who runs easyfontkit (on Windows the owner is not checked); and a `--params-once` file that cannot be removed refuses the run. A wrong argument of a run made with the parameters is one line on stderr, with exit code 2, and no usage after it.
+
+Three things changed for the flags in 0.2.0: the address is read up to 8192 bytes and the folder `--out` names up to 4096, as in the parameters, and a longer one is refused; `--out=` with nothing after it is refused, as `--out` with no value after it always was, where it meant the default folder before; and with `--json`, a wrong argument comes on stdout as `{"ok": false, "error": ...}` too, as a run that fails does, where stdout stayed empty. A wrong argument exits with 2, and a run that fails with 1, as an address that is no web address and a folder that cannot take a kit do. The summary names the FONTS.md to read from the folder the run was started in, after `./`, or as its whole path, so no folder's name reads as an option.
 
 An `http://` address of a site that serves no https is read over http, unless a Chrome policy on the machine turns on Chrome's HTTPS-First mode or a program that `CHROME_PATH` names changes the switches easyfontkit starts Chrome with, which easyfontkit does not check.
 
