@@ -4354,6 +4354,87 @@ test("no page makes the browser start a program of this machine, by moving to ma
   }
 });
 
+// Where strace may follow a program and every program it starts, as Linux
+// lets a process trace its own children (Yama's ptrace_scope 1, Ubuntu's
+// own): false, else why not. Not null, which node:test reports as a skip
+// of a test it runs all the same.
+const noStrace = (() => {
+  if (process.platform !== "linux") return "strace is for Linux";
+  const probe = spawnSync("strace", ["-f", "-qq", "-e", "trace=execve", "-o", "/dev/null", "--", "true"], { encoding: "utf8", timeout: 30_000 });
+  return probe.status === 0 ? false : `no strace that may follow a program here: ${(probe.stderr || String(probe.error)).trim()}`;
+})();
+
+// The browser, through a wrapper CHROME_PATH names, under strace, which
+// writes down every program the browser and its helpers start or try to
+// start, with its command line, as /proc read now and then cannot: true,
+// which the stand-ins led to until 0.2.0, ran for a millisecond. One file
+// for each process, `log` and its pid, so no line of one is cut by
+// another's. strace hands the browser its pipe on file descriptors 3 and 4
+// as it got them. Gives the wrapper.
+function tracedChrome(folder, log) {
+  const wrapper = path.join(folder, `traced-chrome-${path.basename(log)}`);
+  fs.writeFileSync(wrapper, `#!/bin/sh\nexec strace -f -ff -qq -e trace=execve -s 65536 -o ${shText(log)} -- ${shText(findChrome())} "$@"\n`, { mode: 0o755 });
+  return wrapper;
+}
+
+// Each start of a program strace wrote down for the wrapper of `log`: the
+// program, its command line as strace writes it and how it ended (0, or -1
+// and the error's name).
+function execs(log) {
+  const files = fs.readdirSync(path.dirname(log)).filter((name) => name.startsWith(`${path.basename(log)}.`));
+  return files
+    .flatMap((name) => fs.readFileSync(path.join(path.dirname(log), name), "utf8").replace(/ <unfinished \.\.\.>\n<\.\.\. execve resumed>/g, "").split("\n"))
+    .map((line) => /^execve\("((?:[^"\\]|\\.)*)", \[(.*)\](?:, 0x[0-9a-f]+ \/\* \d+ vars? \*\/)?\) = (0|-1 [A-Z]+)/.exec(line))
+    .filter(Boolean)
+    .map(([, program, args, result]) => ({ program, args, result }));
+}
+
+// Chrome on Linux hands a frame's mailto: address, a frame's redirect to
+// one and a frame at a scheme of its own to xdg-settings and xdg-email,
+// which it finds through PATH as glibc's execvp does, with no portal on its
+// cut session bus, and the stand-ins come first there. Each is a link to
+// itself, so the start fails with ELOOP and execvp looks no further: no
+// program starts, and no process holds the page's address or scheme on its
+// command line, where every user of the machine can read it. Until 0.2.0
+// each stand-in was a link to true, which ran with them on its command line
+// (seen on Chrome 155: xdg-settings check default-url-scheme-handler <the
+// page's scheme> and xdg-email <the page's mailto: address>).
+test("on Linux a page's mailto: frame, a frame's redirect to mailto: and a frame at a scheme of its own start no program: every start of a stand-in the browser tries fails with ELOOP, no program of that name is tried after it, and none starts with the page's address or scheme on its command line", { skip: noBrowser || noStrace, timeout: 300_000 }, async (t) => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-traced-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const canary = `zqs${process.pid}k${Date.now().toString(36)}`;
+  const page = (frame) => `<!doctype html><html><head><title>Mail</title></head><body><h1>Write to us</h1><p>A page that wants you to write.</p><iframe src="${frame}" style="width:1px;height:1px;border:0"></iframe></body></html>`;
+  const { server, origin } = await serve({
+    "/mail": { body: page(`mailto:${canary}m@example.com?subject=${canary}`) },
+    "/redirect": { body: page("/to-mail") },
+    "/to-mail": { status: 302, headers: { location: `mailto:${canary}r@example.com` } },
+    "/scheme": { body: page(`${canary}s:x`) },
+  });
+  t.after(() => server.close());
+  // Programs by those names later on PATH, which write down that they ran.
+  const { env, started } = recordingHandlers(parent);
+  // Each way in a browser of its own: a browser that has handed one such
+  // address on holds back the next ones for a while.
+  for (const way of ["mail", "redirect", "scheme"]) {
+    const log = path.join(parent, `${way}.strace`);
+    const result = await run([`${origin}/${way}`, "--out", path.join(parent, way), "--json"], { ...env, CHROME_PATH: tracedChrome(parent, log) });
+    assert.equal(result.status, 0, `${way}: ${result.stderr}`);
+    const all = execs(log);
+    const handed = all.filter(({ args }) => args.includes(canary));
+    // The browser did try: for an address, xdg-email with it, after
+    // xdg-settings; for a scheme, xdg-settings with its name.
+    assert.ok(handed.some(({ args }) => (way === "scheme" ? /^"xdg-settings", /.test(args) : /^"xdg-email", "mailto:/.test(args))), `${way}: the browser tried to hand it on\n${handed.map((e) => e.args).join("\n")}`);
+    for (const { program, args, result: ended } of handed) {
+      assert.equal(path.basename(path.dirname(program)), "stand-ins", `${way}: ${program}`);
+      assert.equal(ended, "-1 ELOOP", `${way}: ${args}`);
+    }
+    // No program of those names was tried anywhere else, nor started.
+    assert.deepEqual(all.filter(({ program }) => /\/(xdg-[a-z]+|x-www-browser|www-browser|sensible-browser)$/.test(program) && path.basename(path.dirname(program)) !== "stand-ins"), [], way);
+    assert.deepEqual(all.filter(({ args, result: ended }) => args.includes(canary) && ended === "0"), [], way);
+  }
+  assert.equal(started(), "", "no program of the machine was started");
+});
+
 // The guard holds on every system, as it is the page's own browser that
 // cancels the move: a script's move to mailto: never reaches the part of
 // the browser that would hand it out.

@@ -130,13 +130,16 @@ test("on Linux, the browser's download folder is in its profile: its config fold
   }
 });
 
-test("on Linux, the browser's PATH starts with a folder in its profile of stand-ins for xdg-open, xdg-email, xdg-settings and the browsers xdg-open goes on to, each of which starts nothing and exits with 0, also from a temp folder mounted noexec, and the rest of PATH is as it was", { skip: ["darwin", "win32"].includes(process.platform) && "Chrome hands such addresses to the system on macOS and Windows" }, async (t) => {
+test("on Linux, the browser's PATH starts with a folder in its profile of stand-ins for xdg-open, xdg-email, xdg-settings and the browsers xdg-open goes on to, each a link to itself, so a start of each by its name as Chrome starts it, through glibc's execvp, fails with ELOOP and starts nothing, not even a program of that name later on PATH, also from a temp folder mounted noexec, and the rest of PATH is as it was", { skip: ["darwin", "win32"].includes(process.platform) && "Chrome hands such addresses to the system on macOS and Windows" }, async (t) => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-handlers-"));
   t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
   // A browser that writes down its PATH, where each stand-in leads, and what
-  // came of starting each by its name as Chrome does, through PATH, then
-  // quits. A program of that name later on PATH writes down that it was
-  // started, in place of a real one.
+  // came of starting each by its name through PATH as Chrome does, with
+  // env, which looks on PATH with execvp as Chrome's own start of a program
+  // does (a shell looks on PATH by itself, and goes past a name it cannot
+  // follow), then quits. A program of that name later on PATH writes down
+  // that it was started, in place of a real one. Until 0.2.0 each stand-in
+  // was a link to true, which started with the address on its command line.
   const seen = path.join(parent, "seen");
   const later = path.join(parent, "later");
   fs.mkdirSync(later);
@@ -145,7 +148,7 @@ test("on Linux, the browser's PATH starts with a folder in its profile of stand-
   fs.writeFileSync(
     chrome,
     `#!/bin/sh
-{ printf '%s\\n' "$PATH"; for name in ${HANDLERS.join(" ")}; do printf '%s %s ' "$name" "$(readlink "\${PATH%%:*}/$name")"; out=$("$name" mailto:hello@example.com 2>&1); printf '%s [%s]\\n' "$?" "$out"; done; } >> ${shText(seen)}
+{ printf '%s\\n' "$PATH"; for name in ${HANDLERS.join(" ")}; do printf '%s %s ' "$name" "$(readlink "\${PATH%%:*}/$name")"; env "$name" mailto:hello@example.com >/dev/null 2>&1; printf '%s\\n' "$?"; done; } >> ${shText(seen)}
 `,
     { mode: 0o755 },
   );
@@ -168,8 +171,14 @@ test("on Linux, the browser's PATH starts with a folder in its profile of stand-
     assert.equal(path.basename(folder), "stand-ins");
     assert.ok(path.basename(path.dirname(folder)).startsWith("easyfontkit-chrome-"), folder);
     assert.equal(rest.join(path.delimiter), ownPath, "the rest of PATH is as it was");
-    const truth = ["/usr/bin/true", "/bin/true"].find((file) => fs.existsSync(file));
-    assert.deepEqual(lines, HANDLERS.map((name) => `${name} ${truth} 0 []`), "each starts nothing and exits with 0");
+    // env says it could not run the program with 126 (GNU's and uutils'
+    // coreutils alike) and that it found none with 127: never 0, which a
+    // program that started and ended well gives.
+    assert.deepEqual(
+      lines.map((line) => line.replace(/ (126|127)$/, " failed")),
+      HANDLERS.map((name) => `${name} ${name} failed`),
+      "each leads to itself, and its start fails",
+    );
     return folder;
   };
   const folder = await check({}, []);
@@ -180,8 +189,10 @@ test("on Linux, the browser's PATH starts with a folder in its profile of stand-
   fs.mkdirSync(mount);
   const wrap = ["unshare", "-rm", "sh", "-c", 'mount -t tmpfs -o noexec,size=4m tmpfs "$1" && shift && exec "$@"', "sh", mount];
   const probe = spawnSync(wrap[0], [...wrap.slice(1), "true"], { encoding: "utf8" });
-  if (probe.status !== 0) return t.skip(`no mount namespace for this user here: ${(probe.stderr || String(probe.error)).trim()}`);
-  await check({ TMPDIR: mount }, wrap);
+  if (probe.status !== 0) t.diagnostic(`no mount namespace for this user here: ${(probe.stderr || String(probe.error)).trim()}`);
+  else await check({ TMPDIR: mount }, wrap);
+  // No program of those names later on PATH was started by any of them.
+  assert.equal(fs.existsSync(seen) ? fs.readFileSync(seen, "utf8").includes("started ") : false, false, "nothing later on PATH started");
 });
 
 test("on Linux, the browser starts with a session bus where nothing listens, a socket in its profile that is never made, and with no display, no DISPLAY and a Wayland display that is a socket in its profile that is never made, whatever bus and display this process has, so it cannot hand an address to the desktop's portal and a program it starts finds no display", { skip: ["darwin", "win32"].includes(process.platform) && "Chrome asks the system on macOS and Windows" }, async (t) => {

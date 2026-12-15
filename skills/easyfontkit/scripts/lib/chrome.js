@@ -11,7 +11,7 @@ const os = require("os");
 const path = require("path");
 const { spawn } = require("child_process");
 const { timeLeft, sleep } = require("./time");
-const { NOTHING, SHORT, chromePlace, findChrome, cannotStart, couldNotStart, endedEarly, runnable, worded, ownSandbox, lowLimits } = require("./program");
+const { NOTHING, SHORT, chromePlace, findChrome, cannotStart, couldNotStart, endedEarly, worded, ownSandbox, lowLimits } = require("./program");
 
 // The browsers this process has started and not closed yet, each with its
 // profile, from the moment it is spawned.
@@ -33,11 +33,17 @@ const busPath = (file) => Array.from(Buffer.from(file, "utf8"), (byte) => (/[-0-
 
 // A folder in the profile of stand-ins for those programs, which goes first
 // on the browser's PATH, so that the system finds them before the real
-// ones: each a link to the system's own true, which starts nothing and
-// exits with 0. The system runs the file a link leads to, so a temp folder
-// mounted noexec runs them too. Where there is no true this user may run,
-// each is a link to itself, which the system cannot follow: the search for
-// that name ends there, and nothing starts. Gives the folder. A link the
+// ones: each a link to itself, which the system cannot follow. Chrome starts
+// such a program by its name through glibc's execvp, which ends its search
+// of PATH at a name it cannot follow (ELOOP) and starts nothing, so no
+// process is started at all, also from a temp folder mounted noexec, as the
+// link is never followed to a file. Each was a link to the system's own true
+// until 0.2.0: true did nothing, but it was started with the page's address
+// on its command line, xdg-email's mailto: address with the site's text in
+// it, which every user of the machine can read in /proc (the injection
+// audit's EFK-P13 and P27). A shell looks on PATH by itself and goes past
+// such a link to a program of that name later on PATH, so this holds only
+// for programs started as Chrome starts them. Gives the folder. A link the
 // temp folder's disk does not take, as a FAT or exFAT disk does not, is
 // marked (noLinks).
 function standIns(profile, made) {
@@ -45,11 +51,10 @@ function standIns(profile, made) {
   made[""].push("stand-ins");
   made["stand-ins"] = HANDLERS;
   fs.mkdirSync(dir);
-  const nothing = ["/usr/bin/true", "/bin/true"].find(runnable);
   for (const name of HANDLERS) {
     const at = path.join(dir, name);
     try {
-      fs.symlinkSync(nothing || at, at);
+      fs.symlinkSync(name, at);
     } catch (err) {
       if (["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"].includes(err.code)) err.noLinks = true;
       throw err;
