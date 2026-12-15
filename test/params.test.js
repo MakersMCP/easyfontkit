@@ -895,9 +895,15 @@ test("the hostile set of I8 in every member of the parameters: none is taken for
 // machine this user may read, as I9 asks: where one holds a canary, its pid,
 // its program and which argument or which variable holds it, never their
 // text, which would carry the machine's own variables into a test's log.
-function watcher(canaries) {
+// With them, how many times it looked, and which of `marks`, texts that
+// stand on the command line of a process the test expects to run, it saw,
+// so a scan that never saw the kit or its browser at work fails the test.
+function watcher(canaries, marks = []) {
   const seen = [];
+  const marked = new Set();
+  let looks = 0;
   const look = () => {
+    looks++;
     let pids = [];
     try {
       pids = fs.readdirSync("/proc").filter((n) => /^\d+$/.test(n));
@@ -912,6 +918,7 @@ function watcher(canaries) {
         } catch {
           continue;
         }
+        if (what === "cmdline") for (const mark of marks) if (parts.some((part) => part.includes(mark))) marked.add(mark);
         parts.forEach((part, i) => {
           if (!canaries.some((c) => part.includes(c))) return;
           let program = "a program gone";
@@ -930,7 +937,7 @@ function watcher(canaries) {
   return () => {
     clearInterval(timer);
     look();
-    return seen;
+    return { seen, looks, marked: [...marked].sort() };
   };
 }
 
@@ -1043,7 +1050,10 @@ test("the canary of I9: runs given through --params -, --params-once and --param
   fs.writeFileSync(once, JSON.stringify(params("/scheme")));
   const kept = path.join(own, "canary-kept.json");
   fs.writeFileSync(kept, JSON.stringify(params("/redirect", { "no-files": true })));
-  const stop = watcher([canary]);
+  // The kit's own command line, and the browser's, by the profile it is
+  // given in the temp folder of these runs.
+  const marks = [CLI, `--user-data-dir=${path.join(temp, "easyfontkit-chrome-")}`];
+  const stop = watcher([canary], marks);
   let seen;
   const results = [];
   try {
@@ -1056,7 +1066,10 @@ test("the canary of I9: runs given through --params -, --params-once and --param
     seen = stop();
   }
   for (const [how, r] of results) assert.equal(r.status, 0, `${how}: ${r.stderr}`);
-  assert.deepEqual(seen, []);
+  assert.deepEqual(seen.seen, []);
+  // It looked all along, and saw the kit and its browser at work.
+  assert.ok(seen.looks >= 20, `${seen.looks} looks`);
+  assert.deepEqual(seen.marked, [...marks].sort());
   // The kit started the browser three times, with no canary on its command
   // line or in its environment.
   const started = fs.readFileSync(spawns, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
