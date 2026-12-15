@@ -480,6 +480,7 @@ test("each option's bounds and refusals give the same exit code and the same wor
     [["ftp://acme.example/"], "Not a web address: ftp://acme.example/"],
     [[" "], "Give a website address, such as acme.com"],
     [[`javascript:${"a".repeat(5000)}`], `Not a web address: javascript:${"a".repeat(89)}...`],
+    [[`ftp://acme.example/${"p".repeat(5000)}`], `Not a web address: ftp://acme.example/${"p".repeat(81)}...`],
     [["acme.example", "--out", theirs], `${theirs} is not empty and holds no earlier font kit. Pick another folder with --out.`],
   ]) {
     const r = same(args);
