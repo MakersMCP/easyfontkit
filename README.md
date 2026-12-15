@@ -102,6 +102,19 @@ That covers Claude Code, Codex, Cursor and the other agents the [`skills`](https
 /plugin install easyfontkit@easyfontkit
 ```
 
+or from your shell:
+
+```bash
+claude plugin marketplace add MakersMCP/easyfontkit
+claude plugin install easyfontkit@easyfontkit
+```
+
+In Codex, add the repo as a plugin marketplace and install easyfontkit from it:
+
+```bash
+codex plugin marketplace add MakersMCP/easyfontkit
+```
+
 In GitHub Copilot CLI, add the repo as a plugin marketplace and install from it:
 
 ```bash

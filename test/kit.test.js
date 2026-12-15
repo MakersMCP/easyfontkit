@@ -1379,9 +1379,9 @@ test("the skill folder carries its own version, the same as the package's", () =
 });
 
 // Every version a release carries is the package's own: publish.yml
-// compares the three manifests with package.json only as it releases, and
+// compares the five manifests with package.json only as it releases, and
 // compares neither the lockfile nor lib/version.js.
-test("every version field the package carries is the package's own: the lockfile's version and its root package's, plugin.json, .codex-plugin/plugin.json, the plugin in .claude-plugin/marketplace.json and the skill's lib/version.js", () => {
+test("every version field the package carries is the package's own: the lockfile's version and its root package's, plugin.json, .codex-plugin/plugin.json, the plugin in .claude-plugin/marketplace.json, .claude-plugin/plugin.json, gemini-extension.json and the skill's lib/version.js", () => {
   const root = path.resolve(__dirname, "..");
   const read = (name) => JSON.parse(fs.readFileSync(path.join(root, name), "utf8"));
   const { version } = read("package.json");
@@ -1394,9 +1394,27 @@ test("every version field the package carries is the package's own: the lockfile
     "plugin.json version": read("plugin.json").version,
     ".codex-plugin/plugin.json version": read(".codex-plugin/plugin.json").version,
     ".claude-plugin/marketplace.json easyfontkit's version": listed[0].version,
+    ".claude-plugin/plugin.json version": read(".claude-plugin/plugin.json").version,
+    "gemini-extension.json version": read("gemini-extension.json").version,
     "skills/easyfontkit/scripts/lib/version.js": require("../skills/easyfontkit/scripts/lib/version"),
   };
   assert.deepEqual(fields, Object.fromEntries(Object.keys(fields).map((name) => [name, version])));
+});
+
+// Claude Code's plugin manifest beside the marketplace entry, in
+// easybrandkit's shape, and the Gemini CLI extension's, whose skills/ folder
+// Gemini CLI picks up by itself: each names the package and says what it
+// does as package.json does, and the plugin's author, homepage, repository,
+// license and keywords are plugin.json's.
+test("the Claude Code plugin manifest and the Gemini CLI extension name the package and say what it does as package.json does, the plugin with the author, homepage, repository, license and keywords of the other manifests", () => {
+  const root = path.resolve(__dirname, "..");
+  const read = (name) => JSON.parse(fs.readFileSync(path.join(root, name), "utf8"));
+  const pkg = read("package.json");
+  const agent = read("plugin.json");
+  const plugin = read(".claude-plugin/plugin.json");
+  assert.deepEqual(Object.keys(plugin), ["name", "version", "description", "author", "homepage", "repository", "license", "keywords"]);
+  assert.deepEqual(plugin, { name: pkg.name, version: pkg.version, description: pkg.description, author: agent.author, homepage: pkg.homepage.replace(/#readme$/, ""), repository: agent.repository, license: pkg.license, keywords: agent.keywords });
+  assert.deepEqual(read("gemini-extension.json"), { name: pkg.name, version: pkg.version, description: pkg.description });
 });
 
 // Kits made in a process of their own, with a stand-in for the browser, of

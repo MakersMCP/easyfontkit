@@ -51,10 +51,15 @@ test("test.yml and publish.yml test on Ubuntu 22.04, 24.04 and ubuntu-latest, ea
   assert.ok(readme.includes(chrome), `the README's Requirements say the Chrome it is tested with is ${chrome}`);
 });
 
-test("publish.yml publishes only once every test job has passed, and only a tag that is the package's version", () => {
+test("publish.yml publishes only once every test job has passed, and only a tag that is the package's version, as every manifest that carries the version says it too", () => {
   const text = workflow("publish.yml");
   assert.match(text, /\n {2}publish:\n {4}needs: test\n/);
   assert.match(text, /test "\$\{GITHUB_REF_NAME#v\}" = "\$version"/);
+  // Each manifest a store or a plugin list reads the version from, held to
+  // package.json's by the versions test in kit.test.js.
+  const loop = /\n {10}for file in ([^;\n]+); do\n/.exec(text);
+  assert.ok(loop, "publish.yml checks the manifests against the tag");
+  assert.deepEqual(loop[1].split(" ").sort(), [".claude-plugin/marketplace.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json", "gemini-extension.json", "plugin.json"]);
   const checked = text.indexOf("Check the tag matches the version");
   assert.ok(checked !== -1 && checked < text.indexOf("npm publish --provenance"), "the tag is checked before the publish");
 });
