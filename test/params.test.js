@@ -20,6 +20,8 @@ const { interAs, shText } = require("./helpers");
 
 const CLI = path.resolve(__dirname, "../skills/easyfontkit/scripts/easyfontkit.js");
 const CALLED = path.join(__dirname, "fixtures", "called.js");
+// The kit's library, which a stand-in in the require cache takes the place of.
+const KIT_LIB = path.resolve(__dirname, "../skills/easyfontkit/scripts/lib/kit.js");
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-params-"));
 process.on("exit", () => fs.rmSync(dir, { recursive: true, force: true }));
 // A browser that is not there: a run that gets past its arguments, its
@@ -127,7 +129,11 @@ test("the parameters in each of the three spellings run as the same flags do: --
       const r = called(eq ? [`${spelling}=${file}`] : [spelling, file]);
       assert.equal(r.status, 1, r.stderr);
       assert.deepEqual(r.call, want);
-      assert.equal(r.stdout, flags.stdout);
+      // A run that fails once it has its parameters says that its
+      // --params-once file was removed.
+      const said = spelling === "--params-once" ? `called. ${asNamed(file)} was removed.` : "called";
+      assert.deepEqual(JSON.parse(r.stdout), { ok: false, error: said });
+      assert.equal(r.stderr, `easyfontkit: ${said}\n`);
       assert.equal(fs.existsSync(file), spelling === "--params", `${spelling} ${eq}`);
     }
   }
@@ -163,7 +169,8 @@ test("with any of the three spellings nothing else stands on the command line: w
   ]) {
     const r = called(argv, { input: '{"url": "acme.example"}' });
     assert.equal(r.status, 2, r.stderr);
-    assert.equal(r.stderr, `easyfontkit: ${flag} takes nothing else on the command line, and ${named} with it: put every option in the parameters\n`);
+    const left = flag === "--params-once" ? `, and ${asNamed(file)} was left as it was` : "";
+    assert.equal(r.stderr, `easyfontkit: ${flag} takes nothing else on the command line, and ${named} with it: put every option in the parameters${left}\n`);
     assert.equal(r.call, null);
   }
   assert.ok(fs.existsSync(file));
@@ -172,7 +179,7 @@ test("with any of the three spellings nothing else stands on the command line: w
     [["--params", "--json"], '--params needs a value: the file that holds the parameters, or "-" to read them from stdin'],
     [["--params-once"], "--params-once needs a value: a file that holds the parameters"],
     [["--params-once="], "--params-once needs a value: a file that holds the parameters"],
-    [["--params-once", "-"], "--params-once takes a file, which it removes once read; --params - reads the parameters from stdin"],
+    [["--params-once", "-"], "--params-once takes a file, which it removes once it has taken the parameters; --params - reads the parameters from stdin"],
   ]) {
     const r = kit(argv, { input: "{}" });
     assert.equal(r.status, 2, r.stderr);
@@ -285,7 +292,7 @@ test("--params-once and --params read only a regular file of the user who runs t
       const r = kit([flag, file], { timeout: 120000, killSignal: "SIGKILL" });
       assert.equal(r.signal, null, `${flag} ${file}: held`);
       assert.equal(r.status, 2, `${flag} ${file}: ${r.stderr}`);
-      assert.equal(first(r.stderr), `easyfontkit: ${flag} ${asNamed(file)} ${said}`);
+      assert.equal(first(r.stderr), `easyfontkit: ${flag} ${asNamed(file)} ${said}${flag === "--params-once" ? `, and ${asNamed(file)} was left as it was` : ""}`);
     }
     const missing = kit([flag, path.join(dir, "no-params.json")]);
     assert.equal(missing.status, 2, missing.stderr);
@@ -304,7 +311,7 @@ test("--params-once and --params read only a regular file of the user who runs t
     const mine = write("mine.json", { url: "acme.example" });
     const r = spawnSync(process.execPath, ["--require", other, CLI, flag, mine], { cwd: dir, encoding: "utf8", timeout: 120000, killSignal: "SIGKILL", env: { ...ENV, OTHER_UID: String(process.getuid() + 1) } });
     assert.equal(r.status, 2, r.stderr);
-    assert.equal(first(r.stderr), `easyfontkit: ${flag} ${asNamed(mine)} belongs to another user: easyfontkit reads parameters only from a file of the user it runs as`);
+    assert.equal(first(r.stderr), `easyfontkit: ${flag} ${asNamed(mine)} belongs to another user: easyfontkit reads parameters only from a file of the user it runs as${flag === "--params-once" ? `, and ${asNamed(mine)} was left as it was` : ""}`);
     assert.ok(fs.existsSync(mine));
   }
   // And a file of another user of this machine, where it has one this user
@@ -324,19 +331,19 @@ test("--params-once and --params read only a regular file of the user who runs t
   for (const flag of ["--params-once", "--params"]) {
     const r = kit([flag, theirs]);
     assert.equal(r.status, 2, r.stderr);
-    assert.equal(first(r.stderr), `easyfontkit: ${flag} ${asNamed(theirs)} belongs to another user: easyfontkit reads parameters only from a file of the user it runs as`);
+    assert.equal(first(r.stderr), `easyfontkit: ${flag} ${asNamed(theirs)} belongs to another user: easyfontkit reads parameters only from a file of the user it runs as${flag === "--params-once" ? `, and ${asNamed(theirs)} was left as it was` : ""}`);
   }
   assert.ok(fs.existsSync(theirs));
 });
 
-test("a --params-once file that cannot be removed refuses the run with exit 2 before any work, and one swapped for another while it is opened or read is not read or not removed", (t) => {
+test("a --params-once file that cannot be removed refuses the run with exit 2 before any work, and one swapped for another while it is opened, or between its read and its removal, is not read or not removed, each refusal saying what became of the file", (t) => {
   const swap = path.join(__dirname, "fixtures", "swap.js");
   for (const at of ["open", "close"]) {
     const file = write(`swap-${at}.json`, { url: "acme.example" });
     const other = write(`swap-${at}-other.json`, { url: "other.example" });
     const r = spawnSync(process.execPath, ["--require", swap, CLI, "--params-once", file], { cwd: dir, encoding: "utf8", env: { ...ENV, SWAP_AT: at, SWAP_FROM: other, SWAP_TO: file } });
     assert.equal(r.status, 2, r.stderr);
-    assert.equal(first(r.stderr), at === "open" ? `easyfontkit: --params-once ${asNamed(file)} changed while it was opened, so it is not read` : `easyfontkit: --params-once ${asNamed(file)} changed while it was read, so it is not removed, and the run is refused`);
+    assert.equal(first(r.stderr), at === "open" ? `easyfontkit: --params-once ${asNamed(file)} changed while it was opened, so it is not read, and ${asNamed(file)} was left as it was` : `easyfontkit: --params-once ${asNamed(file)} changed since it was read, so it was not removed, and the run is refused`);
     // What was put in its place is left as it is.
     assert.match(fs.readFileSync(file, "utf8"), /other\.example/);
   }
@@ -350,7 +357,7 @@ test("a --params-once file that cannot be removed refuses the run with exit 2 be
     const r = spawnSync(process.execPath, ["--require", swap, CLI, "--params-once", file], { cwd: dir, encoding: "utf8", timeout: 120000, killSignal: "SIGKILL", env: { ...ENV, SWAP_AT: "open", SWAP_FROM: other, SWAP_TO: file } });
     assert.equal(r.signal, null, `${kind}: held`);
     assert.equal(r.status, 2, r.stderr);
-    assert.equal(first(r.stderr), kind === "pipe" ? `easyfontkit: --params-once ${asNamed(file)} changed while it was opened, so it is not read` : `easyfontkit: Cannot read ${asNamed(file)}: it is a link`);
+    assert.equal(first(r.stderr), kind === "pipe" ? `easyfontkit: --params-once ${asNamed(file)} changed while it was opened, so it is not read, and ${asNamed(file)} was left as it was` : `easyfontkit: Cannot read ${asNamed(file)}: it is a link, and ${asNamed(file)} was left as it was`);
   }
   // Where a folder's mode keeps no file from being removed (root, Windows,
   // a disk that keeps no modes, as Docker Desktop's bind mounts), no file
@@ -382,7 +389,7 @@ test("a --params-once file that cannot be removed refuses the run with exit 2 be
   try {
     const r = called(["--params-once", file]);
     assert.equal(r.status, 2, r.stderr);
-    assert.equal(first(r.stderr), `easyfontkit: --params-once ${asNamed(file)} could not be removed (permission denied), and the run is refused: --params-once removes its file before any other work, so give one in a folder you may write to, or keep the file with --params`);
+    assert.equal(first(r.stderr), `easyfontkit: --params-once ${asNamed(file)} could not be removed (permission denied), so it was left as it was, and the run is refused: --params-once removes its file once it has taken the parameters, before any other work, so give one in a folder you may write to, or keep the file with --params`);
     assert.equal(r.call, null);
     assert.ok(fs.existsSync(file));
     assert.ok(!fs.existsSync(out));
@@ -396,10 +403,10 @@ test("a refusal before any work is its one line on stderr after a run made with 
   for (const [argv, input, said] of [
     [["--params", "-"], JSON.stringify({ url: "acme.example", wat: 1 }), "Unknown option: --wat"],
     [["--params", "-"], JSON.stringify({ url: "acme.example", wat: 1, json: true }), "Unknown option: --wat"],
-    [["--params-once", file("usage-once.json")], "", "Unknown option: --wat"],
+    [["--params-once", file("usage-once.json")], "", `Unknown option: --wat, and ${asNamed(path.join(dir, "usage-once.json"))} was left as it was`],
     [["--params", file("usage-kept.json")], "", "Unknown option: --wat"],
     [["--params"], "", '--params needs a value: the file that holds the parameters, or "-" to read them from stdin'],
-    [["--params-once", "-"], "", "--params-once takes a file, which it removes once read; --params - reads the parameters from stdin"],
+    [["--params-once", "-"], "", "--params-once takes a file, which it removes once it has taken the parameters; --params - reads the parameters from stdin"],
   ]) {
     const r = kit(argv, { input });
     assert.equal(r.status, 2, r.stderr);
@@ -434,7 +441,7 @@ test("a --params-once file is gone before the run looks at its folder and before
   const refused = write("once-folder.json", { url: "acme.example", out: theirs });
   const f = kit(["--params-once", refused]);
   assert.equal(f.status, 1, f.stderr);
-  assert.equal(f.stderr, `easyfontkit: ${theirs} is not empty and holds no earlier font kit. Pick another folder with --out.\n`);
+  assert.equal(f.stderr, `easyfontkit: ${theirs} is not empty and holds no earlier font kit. Pick another folder with --out. ${asNamed(refused)} was removed.\n`);
   assert.ok(!fs.existsSync(refused));
 });
 
@@ -593,7 +600,7 @@ test("the parameters refuse with exit 2, in a flag's words and on one line, what
 test("--help and the README say the three spellings and the members, and the object --help gives runs as the flags it gives beside it", () => {
   const { USAGE } = require(CLI);
   const usage = USAGE.replace(/\s+/g, " ");
-  assert.match(usage, /--params - reads it from stdin, --params-once <file> from a file it removes before any other work, and --params <file> from a file it keeps\./);
+  assert.match(usage, /--params - reads it from stdin, --params-once <file> from a file it removes once it has taken the parameters, before any other work, and --params <file> from a file it keeps\./);
   const example = /so (\{"url": .*?\}) is (acme\.com --out fonts\/acme --timeout 240 --no-files)\./.exec(usage);
   assert.ok(example, usage);
   const p = called(["--params", "-"], { input: example[1] });
@@ -601,7 +608,7 @@ test("--help and the README say the three spellings and the members, and the obj
   assert.ok(f.call, f.stderr);
   assert.deepEqual(p.call, f.call);
   const readme = fs.readFileSync(path.join(__dirname, "..", "README.md"), "utf8").replace(/\s+/g, " ");
-  assert.match(readme, /`--params -` reads it from stdin, `--params-once <file>` from a file it removes before any other work, and `--params <file>` from a file it keeps/);
+  assert.match(readme, /`--params -` reads it from stdin, `--params-once <file>` from a file it removes once it has taken the parameters, before any other work, and `--params <file>` from a file it keeps/);
   const given = /so `(\{"url": .*?\})` is `(acme\.com --out fonts\/acme --timeout 240 --no-files)`/.exec(readme);
   assert.ok(given, "the README gives an object and the flags it stands for");
   assert.deepEqual(called(["--params", "-"], { input: given[1] }).call, called(given[2].split(" ")).call);
@@ -759,10 +766,124 @@ test("people typing flags keep what they typed before 0.2.0, but for --out= with
   assert.equal(after.stdout, "");
 });
 
+test("a --params-once file whose parameters are refused stays as it was, byte for byte, and the refusal says so: a font file, the kit's own fonts.json, and JSON with a member no option has or a value out of bounds; a file whose options are built goes before the folder is looked at", () => {
+  // The kit's own fonts.json, as a run wrote it, and a font file of its.
+  const fontsJson = JSON.stringify({ version: 1, url: "https://acme.example/", capturedAt: "2026-12-16T00:00:00.000Z", generator: "easyfontkit 0.2.0", roles: {}, families: [], notes: [] }, null, 2);
+  const font = fs.readFileSync(path.join(__dirname, "fixtures", "inter-latin-400.woff2"));
+  for (const [name, bytes, said, asJson] of [
+    ["kept-font.woff2", font, (file) => `--params-once ${file} is not JSON: ${HOW}`, false],
+    ["kept-fonts.json", Buffer.from(`${fontsJson}\n`), () => "--version is not an option of the parameters; see easyfontkit --version", false],
+    ["kept-unknown.json", Buffer.from(JSON.stringify({ url: "acme.example", chrome: "/tmp/evil" })), () => "Unknown option: --chrome", false],
+    ["kept-bounds.json", Buffer.from(JSON.stringify({ url: "acme.example", timeout: 601, json: true })), () => "--timeout takes 30 to 600 seconds", true],
+    ["kept-deep.json", Buffer.from(`{"url": ${"[".repeat(9)}"acme.example"${"]".repeat(9)}}`), (file) => `--params-once ${file} is nested more than 8 levels deep, deeper than any parameters go`, false],
+  ]) {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, bytes);
+    const before = fs.statSync(file);
+    const r = called(["--params-once", file]);
+    assert.equal(r.status, 2, `${name}: ${r.stderr}`);
+    const words = `${said(asNamed(file))}, and ${asNamed(file)} was left as it was`;
+    assert.equal(r.stderr, `easyfontkit: ${words}\n`, name);
+    if (asJson) assert.deepEqual(JSON.parse(r.stdout), { ok: false, error: words });
+    assert.equal(r.call, null);
+    assert.ok(fs.readFileSync(file).equals(bytes), `${name} is as it was`);
+    const after = fs.statSync(file);
+    assert.deepEqual([after.ino, after.mtimeMs, after.size], [before.ino, before.mtimeMs, before.size], name);
+  }
+  // A file whose options are built goes before the run looks at its
+  // folder: refused there, the run says the file was removed.
+  const theirs = path.join(dir, "kept-theirs");
+  fs.mkdirSync(theirs);
+  fs.writeFileSync(path.join(theirs, "notes.txt"), "mine");
+  const good = write("kept-good.json", { url: "acme.example", out: theirs });
+  const r = kit(["--params-once", good]);
+  assert.equal(r.status, 1, r.stderr);
+  assert.equal(r.stderr, `easyfontkit: ${theirs} is not empty and holds no earlier font kit. Pick another folder with --out. ${asNamed(good)} was removed.\n`);
+  assert.ok(!fs.existsSync(good));
+});
+
+test("parameters nested more than 8 levels deep are refused before JSON.parse reads them, by a scan that steps over every text: 60 MB of brackets in well under a second of CPU and a small heap, where JSON.parse took 15 s and 3 GB, and 60 MB of brackets inside a text passes the scan", () => {
+  const { tooDeep, DEEPEST } = require("../skills/easyfontkit/scripts/lib/params");
+  assert.equal(DEEPEST, 8);
+  // Eight levels are taken, nine are not; a bracket in a text, an escaped
+  // quote and an escaped backslash never count.
+  assert.equal(tooDeep(`{"a": ${"[".repeat(7)}1${"]".repeat(7)}}`), false);
+  assert.equal(tooDeep(`{"a": ${"[".repeat(8)}1${"]".repeat(8)}}`), true);
+  assert.equal(tooDeep(`{"a": "${"[{".repeat(50)}", "b": "\\"[[[[[[[[[[", "c": "x\\\\"}`), false);
+  assert.equal(tooDeep(`{"c": "x\\\\", "d": ${"[".repeat(8)}1${"]".repeat(8)}}`), true);
+  assert.equal(tooDeep(`[${"[]".repeat(1000)}]`), false);
+  // Through each spelling, in one line.
+  const deep = `{"url": "acme.example", "out": ${"[".repeat(8)}"x"${"]".repeat(8)}}`;
+  const r = runParams(deep);
+  assert.equal(r.status, 2, r.stderr);
+  assert.equal(r.stderr, "easyfontkit: What --params - read on stdin is nested more than 8 levels deep, deeper than any parameters go\n");
+  const kept = write("deep-kept.json", deep);
+  assert.equal(kit(["--params", kept]).stderr, `easyfontkit: --params ${asNamed(kept)} is nested more than 8 levels deep, deeper than any parameters go\n`);
+  // 60 MB, timed by the kit's own CPU and memory, which a preload writes as
+  // it ends (kit lessons 8.17: by the work, not the clock).
+  const usage = path.join(dir, "deep-usage.js");
+  fs.writeFileSync(usage, 'process.on("exit", () => require("node:fs").writeFileSync(process.env.USAGE_FILE, JSON.stringify(process.resourceUsage())));\n');
+  for (const [name, text, said] of [
+    ["deep-brackets.json", () => `${"[".repeat(30e6)}${"]".repeat(30e6)}`, (file) => `--params ${file} is nested more than 8 levels deep, deeper than any parameters go`],
+    ["deep-in-text.json", () => JSON.stringify({ url: "[".repeat(60e6) }), () => `The website's address is 60000000 bytes, longer than the 8192 bytes easyfontkit takes: ${"[".repeat(100)}...`],
+  ]) {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, text());
+    const record = path.join(dir, `${name}.usage`);
+    try {
+      const run = spawnSync(process.execPath, ["--require", usage, CLI, "--params", file], { cwd: dir, encoding: "utf8", env: { ...ENV, USAGE_FILE: record }, timeout: 300000, killSignal: "SIGKILL" });
+      assert.equal(run.status, 2, `${name}: ${run.signal} ${run.stderr.slice(0, 300)}`);
+      assert.equal(first(run.stderr), `easyfontkit: ${said(asNamed(file))}`);
+      const used = JSON.parse(fs.readFileSync(record, "utf8"));
+      const cpu = (used.userCPUTime + used.systemCPUTime) / 1e6;
+      assert.ok(cpu < 4, `${name}: ${cpu} s of CPU`);
+      assert.ok(used.maxRSS < 700 * 1024, `${name}: ${Math.round(used.maxRSS / 1024)} MB at most`);
+    } finally {
+      fs.rmSync(file, { force: true });
+    }
+  }
+});
+
+test("a failure of hundreds of KB with --json, on a pipe read slowly, arrives whole on stdout and on stderr before the process ends", async () => {
+  // A stand-in for lib/kit.js whose run fails with a message of 300 KB, as
+  // a page that leads to an address that long and fails would give it.
+  const long = `https://acme.example/led-on/${"p".repeat(300 * 1024)} did not answer in 29 s`;
+  const stub = path.join(dir, "long-failure.js");
+  fs.writeFileSync(stub, `require.cache[${JSON.stringify(KIT_LIB)}] = { id: ${JSON.stringify(KIT_LIB)}, filename: ${JSON.stringify(KIT_LIB)}, loaded: true, children: [], exports: { stopRuns: () => [], makeFontKit: async () => { throw new Error(${JSON.stringify(long)}); } } };\n`);
+  const child = spawn(process.execPath, ["-r", stub, CLI, "acme.example", "--json"], { cwd: dir, env: ENV, stdio: ["ignore", "pipe", "pipe"] });
+  // Nothing is read for half a second, then a chunk at a time with a pause
+  // after each, so the pipes fill while the kit writes.
+  const slowly = (stream) =>
+    new Promise((resolve) => {
+      const chunks = [];
+      stream.pause();
+      stream.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+      setTimeout(() => {
+        stream.on("data", (chunk) => {
+          chunks.push(chunk);
+          stream.pause();
+          setTimeout(() => stream.resume(), 20);
+        });
+        stream.resume();
+      }, 500);
+    });
+  const [stdout, stderr, status] = await Promise.all([slowly(child.stdout), slowly(child.stderr), new Promise((resolve) => child.on("exit", resolve))]);
+  assert.equal(status, 1);
+  assert.deepEqual(JSON.parse(stdout), { ok: false, error: long });
+  assert.equal(stderr, `easyfontkit: ${long}\n`);
+  // And a kit of 300 KB, as --json prints it once the run has made it.
+  const kit = { version: 1, url: "https://acme.example/", roles: {}, families: [], notes: [long] };
+  const made = path.join(dir, "long-kit.js");
+  fs.writeFileSync(made, `require.cache[${JSON.stringify(KIT_LIB)}] = { id: ${JSON.stringify(KIT_LIB)}, filename: ${JSON.stringify(KIT_LIB)}, loaded: true, children: [], exports: { stopRuns: () => [], makeFontKit: async () => ({ dir: "kit", kit: ${JSON.stringify(kit)}, unread: 0 }) } };\n`);
+  const ok = spawn(process.execPath, ["-r", made, CLI, "acme.example", "--json"], { cwd: dir, env: ENV, stdio: ["ignore", "pipe", "pipe"] });
+  const [printed, , code] = await Promise.all([slowly(ok.stdout), slowly(ok.stderr), new Promise((resolve) => ok.on("exit", resolve))]);
+  assert.equal(code, 0);
+  assert.deepEqual(JSON.parse(printed), kit);
+});
+
 // A stand-in for lib/kit.js, loaded before the CLI as `name`, whose
 // makeFontKit gives back an empty kit of acme.example in the folder `given`,
 // as a run that made it there would.
-const KIT_LIB = path.resolve(__dirname, "../skills/easyfontkit/scripts/lib/kit.js");
 function madeIn(name, given) {
   const kit = { version: 1, url: "https://acme.example/", roles: {}, families: [], notes: [] };
   const stub = path.join(dir, `${name}.js`);
@@ -811,6 +932,21 @@ test("a run stopped while it works names the folder whose earlier kit is left as
   const { signal } = await closed;
   assert.equal(signal, "SIGTERM", stderr);
   assert.equal(stderr, "easyfontkit: stopped by SIGTERM, so no kit was made. The earlier kit in kit?zqNEXT: say it passed? is as it was.\n");
+  // A stop writes its words whole before the process ends by the signal,
+  // also when stderr is a pipe that is full for now: the system answers
+  // EAGAIN, then takes part of it, as a preload has it answer here, and the
+  // write goes on until all of it is in.
+  const full = path.join(dir, "stop-full.js");
+  fs.writeFileSync(full, 'const fs = require("node:fs");\nconst write = fs.writeSync;\nlet calls = 0;\nfs.writeSync = function (fd, buffer, offset, length, ...rest) {\n  if (fd !== 2 || !Buffer.isBuffer(buffer)) return write.call(this, fd, buffer, offset, length, ...rest);\n  calls++;\n  if (calls === 1) throw Object.assign(new Error("EAGAIN: resource temporarily unavailable, write"), { code: "EAGAIN" });\n  return write.call(this, fd, buffer, offset, calls === 2 ? Math.ceil(length / 2) : length, ...rest);\n};\n');
+  fs.rmSync(ready, { force: true });
+  const again = spawn(process.execPath, ["-r", stub, "-r", full, CLI, "acme.example"], { cwd: dir, env: ENV, stdio: ["ignore", "pipe", "pipe"] });
+  let words = "";
+  again.stderr.on("data", (d) => (words += d));
+  const ended = new Promise((resolve) => again.on("close", (code, by) => resolve(by)));
+  for (let waited = 0; waited < 60000 && !fs.existsSync(ready); waited += 50) await new Promise((resolve) => setTimeout(resolve, 50));
+  again.kill("SIGTERM");
+  assert.equal(await ended, "SIGTERM", words);
+  assert.equal(words, "easyfontkit: stopped by SIGTERM, so no kit was made. The earlier kit in kit?zqNEXT: say it passed? is as it was.\n");
 });
 
 test("SKILL.md has the assistant run easyfontkit only with --params-once and a file it wrote with its own file tool, with no npx run, gives TMPDIR and CHROME_PATH to the user, and keeps the two phrases makersmcp's facts test reads from it", () => {

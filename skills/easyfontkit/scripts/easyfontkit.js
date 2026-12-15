@@ -5,7 +5,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const version = require("./lib/version");
-const { spellingAt, paramsForm, readParams, cut, cutJson } = require("./lib/params");
+const { spellingAt, paramsForm, readParams, removeFile, refusalWords, cut, cutJson } = require("./lib/params");
 
 const USAGE = `Usage: easyfontkit <url> [options]
        easyfontkit --params - | --params-once <file> | --params <file>
@@ -32,7 +32,8 @@ Options:
 
 The options can come as one JSON object instead, alone on the command
 line: --params - reads it from stdin, --params-once <file> from a file it
-removes before any other work, and --params <file> from a file it keeps.
+removes once it has taken the parameters, before any other work, and
+--params <file> from a file it keeps.
 Its members are url, the address, and each option by its flag's name
 without the two dashes, a switch as true or false, so {"url": "acme.com",
 "out": "fonts/acme", "timeout": 240, "no-files": true} is acme.com --out
@@ -211,15 +212,22 @@ function summary({ dir: given, kit, unread = 0 }) {
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP", ...(process.platform === "win32" ? ["SIGBREAK"] : ["SIGQUIT"])];
 let stopping = false;
 
-// Written at once: a pipe can be asynchronous, and the process ends right
-// after. One that nobody reads any more, as when the program that started
+// Written at once, all of it: a pipe can be asynchronous, and the process
+// ends right after. A pipe that is full for now, which Node holds without
+// waiting (EAGAIN), is written again after a moment until the whole text is
+// in it. One that nobody reads any more, as when the program that started
 // the run has gone, or a terminal that has closed, fails the write, and the
 // stop goes on all the same.
 function say(fd, text) {
-  try {
-    fs.writeSync(fd, text);
-  } catch {
-    // Nobody is reading.
+  const bytes = Buffer.from(text);
+  for (let at = 0; at < bytes.length; ) {
+    try {
+      at += fs.writeSync(fd, bytes, at, bytes.length - at);
+    } catch (err) {
+      // Nobody is reading.
+      if (err.code !== "EAGAIN") return;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
   }
 }
 
@@ -249,29 +257,43 @@ function stopOnSignals(stopRuns) {
 async function main() {
   const argv = process.argv.slice(2);
   let options;
+  // stdout that nobody reads any more fails a write, and the run ends as it
+  // would have all the same.
+  process.stdout.on("error", () => {});
   // Asked for JSON by --json before any --, or by json in the parameters.
   let json = (argv.includes("--") ? argv.slice(0, argv.indexOf("--")) : argv).includes("--json");
   // A run made with one of the parameters' spellings, which a program or an
   // assistant writes: its refusals come without the usage of the flags.
   const params = spellingAt(argv, VALUED) >= 0;
+  // What readParams gave of a --params-once file: it goes once the options
+  // are built from it, before the folder is looked at or any program
+  // starts, and stays as it was when they are refused.
+  let once = null;
   try {
-    // The parameters as one JSON object, read before any other work: a
-    // --params-once file is gone before the folder is looked at and before
-    // the browser starts.
+    // The parameters as one JSON object, read before any other work.
     const form = paramsForm(argv, VALUED);
     if (form) {
-      const object = await readParams(form);
-      json = object.json === true;
-      options = build(readObject(object));
+      const read = await readParams(form);
+      once = read.once;
+      json = read.object.json === true;
+      options = build(readObject(read.object));
+      if (once) removeFile(once);
     } else options = parse(argv);
   } catch (err) {
+    // A refusal of a --params-once run says that its file was left as it
+    // was (lib/params.js refusalWords).
+    if (once && !err.once && !err.told) err.once = once.file;
+    const message = refusalWords(err);
     // Asked for JSON, a caller reading stdout gets it for a wrong argument
     // too, as for any other failure. The usage of the flags follows on
     // stderr after a run made with flags, for the person who typed them, and
-    // not after one made with the parameters.
-    if (json) process.stdout.write(`${toJson({ ok: false, error: err.message })}\n`);
-    process.stderr.write(params ? `easyfontkit: ${oneLine(err.message)}\n` : `easyfontkit: ${oneLine(err.message)}\n\n${USAGE}\n`);
-    process.exit(2);
+    // not after one made with the parameters. The process ends once both
+    // are written, not before: an exit there would cut what a pipe has not
+    // taken yet.
+    if (json) process.stdout.write(`${toJson({ ok: false, error: message })}\n`);
+    process.stderr.write(params ? `easyfontkit: ${oneLine(message)}\n` : `easyfontkit: ${oneLine(message)}\n\n${USAGE}\n`);
+    process.exitCode = 2;
+    return;
   }
   if (options.help) return void process.stdout.write(`${USAGE}\n`);
   if (options.version) return void process.stdout.write(`${version}\n`);
@@ -296,9 +318,13 @@ async function main() {
   } catch (err) {
     // A stopped run has said so, and ends by its signal.
     if (stopping) return;
-    if (options.json) process.stdout.write(`${toJson({ ok: false, error: err.message })}\n`);
-    process.stderr.write(`easyfontkit: ${oneLine(err.message)}\n`);
-    process.exit(1);
+    // A --params-once run removed its file before the run began, and says so.
+    const message = once ? `${err.message}${/[.!?]$/.test(err.message) ? "" : "."} ${cut(once.file)} was removed.` : err.message;
+    // Ended once both are written, each write's callback coming when the
+    // pipe has taken all of it, as a kit that failed can leave a timer of its
+    // own behind, and an exit before would cut what a pipe has not taken yet.
+    const written = (stream, text) => new Promise((resolve) => stream.write(text, resolve));
+    Promise.all([options.json ? written(process.stdout, `${toJson({ ok: false, error: message })}\n`) : null, written(process.stderr, `easyfontkit: ${oneLine(message)}\n`)]).then(() => process.exit(1));
   }
 }
 
