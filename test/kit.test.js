@@ -19,6 +19,7 @@ const { makeFontKit, normalizeUrl, prepareDir, earlierKit, saveKit, triedNotes, 
 const { findChrome, launch, openPage, navigate, triedSoFar, GUARD_WORLD } = require("../skills/easyfontkit/scripts/lib/chrome");
 const { setTimeLimit } = require("../skills/easyfontkit/scripts/lib/time");
 const { fixture, interAs, shText, busText, socketFolder } = require("./helpers");
+const { mdLine } = require("../skills/easyfontkit/scripts/lib/text");
 
 const CLI = path.resolve(__dirname, "../skills/easyfontkit/scripts/easyfontkit.js");
 const noBrowser = !findChrome() && "no Chrome, Chromium, Edge or Brave installed";
@@ -1683,7 +1684,9 @@ scan.scanPage = async () => {
     const noted = read("noted", { lost: [{ sheet, error: "net::ERR_EMPTY_RESPONSE" }], walked: { stopped: "time", down: 14_580, height: 18_164 } });
     assert.equal(noted.status, 0, noted.stderr);
     assert.deepEqual(JSON.parse(noted.stdout).notes, notes);
-    assert.ok(fs.readFileSync(path.join(noted.dir, "FONTS.md"), "utf8").includes(`## Notes\n\n${notes.map((note) => `- ${note}`).join("\n")}`));
+    // FONTS.md sets each note in as Markdown, its addresses in angle
+    // brackets (lib/text.js mdLine).
+    assert.ok(fs.readFileSync(path.join(noted.dir, "FONTS.md"), "utf8").includes(`## Notes\n\n${notes.map((note) => `- ${mdLine(note)}`).join("\n")}`));
     const tall = read("tall", { lost: [], walked: { stopped: "screens", down: 29_700, height: 61_000 } });
     assert.deepEqual(JSON.parse(tall.stdout).notes, ["The run scrolls at most 40 screens, which took it 29,700 of the page's 61,000 pixels down: fonts used only further down may be missing from the kit."]);
     // Read to its end with nothing lost, or with neither said, as 0.1.6's
@@ -2384,14 +2387,14 @@ test("a web font whose file the browser asked for and did not get while the page
     }
     const md = fs.readFileSync(path.join(dir, "FONTS.md"), "utf8");
     assert.match(md, /\| Headings \| Slowpoke \| 700 \| Unknown \| [A-Z][^|]+ \|/);
-    assert.ok(md.includes(`\n- Files: none read, as ${origin}/slowpoke.ttf did not load while the page was read\n`), md);
+    assert.ok(md.includes(`\n- Files: none read, as <${origin}/slowpoke.ttf> did not load while the page was read\n`), md);
     assert.ok(md.includes("\n- License: Unknown. Its file did not load while the page was read, so nothing in it could be read.\n"), md);
     assert.doesNotMatch(md, /System font|sends no file/);
     // One that never answered may come on another run; one the server
     // answered with an error has a note of its own that says why.
-    assert.match(md, new RegExp(`\\n- Some of the headings were drawn with .+?, (a fallback|fallbacks), because Slowpoke's file ${origin}/slowpoke\\.ttf did not load while the page was read\\. That text is counted as Slowpoke, the font the site asks for\\. The kit has no file of it, so its license is unknown: try again later\\.\\n`));
-    assert.match(md, new RegExp(`\\n- Some of the body text and buttons were drawn with .+?, (a fallback|fallbacks), because Broken Sans's file ${origin}/broken\\.woff2 did not load while the page was read\\. That text is counted as Broken Sans, the font the site asks for\\. The kit has no file of it, so its license is unknown\\.\\n`));
-    assert.match(md, new RegExp(`\\n- ${origin}/broken\\.woff2 was not a usable font file: [^\\n]+\\.\\n`));
+    assert.match(md, new RegExp(`\\n- Some of the headings were drawn with .+?, (a fallback|fallbacks), because Slowpoke's file <${origin}/slowpoke\\.ttf> did not load while the page was read\\. That text is counted as Slowpoke, the font the site asks for\\. The kit has no file of it, so its license is unknown: try again later\\.\\n`));
+    assert.match(md, new RegExp(`\\n- Some of the body text and buttons were drawn with .+?, (a fallback|fallbacks), because Broken Sans's file <${origin}/broken\\.woff2> did not load while the page was read\\. That text is counted as Broken Sans, the font the site asks for\\. The kit has no file of it, so its license is unknown\\.\\n`));
+    assert.match(md, new RegExp(`\\n- <${origin}/broken\\.woff2> was not a usable font file: [^\\n]+\\.\\n`));
     // Its free match comes from Google Fonts, as for any font of unknown
     // license.
     assert.match(fs.readFileSync(path.join(dir, "fonts.css"), "utf8"), /--font-heading-free: "[^"]+", serif;/);
@@ -2437,10 +2440,10 @@ test("a web font the browser refuses, one from another site whose server sends n
     // Another run gets the same answer, so trying again later is not
     // offered, and a note of its own says why the file did not load.
     const md = fs.readFileSync(path.join(dir, "FONTS.md"), "utf8");
-    assert.match(md, new RegExp(`\\n- Some of the headings were drawn with .+?, (a fallback|fallbacks), because Far Font's file ${far.origin}/far\\.ttf did not load while the page was read\\. That text is counted as Far Font, the font the site asks for\\. The kit has no file of it, so its license is unknown\\.\\n`));
-    assert.match(md, new RegExp(`\\n- Some of the body text was drawn with .+?, (a fallback|fallbacks), because Kept Out's file ${origin}/kept\\.ttf did not load while the page was read\\. That text is counted as Kept Out, the font the site asks for\\. The kit has no file of it, so its license is unknown\\.\\n`));
-    assert.ok(md.includes(`\n- ${far.origin}/far.ttf was not a usable font file: the browser refused it (CORS error: MissingAllowOriginHeader).\n`), md);
-    assert.ok(md.includes(`\n- ${origin}/kept.ttf was not a usable font file: the browser refused it (blocked: csp).\n`), md);
+    assert.match(md, new RegExp(`\\n- Some of the headings were drawn with .+?, (a fallback|fallbacks), because Far Font's file <${far.origin}/far\\.ttf> did not load while the page was read\\. That text is counted as Far Font, the font the site asks for\\. The kit has no file of it, so its license is unknown\\.\\n`));
+    assert.match(md, new RegExp(`\\n- Some of the body text was drawn with .+?, (a fallback|fallbacks), because Kept Out's file <${origin}/kept\\.ttf> did not load while the page was read\\. That text is counted as Kept Out, the font the site asks for\\. The kit has no file of it, so its license is unknown\\.\\n`));
+    assert.ok(md.includes(`\n- <${far.origin}/far.ttf> was not a usable font file: the browser refused it (CORS error: MissingAllowOriginHeader).\n`), md);
+    assert.ok(md.includes(`\n- <${origin}/kept.ttf> was not a usable font file: the browser refused it (blocked: csp).\n`), md);
     assert.doesNotMatch(md, /try again later/);
     assert.equal(kit.notes.length, 4);
 
@@ -2493,8 +2496,8 @@ test("a web font from another site whose server answers with an error and sends 
     // Both as a file whose server answered with an error: the note says
     // which, and that is what kept the file out, with or without the header.
     const md = fs.readFileSync(path.join(dir, "FONTS.md"), "utf8");
-    assert.ok(md.includes(`\n- ${far.origin}/busy.ttf was not a usable font file: the server answered 503.\n`), md);
-    assert.ok(md.includes(`\n- ${far.origin}/gone.ttf was not a usable font file: the server answered 404.\n`), md);
+    assert.ok(md.includes(`\n- <${far.origin}/busy.ttf> was not a usable font file: the server answered 503.\n`), md);
+    assert.ok(md.includes(`\n- <${far.origin}/gone.ttf> was not a usable font file: the server answered 404.\n`), md);
     assert.doesNotMatch(md, /refused/);
     assert.equal(kit.notes.length, 4);
   } finally {
@@ -2662,7 +2665,7 @@ test("a font file whose server sends no bytes, or one cut short, in its director
     ]) {
       const family = kit.families.find((one) => one.name === name);
       assert.deepEqual([family.notUsable, "notLoaded" in family, family.license.basis], [[`${origin}/${file}`], false, "its file was not a usable font file, so nothing in it could be read"], name);
-      assert.ok(md.includes(`\n- Files: none read, as ${origin}/${file} was not a usable font file\n`), md);
+      assert.ok(md.includes(`\n- Files: none read, as <${origin}/${file}> was not a usable font file\n`), md);
       assert.ok(kit.notes.some((note) => note.includes(`, because ${name}'s file ${origin}/${file} was not a usable font file. That text is counted as ${name}, the font the site asks for.`)), kit.notes.join("\n"));
     }
     assert.ok(md.includes("\n- License: Unknown. Its file was not a usable font file, so nothing in it could be read.\n"), md);
@@ -3805,7 +3808,7 @@ test("a page that moves itself on is read where it ends, and one that ends on an
     const { kit } = await makeFontKit(`${origin}/on`, { dir: path.join(parent, "on"), timeLimit: 60_000 });
     assert.equal(kit.url, `${origin}/next`);
     assert.ok(kit.roles.code, "the code of the page it moved to was read");
-    assert.match(fs.readFileSync(path.join(parent, "on", "FONTS.md"), "utf8"), new RegExp(`^Read from ${origin}/next on `, "m"));
+    assert.match(fs.readFileSync(path.join(parent, "on", "FONTS.md"), "utf8"), new RegExp(`^Read from <${origin}/next> on `, "m"));
     // A page that moves itself on to about:blank shows nothing, also when it
     // loaded a font first, and the message names the address asked, and the
     // one a redirect led to.
@@ -3884,7 +3887,7 @@ test("a page that moves itself on to a blob: address it made is read there and n
       assert.equal(kit.url, `${origin}${named}`, route);
       assert.ok(kit.roles.code, "the code of the page it made was read");
       const fontsMd = fs.readFileSync(path.join(dir, "FONTS.md"), "utf8");
-      assert.ok(fontsMd.startsWith(`# Fonts of 127.0.0.1\n\nRead from ${origin}${named} on `), fontsMd.slice(0, 200));
+      assert.ok(fontsMd.startsWith(`# Fonts of 127.0.0.1\n\nRead from <${origin}${named}> on `), fontsMd.slice(0, 200));
       assert.ok(fs.readFileSync(path.join(dir, "fonts.css"), "utf8").startsWith(`/* Fonts of 127.0.0.1, read from ${origin}${named} on `));
     }
     // The server's answer stands: a blob's own 200 is not the page's.
@@ -4455,6 +4458,96 @@ test("on Linux a page's mailto: frame, a frame's redirect to mailto: and a frame
     assert.deepEqual(all.filter(({ args, result: ended }) => args.includes(canary) && ended === "0"), [], way);
   }
   assert.equal(started(), "", "no program of the machine was started");
+});
+
+// What a terminal or a reader takes as a command, and what turns text around
+// (the train's rule of 2026-12-16, kit lessons 3.18): CSI, OSC 52, which
+// writes to the clipboard, OSC 0, which sets the title, their 8-bit C1
+// forms, DEL, NEL and U+202E.
+const HOSTILE_TEXT = "\x1b[31m\x1b[2J\x1b]52;c;ZXZpbA==\x07\x1b]0;zqTITLE\x07\x9b31m\x9d0;zqC1\x9c\x7f\x85\u{202e}";
+// Every character that acts on a terminal or hides in text, but the line
+// feed between the lines of a file.
+const RAW_TEXT = /[\x00-\x09\x0b-\x1f\x7f-\x9f\u{61c}\u{200b}-\u{200f}\u{2028}-\u{202e}\u{2060}-\u{2069}\u{feff}]/u;
+const noRaw = (label, text) => {
+  const at = String(text).search(RAW_TEXT);
+  assert.equal(at, -1, `${label} holds ${JSON.stringify(String(text).slice(Math.max(0, at - 20), at + 20))}`);
+};
+
+test("no control character or character that turns text around reaches the terminal, the JSON, FONTS.md, fonts.css or fonts.json raw: CSI, OSC 52 and OSC 0, their 8-bit forms, DEL, NEL and U+202E in a FontFace's and a style sheet's font names, a font file's license text, maker, designer, copyright and license address, a bot check's title and the folder's name each come out escaped", { skip: noBrowser, timeout: 300_000 }, async (t) => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-escape-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const evil = HOSTILE_TEXT;
+  // A text as a CSS string writes it, every one of those characters as its
+  // hex escape, so the page's own bytes are plain.
+  const css = (text) => Array.from(text, (c) => (RAW_TEXT.test(c) || /["\\]/.test(c) ? `\\${c.codePointAt(0).toString(16)} ` : c)).join("");
+  const face = interAs({ names: { 0: `Copyright 2026 ${evil} Face`, 1: `Face ${evil} Sans`, 2: "Regular", 4: `Face ${evil} Sans`, 6: "FaceSans-Regular", 8: `Maker ${evil}`, 9: `Designer ${evil}`, 13: `Licensed to the site only ${evil}`, 14: `https://license.example/${evil}` } });
+  const sheet = interAs({ names: { 1: `Sheet ${evil} Grotesk`, 2: "Regular", 4: `Sheet ${evil} Grotesk`, 6: "SheetGrotesk-Regular", 8: "Sheet Type", 13: `Webfont sold by Sheet Type ${evil}` } });
+  const { server, origin } = await serve({
+    "/": {
+      body: `<!doctype html><html><head><meta charset="utf-8"><title>Fonts ${evil}</title>
+      <style>@font-face { font-family: "${css(`Sheet ${evil} Name`)}"; src: url("/sheet.ttf") format("truetype"); }
+      h1 { font-family: "${css(`Sheet ${evil} Name`)}", sans-serif; }</style></head>
+      <body><h1>Words of the heading</h1><p>The body text of the page, drawn with a face its script made.</p><button>Start</button>
+      <script>
+        const face = new FontFace(${JSON.stringify(`Face ${evil} Name`)}, "url(/face.ttf)");
+        document.fonts.add(face);
+        face.load().then(() => { for (const el of document.querySelectorAll("p, button")) el.style.fontFamily = CSS.escape(face.family) + ", sans-serif"; });
+      </script></body></html>`,
+    },
+    "/face.ttf": { type: "font/ttf", body: face },
+    "/sheet.ttf": { type: "font/ttf", body: sheet },
+    "/check": { body: `<!doctype html><html><head><meta charset="utf-8"><title>Just a moment... ${evil}</title></head><body><h1>Checking your browser</h1></body></html>` },
+  });
+  t.after(() => server.close());
+  // A folder whose own name holds them too.
+  const folder = (name) => path.join(parent, `${name}\x1b]0;zqDIR\x07\x9b\x85\u{202e}`);
+  const kit = folder("kit");
+  const text = await run([`${origin}/`, "--out", kit]);
+  assert.equal(text.status, 0, text.stderr);
+  noRaw("the summary", text.stdout);
+  noRaw("the progress lines", text.stderr);
+  // The names are there, escaped, not left out: the OSC 0 title's words
+  // stand on the lines of the roles drawn with them.
+  assert.match(text.stdout, /^ {2}(Headings|Body) .*zqTITLE/m);
+  assert.match(text.stdout, /zqDIR/);
+  const json = await run([`${origin}/`, "--out", folder("json"), "--json"]);
+  assert.equal(json.status, 0, json.stderr);
+  noRaw("--json", json.stdout);
+  const printed = JSON.parse(json.stdout);
+  for (const file of ["FONTS.md", "fonts.css", "fonts.json"]) noRaw(file, fs.readFileSync(path.join(kit, file), "utf8"));
+  // The JSON keeps every name as the page and the font gave it.
+  const written = JSON.parse(fs.readFileSync(path.join(kit, "fonts.json"), "utf8"));
+  for (const kitJson of [printed, written]) {
+    const names = kitJson.families.flatMap((family) => [family.name, ...(family.cssNames || []), family.license.maker || "", family.license.text || "", family.license.url || ""]);
+    assert.ok(names.some((name) => name.includes(evil)), JSON.stringify(names).slice(0, 400));
+  }
+  const fontsMd = fs.readFileSync(path.join(kit, "FONTS.md"), "utf8");
+  assert.match(fontsMd, /zqTITLE/);
+  // fonts.css names each family as a CSS string with those characters as
+  // hex escapes, as CSS reads them back: the FontFace's name as the page
+  // gave it, and the style sheet's as Chrome gives its CSS, which writes its
+  // C0 and DEL as escapes of its own.
+  const fontsCss = fs.readFileSync(path.join(kit, "fonts.css"), "utf8");
+  for (const escaped of ["\\1b ]52;c;ZXZpbA==\\7 \\1b ]0;zqTITLE\\7 \\9b 31m\\9d 0;zqC1\\9c \\7f \\85 \\202e ", "\\9b 31m\\9d 0;zqC1\\9c "]) assert.ok(fontsCss.includes(escaped), `${escaped}\n${fontsCss.slice(0, 900)}`);
+  // A bot check's title, in its refusal on stderr and in --json.
+  for (const flags of [[], ["--json"]]) {
+    const check = await run([`${origin}/check`, "--out", folder("check"), ...flags]);
+    assert.equal(check.status, 1, check.stderr);
+    // Chrome gives the title with its C0 controls as spaces, and its C1
+    // controls and U+202E as they are, which the line gives as ?.
+    assert.match(check.stderr, /bot check \("Just a moment\.\.\. .*zqTITLE \?31m\?0;zqC1\? \?\?"\)/);
+    noRaw("a bot check's refusal", check.stderr);
+    noRaw("a bot check's JSON", check.stdout);
+  }
+  // A refusal that names the folder.
+  const theirs = folder("theirs");
+  fs.mkdirSync(theirs);
+  fs.writeFileSync(path.join(theirs, "notes.txt"), "mine");
+  const refused = await run([`${origin}/`, "--out", theirs, "--json"]);
+  assert.equal(refused.status, 1, refused.stderr);
+  noRaw("a refusal of the folder", refused.stderr);
+  noRaw("a refusal of the folder in JSON", refused.stdout);
+  assert.match(JSON.parse(refused.stdout).error, /holds no earlier font kit/);
 });
 
 // The guard holds on every system, as it is the page's own browser that

@@ -13,13 +13,13 @@ npx easyfontkit@latest --params-once job.json
 ```
 
 ```
-Saved the fonts of linear.app to easyfontkit-linear.app
+Saved the fonts of linear.app to ./easyfontkit-linear.app
 
   Headings  Inter 510, 590 (open)
   Body      Inter 400 (open)
   Buttons   Inter 510, 400, 590 (open)
   Code      Berkeley Mono 400 (commercial, free match: IBM Plex Mono)
-  Files     3 font files in easyfontkit-linear.app/files
+  Files     3 font files in ./easyfontkit-linear.app/files
 
 Read ./easyfontkit-linear.app/FONTS.md for the licenses and the free matches.
 ```
@@ -50,6 +50,8 @@ easyfontkit-linear.app/
   fonts.json    the same, for scripts
   files/        the font files the page loaded, as the browser received them
 ```
+
+What a page or a font file wrote, as a font's names, its license text and its addresses, and the page's title, reaches no terminal and no reader with a control character or a character that turns text around in it, as a page could have them set the terminal's title, write to its clipboard or hide words: the summary and every message write each such character as `?`, FONTS.md leaves them out and escapes Markdown's own characters, with an address in angle brackets, fonts.css writes them as CSS escapes, which name the same font, and fonts.json and `--json` as JSON's `\u` escapes, which read back the same.
 
 FONTS.md starts with a table:
 
@@ -140,9 +142,9 @@ npx easyfontkit <url> [options]
   --timeout <s>    give up after this many seconds (default: 120)
 ```
 
-The options can come as one JSON object instead, alone on the command line: `--params -` reads it from stdin, `--params-once <file>` from a file it removes once it has taken the parameters, before any other work, and `--params <file>` from a file it keeps, as a job file of your own. Its members are `url`, the address, and each option by its flag's name without the two dashes, a value as text, `timeout` as a number or text, and a switch as true or false, so `{"url": "acme.com", "out": "fonts/acme", "timeout": 240, "no-files": true}` is `acme.com --out fonts/acme --timeout 240 --no-files`; a member no option has, `help`, `version` and a value of another kind are refused with exit code 2, in the words the flag's own refusal uses. stdin is read to its end within 120 s and 64 MiB, and never from a terminal; a file only as a regular file of 64 MiB at most, not a link, owned by the user who runs easyfontkit (on Windows the owner is not checked); and a `--params-once` file that cannot be removed refuses the run. A `--params-once` file whose parameters are refused, as one that is no JSON or names a member no option has, stays as it was, and the refusal says so; once the run has its parameters, a failure later says that the file was removed. Parameters nested more than 8 levels deep are refused before they are read as JSON. A wrong argument of a run made with the parameters is one line on stderr, with exit code 2, and no usage after it.
+The options can come as one JSON object instead, alone on the command line: `--params -` reads it from stdin, `--params-once <file>` from a file it removes once it has taken the parameters, before any other work, and `--params <file>` from a file it keeps, as a job file of your own. Its members are `url`, the address, and each option by its flag's name without the two dashes, a value as text, `timeout` as a number or text, and a switch as true or false, so `{"url": "acme.com", "out": "fonts/acme", "timeout": 240, "no-files": true}` is `acme.com --out fonts/acme --timeout 240 --no-files`. A value out of its option's bounds is refused in the words of its flag's own refusal, and a member no option has as an unknown flag is, `Unknown option: --<name>`; `help`, `version`, a value of another kind and a NUL are refused in words of their own; each with exit code 2. stdin is read to its end within 120 s and 64 MiB, and never from a terminal; a file only as a regular file of 64 MiB at most, not a link, owned by the user who runs easyfontkit (on Windows the owner is not checked); and a `--params-once` file that cannot be removed refuses the run. A `--params-once` file whose parameters are refused, as one that is no JSON or names a member no option has, stays as it was, and the refusal says so; once the run has its parameters, a failure later says that the file was removed. Parameters nested more than 8 levels deep are refused before they are read as JSON. A wrong argument of a run made with the parameters is one line on stderr, with exit code 2, and no usage after it.
 
-Three things changed for the flags in 0.2.0: the address is read up to 8192 bytes and the folder `--out` names up to 4096, as in the parameters, and a longer one is refused; `--out=` with nothing after it is refused, as `--out` with no value after it always was, where it meant the default folder before; and with `--json`, a wrong argument comes on stdout as `{"ok": false, "error": ...}` too, as a run that fails does, where stdout stayed empty. A wrong argument exits with 2, and a run that fails with 1, as an address that is no web address and a folder that cannot take a kit do. The summary names the FONTS.md to read from the folder the run was started in, after `./`, or as its whole path, so no folder's name reads as an option.
+What changed for the flags in 0.2.0: the address is read up to 8192 bytes and the folder `--out` names up to 4096, as in the parameters, and a longer one is refused; `--out=` with nothing after it is refused, as `--out` with no value after it always was, where it meant the default folder before; with `--json`, a wrong argument comes on stdout as `{"ok": false, "error": ...}` too, as a run that fails does, where stdout stayed empty; a message gives each value it repeats on one line, with every character that acts on a terminal as `?`, and an unknown option or an address that is no web address cut after 100 characters; an empty address is refused as "Give a website address, such as acme.com", where the example was a run; the summary names the kit's folder and the FONTS.md to read from the folder the run was started in, after `./`, or as a whole path, so no folder's name reads as an option; and the folder by default is named from the host with a hyphen for each character but a to z, 0 to 9, a dot and a hyphen, so `http://[::1]:8080/` saves in `easyfontkit----1-`, where a bracket in the name read as a pattern in a shell. Every other flag takes what it took. A wrong argument exits with 2, and a run that fails with 1, as an address that is no web address and a folder that cannot take a kit do.
 
 An `http://` address of a site that serves no https is read over http, unless a Chrome policy on the machine turns on Chrome's HTTPS-First mode or a program that `CHROME_PATH` names changes the switches easyfontkit starts Chrome with, which easyfontkit does not check.
 

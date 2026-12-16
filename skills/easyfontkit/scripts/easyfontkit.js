@@ -6,6 +6,7 @@ const os = require("os");
 const path = require("path");
 const version = require("./lib/version");
 const { spellingAt, paramsForm, readParams, removeFile, refusalWords, cut, cutJson } = require("./lib/params");
+const { oneLine, toJson } = require("./lib/text");
 
 const USAGE = `Usage: easyfontkit <url> [options]
        easyfontkit --params - | --params-once <file> | --params <file>
@@ -23,7 +24,9 @@ the new kit is whole. A run that fails or is stopped leaves the folder as
 it was.
 
 Options:
-  --out <dir>      where to save (default: ./easyfontkit-<host>)
+  --out <dir>      where to save (default: ./easyfontkit-<host>, named from
+                   the host with a hyphen for each character but a to z,
+                   0 to 9, a dot and a hyphen)
   --no-files       read the font files but do not save them
   --json           print fonts.json instead of a summary
   --timeout <s>    give up after this many seconds (default: 120)
@@ -153,25 +156,9 @@ function build(r) {
 // The options a command line gives.
 const parse = (argv) => build(readArgv(argv));
 
-// Text for the terminal, on one line: every character that acts on a
-// terminal or hides in text (C0 and C1 controls, a line break among them,
-// the zero width characters, the direction marks, embeddings, overrides and
-// isolates, the line and paragraph separators and Unicode's tags) stands as
-// ?, so a value a message repeats, an address or a folder's name, sets no
-// title and starts no line of its own (kit lessons 3.18).
-const oneLine = (text) => String(text).replace(/[\x00-\x1f\x7f-\x9f\u{61c}\u{200b}-\u{200f}\u{2028}-\u{202e}\u{2060}-\u{2069}\u{feff}\u{e0000}-\u{e007f}]/gu, "?");
-
-// JSON as stdout gets it for a failure: every character that acts on a
-// terminal or hides in text, which JSON.stringify writes as it is past C0,
-// written as a \u escape, as JSON's own rules allow, so the message reads
-// back the same.
-const HIDES = /[\x7f-\x9f\u{61c}\u{200b}-\u{200f}\u{2028}-\u{202e}\u{2060}-\u{2069}\u{feff}\u{e0000}-\u{e007f}]/gu;
-const toJson = (value) => JSON.stringify(value).replace(HIDES, (c) => Array.from({ length: c.length }, (_, i) => `\\u${c.charCodeAt(i).toString(16).padStart(4, "0")}`).join(""));
-
-// The folder as the summary names it for the reader to open: whole when it
-// is, else from the folder the run was started in after ./, so no folder's
-// name reads as an option, as -x/FONTS.md would to cat or head (kit lessons
-// 3.19).
+// The folder as the summary names it: whole when it is, else from the
+// folder the run was started in after ./, so no folder's name reads as an
+// option, as -x/FONTS.md would to cat or head (kit lessons 3.19).
 const fromStart = (dir) => (path.isAbsolute(dir) || /^\.\.?([\\/]|$)/.test(dir) ? dir : `./${dir}`);
 
 const ROLE_LABELS = { heading: "Headings", body: "Body", button: "Buttons", code: "Code" };
@@ -180,11 +167,10 @@ const STATUS = { open: "open", commercial: "commercial", unknown: "license unkno
 // unread: how many of the page's font files easyfontkit did not read, which
 // the notes name. With no file in the kit, the Files line says how many
 // they were, as the page did load them.
-function summary({ dir: given, kit, unread = 0 }) {
-  const dir = oneLine(given);
+function summary({ dir, kit, unread = 0 }) {
   const byKey = new Map(kit.families.map((family) => [family.key, family]));
   const host = new URL(kit.url).hostname.replace(/^www\./, "");
-  const lines = [`Saved the fonts of ${host} to ${dir}`, ""];
+  const lines = [`Saved the fonts of ${host} to ${fromStart(dir)}`, ""];
   for (const [role, info] of Object.entries(kit.roles)) {
     const family = byKey.get(info.key);
     const free = family.license.status === "open" && !family.system ? "" : family.free[0] ? `, free match: ${family.free[0].family}` : "";
@@ -193,10 +179,12 @@ function summary({ dir: given, kit, unread = 0 }) {
   if (!Object.keys(kit.roles).length) lines.push("  No text found in headings, body text, buttons or code");
   const saved = kit.families.flatMap((family) => family.files).filter((file) => file.file);
   const all = kit.families.flatMap((family) => family.files);
-  lines.push(`  Files     ${saved.length ? `${saved.length} font file${saved.length === 1 ? "" : "s"} in ${dir}/files` : all.length ? `${all.length} read, none saved` : unread ? `${unread} not read (see the notes)` : "none loaded"}`);
+  lines.push(`  Files     ${saved.length ? `${saved.length} font file${saved.length === 1 ? "" : "s"} in ${fromStart(dir)}/files` : all.length ? `${all.length} read, none saved` : unread ? `${unread} not read (see the notes)` : "none loaded"}`);
   for (const note of kit.notes) lines.push(`  Note      ${note}`);
   lines.push("", `Read ${fromStart(dir)}/FONTS.md for the licenses and the free matches.`);
-  return lines.join("\n");
+  // Each line on its own line, a page's font names and its notes too, with
+  // every character that acts on a terminal as ? (lib/text.js oneLine).
+  return lines.map(oneLine).join("\n");
 }
 
 // Ctrl-C, Ctrl-\ (Ctrl-Break on Windows), a kill or a closed terminal while
@@ -331,7 +319,7 @@ async function main() {
     // the signals back to their default action as it winds down, and a stop
     // that came in those few milliseconds would end a run whose kit is
     // already in place by that signal instead of with 0.
-    process.stdout.write(options.json ? JSON.stringify(result.kit, null, 2) + "\n" : summary(result) + "\n", () => process.exit(0));
+    process.stdout.write(options.json ? `${toJson(result.kit, 2)}\n` : `${summary(result)}\n`, () => process.exit(0));
   } catch (err) {
     // A stopped run has said so, and ends by its signal.
     if (stopping) return;

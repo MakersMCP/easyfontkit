@@ -32,6 +32,7 @@ const { SOURCE_NAMES } = require("./license");
 const { indexed, styleWords, words } = require("./match");
 const { setTimeLimit, sleep } = require("./time");
 const { cut } = require("./params");
+const { md, mdAddress, mdLine, codeSpan, cssString, toJson } = require("./text");
 const version = require("./version");
 
 // Text in the order of its code units, the same on every machine.
@@ -777,7 +778,10 @@ function saveFiles(families, dir, own = []) {
   }
 }
 
-const quote = (name) => `"${String(name).replace(/["\\]/g, "\\$&")}"`;
+// A family's name as fonts.css writes it: a CSS string whose quote,
+// backslash, control characters and characters that turn text around or do
+// not show are escaped as CSS reads them back (lib/text.js cssString).
+const quote = cssString;
 // Generic families and system keywords stay bare: quoted, they would name a
 // font called "sans-serif".
 const cssName = (name) => (/^(-apple-system|BlinkMacSystemFont|system-ui|ui-[a-z-]+|serif|sans-serif|monospace|cursive|fantasy|emoji|math)$/i.test(name) ? name : quote(name));
@@ -925,44 +929,54 @@ const sentence = (text) => {
   return one ? `${one.charAt(0).toUpperCase()}${one.slice(1)}${/[.!?]["”']?$/.test(one) ? "" : "."}` : "";
 };
 
+// The license of a family as FONTS.md writes it. The file's text, its
+// license page and the reasoning, which can quote a name a file or a page
+// gave, are set in as Markdown on one line (lib/text.js md, mdAddress and
+// mdLine).
 function licenseLine(family) {
   const l = family.license;
   if (family.system) return "None needed from the site: it sends no file and asks for a font already on the visitor's computer.";
-  const head = { open: `Open${l.name ? `, ${l.name}` : ""}.`, commercial: "Commercial.", unknown: "Unknown." }[l.status];
+  const head = { open: `Open${l.name ? `, ${md(l.name)}` : ""}.`, commercial: "Commercial.", unknown: "Unknown." }[l.status];
   // The file's own words say it best; the reasoning is given when they are
   // missing or when the call came from somewhere else.
   const fromText = /^the font file (says|names)/.test(l.basis);
   const parts = [head];
-  if (!fromText || !l.text) parts.push(sentence(l.basis));
-  if (l.text) parts.push(`The file says "${short(l.text, 200)}"${/[.!?]$/.test(short(l.text, 200)) ? "" : "."}`);
-  if (l.url) parts.push(`License page: ${l.url}`);
+  if (!fromText || !l.text) parts.push(mdLine(sentence(l.basis)));
+  if (l.text) parts.push(`The file says "${md(short(l.text, 200))}"${/[.!?]$/.test(short(l.text, 200)) ? "" : "."}`);
+  if (l.url) parts.push(`License page: ${mdAddress(l.url)}`);
   return parts.join(" ");
 }
 
 function writeMarkdown(kit, families, dir) {
   const byKey = new Map(families.map((family) => [family.key, family]));
   const host = new URL(kit.url).hostname.replace(/^www\./, "");
-  const lines = [`# Fonts of ${host}`, "", `Read from ${kit.url} on ${kit.capturedAt.slice(0, 10)} by easyfontkit ${version}.`, ""];
+  // Every text from outside, a page's or a font file's, is set in on one
+  // line with its control characters and the characters that do not show
+  // left out and Markdown's own characters escaped, an address in angle
+  // brackets as the browser writes it (lib/text.js), so no name can add a
+  // heading, a link, a table cell or a line, or reach a terminal that shows
+  // the file as a control (kit lessons 3.18).
+  const lines = [`# Fonts of ${md(host)}`, "", `Read from ${mdAddress(kit.url)} on ${kit.capturedAt.slice(0, 10)} by easyfontkit ${version}.`, ""];
   const roles = Object.entries(kit.roles);
   if (roles.length) {
     lines.push("| Role | Font | Weights | License | Closest free font |", "| --- | --- | --- | --- | --- |");
     for (const [role, info] of roles) {
       const family = byKey.get(info.key);
       const pick = freePick(family);
-      const free = !pick ? "" : pick.own ? "itself" : pick.name;
-      const also = info.also.length ? `, also ${list(info.also)}` : "";
-      lines.push(`| ${ROLE_NAMES[role]} | ${info.family}${info.italic ? " (italic)" : ""}${also} | ${info.weights.join(", ")} | ${STATUS[family.license.status]} | ${free} |`);
+      const free = !pick ? "" : pick.own ? "itself" : md(pick.name);
+      const also = info.also.length ? `, also ${list(info.also.map(md))}` : "";
+      lines.push(`| ${ROLE_NAMES[role]} | ${md(info.family)}${info.italic ? " (italic)" : ""}${also} | ${info.weights.join(", ")} | ${STATUS[family.license.status]} | ${free} |`);
     }
   } else {
     lines.push("No text was found in headings, body text, buttons or code.");
   }
   const section = (family) => {
-    lines.push("", `## ${family.name}`, "");
+    lines.push("", `## ${md(family.name)}`, "");
     if (family.roles.length) lines.push(`- Used for: ${list(family.roles.map((role) => ROLE_WORDS[role]))}`);
     else lines.push("- Loaded by the page, but not drawn in its headings, body text, buttons or code");
     if (family.system) {
-      lines.push(`- CSS: \`${family.stack}\``);
-      if (family.drawnWith) lines.push(`- Drawn here with ${family.drawnWith}; each visitor gets their own system's font`);
+      lines.push(`- CSS: ${codeSpan(family.stack)}`);
+      if (family.drawnWith) lines.push(`- Drawn here with ${md(family.drawnWith)}; each visitor gets their own system's font`);
     } else {
       // A CSS name is the family's name when the two are one text composed:
       // a file's own name is read composed, and the page's CSS may write the
@@ -971,28 +985,28 @@ function writeMarkdown(kit, families, dir) {
       // file wrote the name composed. A family named by a CSS name has that
       // name as the page wrote it, so the family's name is composed here too.
       const one = family.name.normalize("NFC");
-      if (family.cssNames.length && !family.cssNames.every((name) => name.normalize("NFC") === one)) lines.push(`- CSS name: ${family.cssNames.join(", ")}`);
+      if (family.cssNames.length && !family.cssNames.every((name) => name.normalize("NFC") === one)) lines.push(`- CSS name: ${family.cssNames.map(md).join(", ")}`);
       const service = SOURCE_NAMES[family.source];
-      lines.push(`- Served from: ${service && family.host ? `${service} (${family.host})` : family.host || service || "unknown"}`);
-      if (family.license.maker) lines.push(`- Maker: ${family.license.maker}`);
-      if (family.license.designer && family.license.designer !== family.license.maker) lines.push(`- Designer: ${family.license.designer}`);
-      if (family.license.copyright) lines.push(`- Copyright: ${short(family.license.copyright, 160)}`);
+      lines.push(`- Served from: ${service && family.host ? `${service} (${md(family.host)})` : family.host ? md(family.host) : service || "unknown"}`);
+      if (family.license.maker) lines.push(`- Maker: ${md(family.license.maker)}`);
+      if (family.license.designer && family.license.designer !== family.license.maker) lines.push(`- Designer: ${md(family.license.designer)}`);
+      if (family.license.copyright) lines.push(`- Copyright: ${md(short(family.license.copyright, 160))}`);
     }
     lines.push(`- License: ${licenseLine(family)}`);
     if (family.files.length) {
-      const saved = family.files.map((file) => `${file.file || file.url} (${file.variable ? `variable, weights ${file.weight.min} to ${file.weight.max}` : `weight ${file.weight.min}`}${file.italic ? ", italic" : ""}, ${Math.round(file.bytes / 1024)} KB)`);
+      const saved = family.files.map((file) => `${file.file ? md(file.file) : mdAddress(file.url)} (${file.variable ? `variable, weights ${file.weight.min} to ${file.weight.max}` : `weight ${file.weight.min}`}${file.italic ? ", italic" : ""}, ${Math.round(file.bytes / 1024)} KB)`);
       lines.push(`- Files: ${saved.join("; ")}`);
     } else if (family.missing) {
       lines.push("- Files: Chrome drew with it, but its file was not caught");
     } else if (family.notLoaded || family.notUsable) {
       const why = [
-        ...(family.notLoaded ? [`${list(family.notLoaded)} did not load while the page was read`] : []),
-        ...(family.notUsable ? [`${list(family.notUsable)} ${family.notUsable.length === 1 ? "was not a usable font file" : "were not usable font files"}`] : []),
-        ...(family.notRead ? [`${list(family.notRead)} ${family.notRead.length === 1 ? "was" : "were"} not read`] : []),
+        ...(family.notLoaded ? [`${list(family.notLoaded.map(mdAddress))} did not load while the page was read`] : []),
+        ...(family.notUsable ? [`${list(family.notUsable.map(mdAddress))} ${family.notUsable.length === 1 ? "was not a usable font file" : "were not usable font files"}`] : []),
+        ...(family.notRead ? [`${list(family.notRead.map(mdAddress))} ${family.notRead.length === 1 ? "was" : "were"} not read`] : []),
       ];
       lines.push(`- Files: none read, as ${why.join(", and ")}`);
     } else if (family.notRead) {
-      lines.push(`- Files: not read: ${list(family.notRead)}`);
+      lines.push(`- Files: not read: ${list(family.notRead.map(mdAddress))}`);
     }
     if (family.listed && family.license.status === "open") lines.push(`- Also on ${family.listed.from}: ${family.listed.from === "Google Fonts" ? `https://fonts.google.com/specimen/${family.listed.family.replace(/ /g, "+")}` : `https://fontsource.org/fonts/${family.listed.id}`}`);
     if (family.free.length) {
@@ -1031,7 +1045,7 @@ function writeMarkdown(kit, families, dir) {
     "",
     `\`--font-heading\` and the others are the site's own fonts. \`--font-heading-free\` and the other -free variables are the closest free fonts${fromLibraries ? ", loaded from Google Fonts or Fontsource" : ""}.${unloaded.names.length ? ` ${unloadedText({ ...unloaded, names: unloaded.names.map((name) => `\`${name}\``) }, (it) => `fonts.css does not load ${it}`, fromLibraries)}` : ""} A commercial font is licensed by its maker, and the site's license does not carry over to other uses.`,
   );
-  if (kit.notes.length) lines.push("", "## Notes", "", ...kit.notes.map((note) => `- ${note}`));
+  if (kit.notes.length) lines.push("", "## Notes", "", ...kit.notes.map((note) => `- ${mdLine(note)}`));
   fs.writeFileSync(path.join(dir, "FONTS.md"), lines.join("\n") + "\n");
 }
 
@@ -1296,7 +1310,11 @@ async function makeFontKit(rawUrl, { dir, files = true, timeLimit = 120_000, log
   setTimeLimit(timeLimit);
   const url = normalizeUrl(rawUrl);
   const host = new URL(url).hostname.toLowerCase().replace(/^www\./, "");
-  const target = dir || `easyfontkit-${host}`;
+  // The folder by default is named from the host with a hyphen for each
+  // character but a to z, 0 to 9, a dot and a hyphen, as makersmcp names
+  // its own and easybrandkit its default one: the summary prints it, and a
+  // host can hold what a shell acts on, as [::1] a glob does.
+  const target = dir || `easyfontkit-${host.replace(/[^a-z0-9.-]/g, "-")}`;
   // A relative --out, as the default is, names a folder in the one the run
   // was started in. When that folder was removed before the run started,
   // as from another shell, the run stops before anything else and says to
@@ -1385,7 +1403,10 @@ async function makeFontKit(rawUrl, { dir, files = true, timeLimit = 120_000, log
         families: built.families.map(publicFamily),
         notes,
       };
-      fs.writeFileSync(path.join(part, "fonts.json"), JSON.stringify(kit, null, 2) + "\n");
+      // Each character that acts on a terminal or hides in text as a \u
+      // escape, as on stdout (lib/text.js toJson): the file reads back the
+      // same.
+      fs.writeFileSync(path.join(part, "fonts.json"), `${toJson(kit, 2)}\n`);
       writeMarkdown(kit, kit.families, part);
       writeCss(kit, kit.families, part);
     });

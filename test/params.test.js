@@ -948,6 +948,26 @@ test("a refusal before any work arrives whole on stdout as JSON before the proce
   assert.equal(first(stderr), "easyfontkit: --timeout takes 30 to 600 seconds");
 });
 
+test("the folder a run saves in by default is named from the host with a hyphen for each character but a to z, 0 to 9, a dot and a hyphen, so no shell acts on its name", () => {
+  // A file where the folder would go stops the run there, before any
+  // browser, and the refusal names the folder.
+  const cwd = fs.mkdtempSync(path.join(dir, "named-"));
+  for (const [url, folder] of [
+    ["http://x$(id).localhost:9/", "easyfontkit-x--id-.localhost"],
+    ["http://www.a_b.localhost:9/", "easyfontkit-a-b.localhost"],
+    ["http://[::1]:9/", "easyfontkit----1-"],
+    ["http://127.0.0.1:9/", "easyfontkit-127.0.0.1"],
+    ["https://Acme.Example/", "easyfontkit-acme.example"],
+  ]) {
+    fs.writeFileSync(path.join(cwd, folder), "mine");
+    const r = kit([url], { cwd });
+    assert.equal(r.status, 1, `${url}: ${r.stderr}`);
+    assert.equal(r.stderr, `easyfontkit: ${folder} is not a folder. Pick another folder with --out.\n`, url);
+  }
+  const { USAGE } = require(CLI);
+  assert.match(USAGE.replace(/\s+/g, " "), /named from the host with a hyphen for each character but a to z, 0 to 9, a dot and a hyphen/);
+});
+
 // A stand-in for lib/kit.js, loaded before the CLI as `name`, whose
 // makeFontKit gives back an empty kit of acme.example in the folder `given`,
 // as a run that made it there would.
@@ -958,7 +978,7 @@ function madeIn(name, given) {
   return stub;
 }
 
-test("the summary names the FONTS.md to read from the folder the run was started in, after ./, or as its whole path, so no folder's name reads as an option, and names the folder on one line, whatever its name holds", () => {
+test("the summary names the folder and the FONTS.md to read from the folder the run was started in, after ./, or as a whole path, so no folder's name reads as an option, each on one line, whatever the name holds", () => {
   let n = 0;
   for (const [given, shown, read] of [
     ["easyfontkit-acme.example", "easyfontkit-acme.example", "./easyfontkit-acme.example/FONTS.md"],
@@ -974,7 +994,7 @@ test("the summary names the FONTS.md to read from the folder the run was started
     const r = spawnSync(process.execPath, ["-r", madeIn(`made-${++n}`, given), CLI, "acme.example"], { cwd: dir, encoding: "utf8", env: ENV, timeout: 120000 });
     assert.equal(r.status, 0, r.stderr);
     const lines = r.stdout.trimEnd().split("\n");
-    assert.equal(lines[0], `Saved the fonts of acme.example to ${shown}`);
+    assert.equal(lines[0], `Saved the fonts of acme.example to ${read.replace(/\/FONTS\.md$/, "")}`);
     assert.equal(lines[lines.length - 1], `Read ${read} for the licenses and the free matches.`);
     assert.equal(lines.filter((line) => line.startsWith("Read ")).length, 1, r.stdout);
     assert.doesNotMatch(r.stdout, RAW);
