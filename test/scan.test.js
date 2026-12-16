@@ -1374,7 +1374,7 @@ const walkPage = ({ content = 900, scrollY: start = 0, scrolls = true, takes = (
 // 155 a block of code as wide as the body or a frame as wide as the window
 // across the window's middle stopped it, so a code block a script adds
 // further down was never drawn and its font was missing from the kit, with
-// no note (the kit tests' /mid-pre and /frame). A page asked for with a
+// no note (kit-walk.test.js's /mid-pre and /frame). A page asked for with a
 // fragment opens at the element the fragment names, and 0.1.6 went down from
 // there: on Chrome 155 a page whose fragment named its foot gave a kit
 // without the font of the code block a script adds 3,000 pixels down
@@ -1435,7 +1435,7 @@ test("the window is walked from its top by the wheel at its middle, a step the w
 // nothing below it, so 0.1.6, which walked the window alone, sent it no
 // step: on Chrome 155 a code block a script adds further down such an
 // element was never drawn, and its font was missing from the kit, with no
-// note (the kit tests' /shell-frame and /shell-map).
+// note (kit-walk.test.js's /shell-frame and /shell-map).
 test("the large elements that scroll are walked after the window, each from its top to its end by its scrollTop, four fifths of its box a step, or of the window where the box is higher, the steps counted with the window's toward the 40, and the walk gives the figures and the name of the element it ended in, its reason where one stops moving with page below its box, and takes each back to its top, then sends the wheel up at the window's left edge, which waits for the page to draw", async () => {
   const { walk } = require("../skills/easyfontkit/scripts/lib/scan");
   const { setTimeLimit } = require("../skills/easyfontkit/scripts/lib/time");

@@ -56,7 +56,7 @@ test("publish.yml publishes only once every test job has passed, and only a tag 
   assert.match(text, /\n {2}publish:\n {4}needs: test\n/);
   assert.match(text, /test "\$\{GITHUB_REF_NAME#v\}" = "\$version"/);
   // Each manifest a store or a plugin list reads the version from, held to
-  // package.json's by the versions test in kit.test.js.
+  // package.json's by the versions test in kit-fonts.test.js.
   const loop = /\n {10}for file in ([^;\n]+); do\n/.exec(text);
   assert.ok(loop, "publish.yml checks the manifests against the tag");
   assert.deepEqual(loop[1].split(" ").sort(), [".claude-plugin/marketplace.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json", "gemini-extension.json", "plugin.json"]);

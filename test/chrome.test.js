@@ -407,10 +407,10 @@ for fd in 3 4; do if { : >&$fd; } 2>/dev/null; then echo "open $fd" >> ${shText(
 // Chrome 156 and 157 turn their HTTPS-First mode on by themselves and then
 // show its warning in place of a site that serves plain http only, so a
 // run there stopped with "led to https://..., which could not be opened
-// (net::ERR_BLOCKED_BY_CLIENT)" (see kit.test.js). The browser is started
-// with that turn-on left off, as Chrome 155 has it, with no Media Router,
-// which looks for screens to cast to on every network of the machine, and
-// with no names of WebRTC's for the machine's own addresses, for which it
+// (net::ERR_BLOCKED_BY_CLIENT)" (see kit-fonts.test.js). The browser is
+// started with that turn-on left off, as Chrome 155 has it, with no Media
+// Router, which looks for screens to cast to on every network of the machine,
+// and with no names of WebRTC's for the machine's own addresses, for which it
 // joined mDNS's group on every network. The other ten are Chrome's own:
 // Chrome 158 makes its certificate verifier anew whenever a time from the
 // network reaches it, and closes its connections with each new one, so a
