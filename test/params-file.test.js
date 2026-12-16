@@ -35,6 +35,14 @@ const ENV = { ...process.env, CHROME_PATH: path.join(dir, "no-chrome") };
 const HOW = 'give the parameters as one JSON object, like {"url": "acme.com", "out": "fonts/acme"}';
 // The summary of the kit made.js makes, from the folder the run started in.
 const MADE_SAID = /^Saved the fonts of acme\.example to \.\/easyfontkit-acme\.example\n/;
+// The most of its own thread's CPU time a run refusing 60 MB of parameters
+// may take, and the pass alone over them in this process: judged by the
+// thread's own time, never the clock, and with room for a runner of two
+// slower cores (kit lesson 8.17), as the runs take 0.4 s to 0.9 s and the
+// pass 0.11 s to 0.16 s on the machine these tests were written on, where
+// JSON.parse and the checks after it took 13 s to 27 s.
+const RUN_CPU_MS = 5000;
+const PASS_CPU_MS = 2000;
 
 const first = (text) => String(text).split("\n")[0];
 const write = (name, value) => {
@@ -416,7 +424,7 @@ test("on an NTFS disk by ntfs-3g, which keeps a removed open file under a hidden
   }
 });
 
-test("the rules a file of parameters keeps, a regular file of this user's of 64 MiB at most, hold for the file opened, not only the name looked at: a file of another user put at the name between the look and the open, which ext4 gives the inode number of the one removed, is refused and left, in a user namespace where root inside may give a file to another user", { skip: (process.platform !== "linux" || spawnSync("unshare", ["--user", "--map-auto", "--map-root-user", "true"]).status !== 0) && "no user namespace with other users mapped here" }, (t) => {
+test("the rules a file of parameters keeps, a regular file of this user's of 64 MiB at most, hold for the file opened, not only the name looked at: a file of another user that any user may read, put at the name between the look and the open, which ext4 gives the inode number of the one removed, is refused and left, in a user namespace where root inside may give a file to another user, where the system can make one", { skip: (process.platform !== "linux" || spawnSync("unshare", ["--user", "--map-auto", "--map-root-user", "true"]).status !== 0) && "no user namespace with other users mapped here" }, (t) => {
   const folder = path.join(dir, "other-user");
   fs.mkdirSync(folder);
   const job = path.join(folder, "job.json");
@@ -443,6 +451,9 @@ fs.openSync = function (name, ...rest) {
       fs.renameSync(name, name + "." + i);
     }
     fs.chownSync(name, 1, 1);
+    // Readable by every user, as a umask could have left it to its owner
+    // alone: the run then opens it and finds whose it is.
+    fs.chmodSync(name, 0o644);
   }
   return open.call(this, name, ...rest);
 };
@@ -641,7 +652,7 @@ test("params.js says at its top what a kit gives it, (a) to (h), so another kit 
   assert.doesNotMatch(main, /\b(readParams|fileFate|refusalWords)\b|err\.(form|once)\b/);
 });
 
-test("a text nested more than 8 levels deep is refused before JSON.parse meets it, by one pass that skips each string with its escapes: 60 MB of brackets is refused in well under a second of the thread's time within a heap of 256 MB, where JSON.parse took 15 s and 3.2 GB, after 1024 characters of white space too, and as much inside a string passes that pass", () => {
+test("a text nested more than 8 levels deep is refused before JSON.parse meets it, by one pass that skips each string with its escapes: 60 MB of brackets is refused within a few seconds of the thread's own time and a heap of 256 MB, where JSON.parse took 15 s and 3.2 GB, after 1024 characters of white space too, and as much inside a string passes that pass", () => {
   const { outOfBounds, DEEPEST } = require(PARAMS_JS);
   assert.equal(DEEPEST, 8);
   for (const [text, deep] of [
@@ -683,12 +694,12 @@ test("a text nested more than 8 levels deep is refused before JSON.parse meets i
     assert.equal(r.status, 2, `${said}\n${r.stderr.slice(0, 600)}`);
     assert.equal(first(r.stderr), `easyfontkit: ${said}`);
     const { ms, rss } = JSON.parse(fs.readFileSync(log, "utf8"));
-    assert.ok(ms < 1000, `${said}: ${ms} ms`);
+    assert.ok(ms < RUN_CPU_MS, `${said}: ${ms} ms`);
     assert.ok(rss < 512 * 1048576, `${said}: ${rss} bytes`);
   }
 });
 
-test("an object of more than 64 members is refused before JSON.parse meets it, by the same pass, which counts the colons on its first level: 5.2 million members in 60 MB are refused in well under a second of the thread's time within a heap of 256 MB, and an object of 64 members is still read", () => {
+test("an object of more than 64 members is refused before JSON.parse meets it, by the same pass, which counts the colons on its first level: 5.2 million members in 60 MB are refused within a few seconds of the thread's own time and a heap of 256 MB, and an object of 64 members is still read", () => {
   const { outOfBounds, MEMBERS } = require(PARAMS_JS);
   assert.equal(MEMBERS, 64);
   const object = (n) => `{${Array.from({ length: n }, (_, i) => `"m${i}": {"a": 1, "b": [1, 2], "c": "x:y"}`).join(", ")}}`;
@@ -711,7 +722,7 @@ test("an object of more than 64 members is refused before JSON.parse meets it, b
     assert.equal(r.status, 2, r.stderr.slice(0, 600));
     assert.equal(first(r.stderr), `easyfontkit: --params ${asNamed(file)} holds more than 64 members, more than any parameters have`);
     const { ms, rss } = JSON.parse(fs.readFileSync(log, "utf8"));
-    assert.ok(ms < 1000, `${ms} ms`);
+    assert.ok(ms < RUN_CPU_MS, `${ms} ms`);
     assert.ok(rss < 512 * 1048576, `${rss} bytes`);
   } finally {
     fs.rmSync(file, { force: true });
@@ -727,7 +738,7 @@ test("an object of more than 64 members is refused before JSON.parse meets it, b
   assert.equal(over.stderr, "easyfontkit: What --params - read on stdin holds more than 64 members, more than any parameters have\n");
 });
 
-test("anything but an object at the top of the parameters is refused at once, and the whole text holds at most 65,536 values, before JSON.parse: the verify's five shapes of 60 MB, a list of 20 million empty objects, an object holding 5.2 million members, one holding such a list, a list of 30 million numbers and an object holding one, and a string of 30 million escaped quotes, are each refused in words within a second of the thread's time and a heap of 256 MB, where they took up to 22 s and 1.9 GB", () => {
+test("anything but an object at the top of the parameters is refused at once, and the whole text holds at most 65,536 values, before JSON.parse: the verify's five shapes of 60 MB, a list of 20 million empty objects, an object holding 5.2 million members, one holding such a list, a list of 30 million numbers and an object holding one, and a string of 30 million escaped quotes, are each refused in words within a few seconds of the thread's own time and a heap of 256 MB, where they took up to 22 s and 1.9 GB", () => {
   const { outOfBounds, VALUES } = require(PARAMS_JS);
   assert.equal(VALUES, 65536);
   // The values JSON.parse makes: 65,536 are taken, one more is not.
@@ -756,17 +767,16 @@ test("anything but an object at the top of the parameters is refused at once, an
     assert.equal(r.status, 2, `${name}\n${r.stderr.slice(0, 600)}`);
     assert.equal(r.stderr, `easyfontkit: ${stdin} ${words}\n`, name);
     const { ms, rss } = JSON.parse(fs.readFileSync(log, "utf8"));
-    assert.ok(ms < 1000, `${name}: ${ms} ms`);
+    assert.ok(ms < RUN_CPU_MS, `${name}: ${ms} ms`);
     assert.ok(rss < 512 * 1048576, `${name}: ${rss} bytes`);
   }
-  // The pass itself over 30 million escaped quotes, in this process:
-  // within 270 ms of the thread's time, where going from quote to quote by
-  // indexOf took 0.4 s to 0.55 s.
+  // The pass itself over 30 million escaped quotes, in this process,
+  // within PASS_CPU_MS of the thread's own time.
   const quotes = `{"url": "${'\\"'.repeat(30e6)}"}`;
   const before = process.threadCpuUsage();
   assert.equal(outOfBounds(quotes), null);
   const spent = process.threadCpuUsage(before);
-  assert.ok((spent.user + spent.system) / 1000 < 270, `the pass: ${(spent.user + spent.system) / 1000} ms`);
+  assert.ok((spent.user + spent.system) / 1000 < PASS_CPU_MS, `the pass: ${(spent.user + spent.system) / 1000} ms`);
   // 30 million escaped quotes in a string: passed over within the bound,
   // and the value then refused as the address it cannot be.
   fs.rmSync(log, { force: true });
@@ -774,7 +784,7 @@ test("anything but an object at the top of the parameters is refused at once, an
   assert.equal(r.status, 2, r.stderr.slice(0, 600));
   assert.equal(first(r.stderr), `easyfontkit: The website's address is 30000000 bytes, longer than the 8192 bytes easyfontkit takes: ${'"'.repeat(100)}...`);
   const { ms, rss } = JSON.parse(fs.readFileSync(log, "utf8"));
-  assert.ok(ms < 1000, `escaped quotes: ${ms} ms`);
+  assert.ok(ms < RUN_CPU_MS, `escaped quotes: ${ms} ms`);
   assert.ok(rss < 512 * 1048576, `escaped quotes: ${rss} bytes`);
 });
 
