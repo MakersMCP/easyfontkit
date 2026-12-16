@@ -972,7 +972,7 @@ test("the folder a run saves in by default is named from the host with a hyphen 
 // makeFontKit gives back an empty kit of acme.example in the folder `given`,
 // as a run that made it there would.
 function madeIn(name, given) {
-  const kit = { version: 1, url: "https://acme.example/", roles: {}, families: [], notes: [] };
+  const kit = { version: 1, url: "https://acme.example/", roles: {}, families: [{ key: "acme", name: "Acme Sans", system: false, license: { status: "open" }, free: [], files: [{ file: "files/acme-sans-400.woff2" }] }], notes: [] };
   const stub = path.join(dir, `${name}.js`);
   fs.writeFileSync(stub, `require.cache[${JSON.stringify(KIT_LIB)}] = { id: ${JSON.stringify(KIT_LIB)}, filename: ${JSON.stringify(KIT_LIB)}, loaded: true, children: [], exports: { normalizeUrl: (url) => url, stopRuns: () => [], makeFontKit: async () => ({ dir: ${JSON.stringify(given)}, kit: ${JSON.stringify(kit)}, unread: 0 }) } };\n`);
   return stub;
@@ -995,6 +995,7 @@ test("the summary names the folder and the FONTS.md to read from the folder the 
     assert.equal(r.status, 0, r.stderr);
     const lines = r.stdout.trimEnd().split("\n");
     assert.equal(lines[0], `Saved the fonts of acme.example to ${read.replace(/\/FONTS\.md$/, "")}`);
+    assert.ok(lines.includes(`  Files     1 font file in ${read.replace(/\/FONTS\.md$/, "")}/files`), r.stdout);
     assert.equal(lines[lines.length - 1], `Read ${read} for the licenses and the free matches.`);
     assert.equal(lines.filter((line) => line.startsWith("Read ")).length, 1, r.stdout);
     assert.doesNotMatch(r.stdout, RAW);
