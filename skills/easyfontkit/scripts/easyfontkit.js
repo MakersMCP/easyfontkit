@@ -1,11 +1,10 @@
 #!/usr/bin/env node
 "use strict";
 
-const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const version = require("./lib/version");
-const { spellingAt, paramsForm, readParams, removeFile, refusalWords, cut, cutJson } = require("./lib/params");
+const { spellingAt, paramsForm, takeParams, removedWords, writeAll, endInTime, cut, cutJson } = require("./lib/params");
 const { oneLine, toJson } = require("./lib/text");
 
 const USAGE = `Usage: easyfontkit <url> [options]
@@ -35,8 +34,8 @@ Options:
 
 The options can come as one JSON object instead, alone on the command
 line: --params - reads it from stdin, --params-once <file> from a file it
-removes once it has taken the parameters, before any other work, and
---params <file> from a file it keeps.
+removes once it takes the parameters, before any other work, leaving a
+file it refuses as it was, and --params <file> from a file it keeps.
 Its members are url, the address, and each option by its flag's name
 without the two dashes, a switch as true or false, so {"url": "acme.com",
 "out": "fonts/acme", "timeout": 240, "no-files": true} is acme.com --out
@@ -192,30 +191,27 @@ function summary({ dir, kit, unread = 0 }) {
 // signal, before the run has written anything, so the kit's folder is left
 // as it was. A run whose page has crashed says that instead, as it failed
 // for it: where a job is held to a memory limit, the system can stop the
-// whole job right after it ends the page. Once the kit is in place, the run
-// has ended well, and a stop that comes then ends the process with 0, as it
-// would have ended. The listeners stay until the process ends, so a second
+// whole job right after it ends the page. Once the run has ended, with its
+// kit in place or its failure said, a stop that comes then ends the process
+// with the run's own exit code, 0 or 1, as it would have ended: a run whose
+// page crashed says so at once and closes its browser after, which takes a
+// few seconds, and main ends by its exit code once that is done (lib/kit.js
+// makeFontKit()). The listeners stay until the process ends, so a second
 // copy of the signal, as npm and makersmcp's supervisor pass one on,
 // changes nothing. An error that ends the process kills the browser too.
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP", ...(process.platform === "win32" ? ["SIGBREAK"] : ["SIGQUIT"])];
 let stopping = false;
 
-// Written at once, all of it: a pipe can be asynchronous, and the process
-// ends right after. A pipe that is full for now, which Node holds without
-// waiting (EAGAIN), is written again after a moment until the whole text is
-// in it. One that nobody reads any more, as when the program that started
-// the run has gone, or a terminal that has closed, fails the write, and the
-// stop goes on all the same.
+// Written whole at once, as a signal ends the process next: a pipe a reader
+// reads slowly refuses a write when it is full, and writeAll writes on
+// until all of it went, giving up once the reader takes nothing for 10 s
+// (lib/params.js). An error but EAGAIN, as when nobody reads any more, ends
+// the writing.
 function say(fd, text) {
-  const bytes = Buffer.from(text);
-  for (let at = 0; at < bytes.length; ) {
-    try {
-      at += fs.writeSync(fd, bytes, at, bytes.length - at);
-    } catch (err) {
-      // Nobody is reading.
-      if (err.code !== "EAGAIN") return;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-    }
+  try {
+    writeAll(fd, text);
+  } catch {
+    // Nobody is reading.
   }
 }
 
@@ -225,7 +221,7 @@ function stopOnSignals(stopRuns) {
       if (stopping) return;
       stopping = true;
       const stopped = stopRuns();
-      if (!stopped.length) return void process.stdout.write("", () => process.exit(0));
+      if (!stopped.length) return void process.stdout.write("", () => process.exit(process.exitCode || 0));
       for (const run of stopped) say(2, `easyfontkit: ${oneLine(run.crashed || `stopped by ${signal}, so no kit was made.${run.earlier ? ` The earlier kit in ${run.dir} is as it was.` : ""}`)}\n`);
       for (const name of SIGNALS) process.removeAllListeners(name);
       const code = 128 + os.constants.signals[signal];
@@ -243,70 +239,71 @@ function stopOnSignals(stopRuns) {
 }
 
 async function main() {
+  // First, before any write: when a write to stdout or stderr fails, as
+  // when whatever reads it went away (EPIPE: a pipe into head or true), a
+  // terminal was closed (EIO) or the disk is full (ENOSPC, /dev/full), the
+  // run goes on quietly to its end and ends with its own exit code, where
+  // Node's trace of an unhandled error ended it half way. Touching both
+  // streams also makes a pipe's descriptor not wait, as writeAll() needs to
+  // give up on a reader that never reads (lib/params.js).
+  for (const stream of [process.stdout, process.stderr]) stream.on("error", () => {});
   const argv = process.argv.slice(2);
   let options;
-  // stdout that nobody reads any more fails a write, and the run ends as it
-  // would have all the same.
-  process.stdout.on("error", () => {});
+  let form = null;
   // Asked for JSON by --json before any --, or by json in the parameters.
   let json = (argv.includes("--") ? argv.slice(0, argv.indexOf("--")) : argv).includes("--json");
   // A run made with one of the parameters' spellings, which a program or an
   // assistant writes: its refusals come without the usage of the flags.
   const params = spellingAt(argv, VALUED) >= 0;
-  // What readParams gave of a --params-once file: it goes once the options
-  // are built from it and its address is one, before the folder is looked at
-  // or any program starts, and stays as it was when either is refused.
-  let once = null;
-  // A refusal before any work, with the kit's exit code for it. A refusal of
-  // a --params-once run says that its file was left as it was
-  // (lib/params.js refusalWords). Asked for JSON, a caller reading stdout
-  // gets it as for any other failure. The usage of the flags follows a
-  // wrong argument on stderr after a run made with flags, for the person who
-  // typed them. The process ends once both are written, not before: an exit
-  // there would cut what a pipe has not taken yet.
-  const refuse = (err, code, usage) => {
-    if (once && !err.once && !err.told) err.once = once.file;
-    const message = refusalWords(err);
-    if (json) process.stdout.write(`${toJson({ ok: false, error: message })}\n`);
-    process.stderr.write(usage && !params ? `easyfontkit: ${oneLine(message)}\n\n${USAGE}\n` : `easyfontkit: ${oneLine(message)}\n`);
-    process.exitCode = code;
+  const { makeFontKit, normalizeUrl, stopRuns } = require("./lib/kit");
+  // The address's form, a check that opens nothing and the last of the
+  // values' checks, refused with exit 1 as the run has always refused it.
+  const address = (url) => {
+    try {
+      normalizeUrl(url);
+    } catch (err) {
+      err.exitCode = 1;
+      throw err;
+    }
   };
   try {
-    // The parameters as one JSON object, read before any other work.
-    const form = paramsForm(argv, VALUED);
+    form = paramsForm(argv, VALUED);
     if (form) {
-      const read = await readParams(form);
-      once = read.once;
-      json = read.object.json === true;
-      options = build(readObject(read.object));
-    } else options = parse(argv);
+      // The parameters as one JSON object, read and taken before any other
+      // work, the address's form among them: a --params-once file goes once
+      // they are taken, before the folder is looked at and before any
+      // program starts, and stays where the kit refuses them, as the
+      // refusal says (lib/params.js takeParams()).
+      options = await takeParams(form, (object) => {
+        json = object.json === true;
+        const taken = build(readObject(object));
+        address(taken.url);
+        return taken;
+      });
+    } else {
+      options = parse(argv);
+      if (!options.help && !options.version) address(options.url);
+    }
   } catch (err) {
-    return void refuse(err, 2, true);
+    // Asked for JSON, a caller reading stdout gets a wrong argument as JSON
+    // too, as it gets any other failure. The usage of the flags follows a
+    // wrong argument on stderr after a run made with flags, for the person
+    // who typed them, and not after one made with the parameters or after
+    // an address that is none, which ends with 1, as the run's own
+    // refusals do. The process ends once both are written, as a reader that
+    // reads slowly gets all of a refusal (an exit here cut stdout at 64 KiB).
+    if (json) process.stdout.write(`${toJson({ ok: false, error: err.message })}\n`);
+    const code = err.exitCode === 1 ? 1 : 2;
+    process.stderr.write(params || code === 1 ? `easyfontkit: ${oneLine(err.message)}\n` : `easyfontkit: ${oneLine(err.message)}\n\n${USAGE}\n`);
+    process.exitCode = code;
+    return;
   }
   if (options.help) return void process.stdout.write(`${USAGE}\n`);
   if (options.version) return void process.stdout.write(`${version}\n`);
-  const { makeFontKit, normalizeUrl, stopRuns } = require("./lib/kit");
-  // The address's form, which the run checks with exit 1 and a check that
-  // opens nothing, is held before the --params-once file goes, as every
-  // other value's is: an address that is none leaves the file as it was.
-  try {
-    normalizeUrl(options.url);
-  } catch (err) {
-    return void refuse(err, 1, false);
-  }
-  // Every value taken, the --params-once file goes, before the folder is
-  // looked at or any program starts.
-  if (once) {
-    try {
-      removeFile(once);
-    } catch (err) {
-      return void refuse(err, 2, false);
-    }
-  }
-  // A progress line nobody reads any more, as when the reader stops after
-  // the first line, does not stop the run: what came of it is in its exit
-  // status and on stdout.
-  process.stderr.on("error", () => {});
+  // The kit's own listeners for a signal come once takeParams() has
+  // resolved: it holds SIGINT, SIGTERM and SIGHUP across the removal of a
+  // --params-once file and sends the first that came again once that is
+  // over, which a listener there before would hear twice.
   stopOnSignals(stopRuns);
   try {
     const result = await makeFontKit(options.url, {
@@ -318,23 +315,27 @@ async function main() {
     // Ended here once the kit is printed: left to end by itself, Node puts
     // the signals back to their default action as it winds down, and a stop
     // that came in those few milliseconds would end a run whose kit is
-    // already in place by that signal instead of with 0.
+    // already in place by that signal instead of with 0. The write's
+    // callback comes once a pipe has taken all of it.
     process.stdout.write(options.json ? `${toJson(result.kit, 2)}\n` : `${summary(result)}\n`, () => process.exit(0));
   } catch (err) {
     // A stopped run has said so, and ends by its signal.
     if (stopping) return;
-    // A --params-once run removed its file before the run began, and says so.
-    const message = once ? `${err.message}${/[.!?]$/.test(err.message) ? "" : "."} ${cut(once.file)} was removed.` : err.message;
-    // Ended once both are written, each write's callback coming when the
-    // pipe has taken all of it, as a kit that failed can leave a timer of its
-    // own behind, and an exit before would cut what a pipe has not taken yet.
-    const written = (stream, text) => new Promise((resolve) => stream.write(text, resolve));
-    Promise.all([options.json ? written(process.stdout, `${toJson({ ok: false, error: message })}\n`) : null, written(process.stderr, `easyfontkit: ${oneLine(message)}\n`)]).then(() => process.exit(1));
+    // A --params-once file was removed once its parameters were taken, and
+    // the message says so (lib/params.js removedWords()). The process ends
+    // once the words are written, as a reader that reads slowly gets all of
+    // them (an exit here cut stdout at 64 KiB).
+    const message = removedWords(err.message, form);
+    if (options.json) process.stdout.write(`${toJson({ ok: false, error: message })}\n`);
+    process.stderr.write(`easyfontkit: ${oneLine(message)}\n`);
+    process.exitCode = 1;
   }
 }
 
 // Run as a program; required, as makersmcp's tests and the kit's own do,
-// it gives its readers and its check of the options and starts nothing.
-if (require.main === module) main();
+// it gives its readers and its check of the options and starts nothing. The
+// process ends once main's last words are written, or 10 s after a reader
+// that takes none of them last took any (lib/params.js endInTime()).
+if (require.main === module) main().finally(() => endInTime());
 
 module.exports = { readArgv, readObject, build, parse, summary, USAGE, MEMBERS, PATH_MOST, ADDRESS_MOST };

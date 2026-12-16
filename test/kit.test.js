@@ -2921,22 +2921,27 @@ chrome.openPage = async () => {
 `,
     );
     const said = "easyfontkit: The browser's page crashed while http://127.0.0.1:9/ was read, so no kit was made. A page can crash when it runs out of memory, as one that loads very large files on a machine or in a job held to a memory limit, or one whose own scripts use more than the browser gives a page, or when it holds more than the browser can handle.\n";
-    // Stopped by SIGTERM a second after it started.
-    const stopped = (env) =>
+    // Stopped by SIGTERM a second after it started, or, with stop false, left
+    // to end by itself.
+    const stopped = (env, stop = true) =>
       new Promise((resolve) => {
         const child = spawn(process.execPath, ["-r", stub, CLI, "http://127.0.0.1:9/", "--out", path.join(parent, "kit")], { env: { ...process.env, ...env }, stdio: ["ignore", "ignore", "pipe"] });
         let stderr = "";
         child.stderr.on("data", (chunk) => (stderr += chunk));
-        const timer = setTimeout(() => child.kill("SIGTERM"), 1_000);
+        const timer = stop ? setTimeout(() => child.kill("SIGTERM"), 1_000) : null;
         child.on("close", (status, signal) => {
           clearTimeout(timer);
           resolve({ status, signal, stderr });
         });
       });
-    // The crash is said before the browser is closed, and the run ends
-    // with 1 before the stop comes.
+    // The crash is said before the browser is closed, and the run ends with
+    // 1 once its browser is closed, or at a stop that comes while it closes,
+    // which ends the process with the run's own exit code, 1, where it ended
+    // with 0 as a run that had made its kit.
     const first = await stopped({});
     assert.deepEqual(first, { status: 1, signal: null, stderr: said });
+    const alone = await stopped({}, false);
+    assert.deepEqual(alone, { status: 1, signal: null, stderr: said });
     // A stop that comes while the run waits, once the page has crashed.
     const held = await stopped({ HELD: "1" });
     assert.deepEqual(held, { status: null, signal: "SIGTERM", stderr: said });

@@ -1360,8 +1360,9 @@ async function makeFontKit(rawUrl, { dir, files = true, timeLimit = 120_000, log
     } finally {
       if (cdp) cdp.close();
       // A page that crashed is said at once, and its browser is closed
-      // after, which takes a few seconds, in which such a stop can come. A
-      // process that ends first kills it (stopRuns).
+      // after, which takes a few seconds, in which such a stop can come: the
+      // process ends once it is closed, or at the stop, which kills it
+      // (stopRuns) and ends the process with the run's exit code, 1.
       if (crashed) chrome.close().catch(() => {});
       else await chrome.close();
     }
