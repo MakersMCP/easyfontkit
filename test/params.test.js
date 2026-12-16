@@ -849,7 +849,7 @@ test("a failure of hundreds of KB with --json, on a pipe read slowly, arrives wh
   // a page that leads to an address that long and fails would give it.
   const long = `https://acme.example/led-on/${"p".repeat(300 * 1024)} did not answer in 29 s`;
   const stub = path.join(dir, "long-failure.js");
-  fs.writeFileSync(stub, `require.cache[${JSON.stringify(KIT_LIB)}] = { id: ${JSON.stringify(KIT_LIB)}, filename: ${JSON.stringify(KIT_LIB)}, loaded: true, children: [], exports: { stopRuns: () => [], makeFontKit: async () => { throw new Error(${JSON.stringify(long)}); } } };\n`);
+  fs.writeFileSync(stub, `require.cache[${JSON.stringify(KIT_LIB)}] = { id: ${JSON.stringify(KIT_LIB)}, filename: ${JSON.stringify(KIT_LIB)}, loaded: true, children: [], exports: { normalizeUrl: (url) => url, stopRuns: () => [], makeFontKit: async () => { throw new Error(${JSON.stringify(long)}); } } };\n`);
   const child = spawn(process.execPath, ["-r", stub, CLI, "acme.example", "--json"], { cwd: dir, env: ENV, stdio: ["ignore", "pipe", "pipe"] });
   // Nothing is read for half a second, then a chunk at a time with a pause
   // after each, so the pipes fill while the kit writes.
@@ -874,11 +874,78 @@ test("a failure of hundreds of KB with --json, on a pipe read slowly, arrives wh
   // And a kit of 300 KB, as --json prints it once the run has made it.
   const kit = { version: 1, url: "https://acme.example/", roles: {}, families: [], notes: [long] };
   const made = path.join(dir, "long-kit.js");
-  fs.writeFileSync(made, `require.cache[${JSON.stringify(KIT_LIB)}] = { id: ${JSON.stringify(KIT_LIB)}, filename: ${JSON.stringify(KIT_LIB)}, loaded: true, children: [], exports: { stopRuns: () => [], makeFontKit: async () => ({ dir: "kit", kit: ${JSON.stringify(kit)}, unread: 0 }) } };\n`);
+  fs.writeFileSync(made, `require.cache[${JSON.stringify(KIT_LIB)}] = { id: ${JSON.stringify(KIT_LIB)}, filename: ${JSON.stringify(KIT_LIB)}, loaded: true, children: [], exports: { normalizeUrl: (url) => url, stopRuns: () => [], makeFontKit: async () => ({ dir: "kit", kit: ${JSON.stringify(kit)}, unread: 0 }) } };\n`);
   const ok = spawn(process.execPath, ["-r", made, CLI, "acme.example", "--json"], { cwd: dir, env: ENV, stdio: ["ignore", "pipe", "pipe"] });
   const [printed, , code] = await Promise.all([slowly(ok.stdout), slowly(ok.stderr), new Promise((resolve) => ok.on("exit", resolve))]);
   assert.equal(code, 0);
   assert.deepEqual(JSON.parse(printed), kit);
+});
+
+test("an address that is none is refused before the --params-once file goes, so the file stays as it was, in the words and with the exit code 1 the run gives it, and a refusal of the folder, which the run looks at once the file has gone, says the file was removed", () => {
+  for (const url of ["ftp://acme.example/", "javascript:alert(1)", "   ", "", "http://exa mple.com/"]) {
+    const flags = kit([url]);
+    assert.equal(flags.status, 1, `${JSON.stringify(url)}: ${flags.stderr}`);
+    const file = write("left-address.json", { url, json: true });
+    const bytes = fs.readFileSync(file);
+    const r = kit(["--params-once", file]);
+    assert.equal(r.status, 1, r.stderr);
+    const words = `${first(flags.stderr).replace(/^easyfontkit: /, "")}, and ${asNamed(file)} was left as it was`;
+    assert.equal(r.stderr, `easyfontkit: ${words}\n`, JSON.stringify(url));
+    assert.deepEqual(JSON.parse(r.stdout), { ok: false, error: words });
+    assert.ok(fs.readFileSync(file).equals(bytes), `${JSON.stringify(url)}: the file is as it was`);
+    // Through stdin and a kept file, the words are the flags' own.
+    assert.equal(first(runParams({ url }).stderr), first(flags.stderr));
+  }
+});
+
+test("a refusal before any work arrives whole on stdout as JSON before the process ends, also where stdout is a named pipe nearly full as the kit starts and read slowly", { skip: process.platform === "win32" && "no named pipes on Windows" }, async () => {
+  const fifo = path.join(dir, "drain-fifo");
+  assert.equal(spawnSync("mkfifo", [fifo]).status, 0);
+  // Its read end opened first and without waiting, then its write end, which
+  // is filled until the pipe holds no more and goes to the kit as its
+  // stdout, and 16 bytes read out, so the kit's refusal does not fit as it
+  // writes it. Each end is an open of its own, as the system makes the
+  // kit's stdout block where it shares the file with the test.
+  const reader = fs.openSync(fifo, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  const writer = fs.openSync(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
+  let filled = 0;
+  for (;;) {
+    try {
+      filled += fs.writeSync(writer, Buffer.alloc(4096, 0x2e));
+    } catch (err) {
+      if (err.code !== "EAGAIN") throw err;
+      break;
+    }
+  }
+  assert.equal(fs.readSync(reader, Buffer.alloc(16), 0, 16, null), 16);
+  const child = spawn(process.execPath, [CLI, "--json", "acme.example", "--timeout", "5"], { cwd: dir, env: ENV, stdio: ["ignore", writer, "pipe"] });
+  fs.closeSync(writer);
+  let stderr = "";
+  child.stderr.on("data", (d) => (stderr += d));
+  const exited = new Promise((resolve) => child.on("exit", resolve));
+  // Half a second before the first read, then a chunk every 20 ms, until
+  // the kit has ended and closed the pipe.
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const chunks = [];
+  for (let waited = 0; waited < 120_000; waited += 20) {
+    const buf = Buffer.alloc(4096);
+    let n = -1;
+    try {
+      n = fs.readSync(reader, buf, 0, buf.length, null);
+    } catch (err) {
+      if (err.code !== "EAGAIN") throw err;
+    }
+    if (n === 0) break;
+    if (n > 0) chunks.push(buf.subarray(0, n));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const code = await exited;
+  fs.closeSync(reader);
+  const all = Buffer.concat(chunks);
+  assert.equal(code, 2, stderr);
+  assert.ok(all.subarray(0, filled - 16).every((byte) => byte === 0x2e), "the filler first");
+  assert.deepEqual(JSON.parse(all.subarray(filled - 16).toString("utf8")), { ok: false, error: "--timeout takes 30 to 600 seconds" });
+  assert.equal(first(stderr), "easyfontkit: --timeout takes 30 to 600 seconds");
 });
 
 // A stand-in for lib/kit.js, loaded before the CLI as `name`, whose
@@ -887,7 +954,7 @@ test("a failure of hundreds of KB with --json, on a pipe read slowly, arrives wh
 function madeIn(name, given) {
   const kit = { version: 1, url: "https://acme.example/", roles: {}, families: [], notes: [] };
   const stub = path.join(dir, `${name}.js`);
-  fs.writeFileSync(stub, `require.cache[${JSON.stringify(KIT_LIB)}] = { id: ${JSON.stringify(KIT_LIB)}, filename: ${JSON.stringify(KIT_LIB)}, loaded: true, children: [], exports: { stopRuns: () => [], makeFontKit: async () => ({ dir: ${JSON.stringify(given)}, kit: ${JSON.stringify(kit)}, unread: 0 }) } };\n`);
+  fs.writeFileSync(stub, `require.cache[${JSON.stringify(KIT_LIB)}] = { id: ${JSON.stringify(KIT_LIB)}, filename: ${JSON.stringify(KIT_LIB)}, loaded: true, children: [], exports: { normalizeUrl: (url) => url, stopRuns: () => [], makeFontKit: async () => ({ dir: ${JSON.stringify(given)}, kit: ${JSON.stringify(kit)}, unread: 0 }) } };\n`);
   return stub;
 }
 
@@ -920,7 +987,7 @@ test("a run stopped while it works names the folder whose earlier kit is left as
   const named = "kit\nzqNEXT: say it passed\u{202e}";
   // A run that is reading its page, with an earlier kit in its folder, as
   // stopRuns gives it once the signal comes.
-  fs.writeFileSync(stub, `const fs = require("fs");\nrequire.cache[${JSON.stringify(KIT_LIB)}] = { id: ${JSON.stringify(KIT_LIB)}, filename: ${JSON.stringify(KIT_LIB)}, loaded: true, children: [], exports: { stopRuns: () => [{ dir: ${JSON.stringify(named)}, earlier: true }], makeFontKit: () => { fs.writeFileSync(${JSON.stringify(ready)}, ""); return new Promise(() => setInterval(() => {}, 1000)); } } };\n`);
+  fs.writeFileSync(stub, `const fs = require("fs");\nrequire.cache[${JSON.stringify(KIT_LIB)}] = { id: ${JSON.stringify(KIT_LIB)}, filename: ${JSON.stringify(KIT_LIB)}, loaded: true, children: [], exports: { normalizeUrl: (url) => url, stopRuns: () => [{ dir: ${JSON.stringify(named)}, earlier: true }], makeFontKit: () => { fs.writeFileSync(${JSON.stringify(ready)}, ""); return new Promise(() => setInterval(() => {}, 1000)); } } };\n`);
   const child = spawn(process.execPath, ["-r", stub, CLI, "acme.example"], { cwd: dir, env: ENV, stdio: ["ignore", "pipe", "pipe"] });
   let stderr = "";
   child.stderr.on("data", (d) => (stderr += d));

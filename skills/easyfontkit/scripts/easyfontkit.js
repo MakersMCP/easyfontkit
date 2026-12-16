@@ -266,9 +266,23 @@ async function main() {
   // assistant writes: its refusals come without the usage of the flags.
   const params = spellingAt(argv, VALUED) >= 0;
   // What readParams gave of a --params-once file: it goes once the options
-  // are built from it, before the folder is looked at or any program
-  // starts, and stays as it was when they are refused.
+  // are built from it and its address is one, before the folder is looked at
+  // or any program starts, and stays as it was when either is refused.
   let once = null;
+  // A refusal before any work, with the kit's exit code for it. A refusal of
+  // a --params-once run says that its file was left as it was
+  // (lib/params.js refusalWords). Asked for JSON, a caller reading stdout
+  // gets it as for any other failure. The usage of the flags follows a
+  // wrong argument on stderr after a run made with flags, for the person who
+  // typed them. The process ends once both are written, not before: an exit
+  // there would cut what a pipe has not taken yet.
+  const refuse = (err, code, usage) => {
+    if (once && !err.once && !err.told) err.once = once.file;
+    const message = refusalWords(err);
+    if (json) process.stdout.write(`${toJson({ ok: false, error: message })}\n`);
+    process.stderr.write(usage && !params ? `easyfontkit: ${oneLine(message)}\n\n${USAGE}\n` : `easyfontkit: ${oneLine(message)}\n`);
+    process.exitCode = code;
+  };
   try {
     // The parameters as one JSON object, read before any other work.
     const form = paramsForm(argv, VALUED);
@@ -277,27 +291,30 @@ async function main() {
       once = read.once;
       json = read.object.json === true;
       options = build(readObject(read.object));
-      if (once) removeFile(once);
     } else options = parse(argv);
   } catch (err) {
-    // A refusal of a --params-once run says that its file was left as it
-    // was (lib/params.js refusalWords).
-    if (once && !err.once && !err.told) err.once = once.file;
-    const message = refusalWords(err);
-    // Asked for JSON, a caller reading stdout gets it for a wrong argument
-    // too, as for any other failure. The usage of the flags follows on
-    // stderr after a run made with flags, for the person who typed them, and
-    // not after one made with the parameters. The process ends once both
-    // are written, not before: an exit there would cut what a pipe has not
-    // taken yet.
-    if (json) process.stdout.write(`${toJson({ ok: false, error: message })}\n`);
-    process.stderr.write(params ? `easyfontkit: ${oneLine(message)}\n` : `easyfontkit: ${oneLine(message)}\n\n${USAGE}\n`);
-    process.exitCode = 2;
-    return;
+    return void refuse(err, 2, true);
   }
   if (options.help) return void process.stdout.write(`${USAGE}\n`);
   if (options.version) return void process.stdout.write(`${version}\n`);
-  const { makeFontKit, stopRuns } = require("./lib/kit");
+  const { makeFontKit, normalizeUrl, stopRuns } = require("./lib/kit");
+  // The address's form, which the run checks with exit 1 and a check that
+  // opens nothing, is held before the --params-once file goes, as every
+  // other value's is: an address that is none leaves the file as it was.
+  try {
+    normalizeUrl(options.url);
+  } catch (err) {
+    return void refuse(err, 1, false);
+  }
+  // Every value taken, the --params-once file goes, before the folder is
+  // looked at or any program starts.
+  if (once) {
+    try {
+      removeFile(once);
+    } catch (err) {
+      return void refuse(err, 2, false);
+    }
+  }
   // A progress line nobody reads any more, as when the reader stops after
   // the first line, does not stop the run: what came of it is in its exit
   // status and on stdout.
