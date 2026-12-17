@@ -18,7 +18,7 @@ const { shText, socketFolder } = require("./helpers");
 // The stand-in browser that carries its pipe to the stand-in DevTools end.
 const BROWSER = path.join(__dirname, "browser.js");
 
-test("on Linux, Chrome's temp folder is its profile where the socket it makes there fits, and its profile given as \".\", with Chrome started in it, where its own temp folder is too long for the socket, and a CHROME_PATH given from the folder the run was started in is still found; its crash reports go into its profile", { skip: ["darwin", "win32"].includes(process.platform) && "Chrome takes its temp folder from TMPDIR on Linux only" }, async () => {
+test("on Linux, Chrome's temp folder is its profile where the socket it makes there fits, and its profile given as \".\", with Chrome started in it, where its own temp folder is too long for the socket, and a CHROME_PATH that is a path but not a whole one, which the profile Chrome starts in would read, is refused and starts nothing; its crash reports go into its profile", { skip: ["darwin", "win32"].includes(process.platform) && "Chrome takes its temp folder from TMPDIR on Linux only" }, async () => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-temp-"));
   const saved = { TMPDIR: process.env.TMPDIR, CHROME_PATH: process.env.CHROME_PATH };
   // A browser that writes down the temp folder it was given, its profile,
@@ -43,16 +43,13 @@ printf '%s\\n%s\\n%s\\n%s\\n' "$TMPDIR" "$profile" "$(pwd -P)" "$BREAKPAD_DUMP_L
   fs.mkdirSync(path.join(parent, "x".repeat(70)));
   try {
     process.chdir(parent);
-    for (const [tmp, temp, relative] of [
+    for (const [tmp, temp] of [
       ["t", "profile"],
       ["y".repeat(40), "own"],
       ["x".repeat(70), "."],
-      // Given from the folder the run was started in, not from the
-      // profile Chrome is started in.
-      ["x".repeat(70), ".", "./chrome"],
     ]) {
       process.env.TMPDIR = tmp;
-      process.env.CHROME_PATH = relative || path.join(parent, "chrome");
+      process.env.CHROME_PATH = path.join(parent, "chrome");
       fs.rmSync(seen, { force: true });
       await assert.rejects(launch({ width: 800, height: 600 }), /did not start/);
       const [given, profile, started, dumps] = fs.readFileSync(seen, "utf8").split("\n");
@@ -62,6 +59,16 @@ printf '%s\\n%s\\n%s\\n%s\\n' "$TMPDIR" "$profile" "$(pwd -P)" "$BREAKPAD_DUMP_L
       assert.equal(dumps, path.resolve(parent, profile, "Crash Reports"), "the crash reports, in the throwaway profile");
       assert.equal(fs.existsSync(path.resolve(parent, profile)), false, "the profile is removed");
     }
+    // A path that is not whole would be read from the profile Chrome starts
+    // in here: it is refused, and nothing is started. Until 0.2.1 it was
+    // read from the folder the run was started in.
+    process.env.TMPDIR = "x".repeat(70);
+    process.env.CHROME_PATH = "./chrome";
+    fs.rmSync(seen, { force: true });
+    await assert.rejects(launch({ width: 800, height: 600 }), {
+      message: "No Chrome, Chromium, Edge or Brave found: CHROME_PATH is ./chrome, a path that is not whole, which would be read from whatever folder the browser starts in: give its whole path, or a name on your PATH. Point CHROME_PATH at the program of a Chrome, Chromium, Edge or Brave that runs, or unset it and install one.",
+    });
+    assert.equal(fs.existsSync(seen), false, "nothing was started");
   } finally {
     process.chdir(cwd);
     for (const [name, value] of Object.entries(saved)) {

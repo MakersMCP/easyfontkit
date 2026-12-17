@@ -43,7 +43,7 @@ without the two dashes, a switch as true or false, so {"url": "acme.com",
 fonts/acme --timeout 240 --no-files.
 
 Needs Node 22 or newer and Chrome, Chromium, Edge or Brave. Set CHROME_PATH
-to pick the browser, by its path or a name on your PATH.`;
+to pick the browser, by its whole path or a name on your PATH.`;
 
 // Each option by its flag's name without the two dashes, as the parameters
 // of --params name it too (see lib/params.js).
