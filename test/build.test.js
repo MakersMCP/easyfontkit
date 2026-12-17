@@ -19,6 +19,7 @@ const PURE = path.join(__dirname, "fixtures", "pure.js");
 const { readArgv, readObject, build } = require(CLI);
 // The check of the address makeFontKit() makes for the address it opens.
 const { normalizeUrl } = require("../skills/easyfontkit/scripts/lib/kit");
+const { cut } = require("../skills/easyfontkit/scripts/lib/params");
 
 // What build makes of a record: its options, or its refusal's words and the
 // exit code the program gives that refusal, 1 where the error carries 1 and
@@ -87,7 +88,7 @@ test("build refuses an address that is no web address as the run refuses it, in 
   for (const raw of [undefined, null]) assert.throws(() => normalizeUrl(raw), { message: none });
 });
 
-test("the address's form is the last of build's checks, where the run made it until 0.2.1: --help and --version, the timeout's range, --out= with nothing after it, the bounds of the address and the folder and one address are each judged first, in their own words and with exit code 2", () => {
+test("the address's form comes after the other checks of the values, where the run made it until 0.2.1: --help and --version, the timeout's range, --out= with nothing after it, the bounds of the address and the folder and one address are each judged first, in their own words and with exit code 2", () => {
   const ftp = "ftp://acme.example/";
   for (const [read, said] of [
     [() => readArgv([ftp, "--timeout", "5"]), "--timeout takes 30 to 600 seconds"],
@@ -103,6 +104,33 @@ test("the address's form is the last of build's checks, where the run made it un
   for (const argv of [[ftp, "--help"], ["https://:80", "-h"], ["--version", ""], ["-v", "https://%00.com/"]]) {
     const { taken } = judged(() => readArgv(argv));
     assert.ok(taken && (taken.help || taken.version), argv.join(" "));
+  }
+});
+
+test("with no --out, build refuses an address whose host would give the folder by default, easyfontkit- and the host, a name past the 255 bytes a disk takes in one name, in the kit's words and with exit code 1, as the run refused that folder once its parameters were taken, and takes one of 255 bytes, the name counted as the run makes it: an ASCII host, one written with www., which the name leaves out, and hosts of another script, named in their xn-- form; with --out it takes each", () => {
+  const { domainToASCII } = require("node:url");
+  // The folder's name as the run makes it, counted apart from the kit's code.
+  const named = (host) => `easyfontkit-${domainToASCII(host).replace(/^www\./, "").replace(/[^a-z0-9.-]/g, "-")}`;
+  assert.equal(named("\u00e9".repeat(237)), `easyfontkit-xn--9ca${"a".repeat(236)}`);
+  assert.equal(named(`${"b\u00fccher.".repeat(17)}abcde`), `easyfontkit-${"xn--bcher-kva.".repeat(17)}abcde`);
+  for (const [host, size] of [
+    ["a".repeat(243), 255],
+    ["a".repeat(244), 256],
+    [`www.${"b".repeat(243)}`, 255],
+    [`www.${"b".repeat(244)}`, 256],
+    ["\u00e9".repeat(237), 255],
+    ["\u00e9".repeat(238), 256],
+    [`${"b\u00fccher.".repeat(17)}abcde`, 255],
+    [`${"b\u00fccher.".repeat(17)}abcdef`, 256],
+  ]) {
+    assert.equal(Buffer.byteLength(named(host)), size, host);
+    const refused = { refused: `The folder by default, ${cut(named(host))}, would have a name of ${size} bytes, longer than the 255 a disk takes in one name. Pick a folder with --out.`, exitCode: 1 };
+    for (const read of [() => readObject({ url: host }), () => readArgv([host]), () => readObject({ url: `https://${host}/fonts`, json: true })]) {
+      const outcome = judged(read);
+      if (size <= 255) assert.ok(outcome.taken, `${host}: ${JSON.stringify(outcome).slice(0, 300)}`);
+      else assert.deepEqual(outcome, refused, host);
+    }
+    for (const read of [() => readObject({ url: host, out: "fonts" }), () => readArgv([host, "--out", "fonts"])]) assert.ok(judged(read).taken, host);
   }
 });
 
@@ -143,6 +171,9 @@ const CORPUS = [
   { object: { url: "acme.com", timeout: true } },
   { object: { url: "acme.com", out: null } },
   { object: { url: "acme\u0000.com" } },
+  { object: { url: "a".repeat(243) } },
+  { object: { url: "a".repeat(244) } },
+  { object: { url: "a".repeat(244), out: "fonts/a" } },
   { argv: ["acme.com"] },
   { argv: ["acme.com", "--out", "fonts/acme", "--timeout=240", "--no-files", "--json"] },
   { argv: ["--help"] },
@@ -158,6 +189,7 @@ const CORPUS = [
   { argv: ["acme.com", "--timeout", "-60"] },
   { argv: ["acme.com", "--out="] },
   { argv: ["acme.com", "--", "x"] },
+  { argv: ["\u00e9".repeat(238)] },
 ];
 
 test("the main script, loaded in a fresh process as a module and not run, loads only modules that do nothing as they load, adds no listener, handle or timer, sets no exit code and touches no stream, reads no environment variable and calls no function of fs, net, child_process or the other modules that reach outside the process, and build, given the corpus with all of those made to throw, judges each item as it does here and reaches none of them", () => {
@@ -206,7 +238,7 @@ test("build judges an address at its bound of 8192 bytes within 250 ms of the th
   ]) {
     assert.ok(Buffer.byteLength(url) <= BOUND, name);
     const before = process.threadCpuUsage();
-    const outcome = judged(() => readObject({ url }));
+    const outcome = judged(() => readObject({ url, out: "fonts" }));
     const spent = process.threadCpuUsage(before);
     const ms = (spent.user + spent.system) / 1000;
     assert.equal(Boolean(outcome.taken), taken, `${name}: ${JSON.stringify(outcome).slice(0, 200)}`);

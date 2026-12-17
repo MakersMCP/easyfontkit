@@ -5,7 +5,7 @@ const os = require("os");
 const path = require("path");
 const version = require("./lib/version");
 const { spellingAt, paramsForm, takeParams, removedWords, writeAll, endInTime, cut, cutJson } = require("./lib/params");
-const { normalizeUrl } = require("./lib/address");
+const { normalizeUrl, defaultFolder } = require("./lib/address");
 const { oneLine, toJson } = require("./lib/text");
 
 const USAGE = `Usage: easyfontkit <url> [options]
@@ -57,6 +57,13 @@ const SWITCHES = new Map(SWITCH_NAMES.map((name) => [`--${name}`, name]));
 // parameters hold one to 64 MiB.
 const PATH_MOST = 4096;
 const ADDRESS_MOST = 8192;
+// The most a disk takes in one name of a path, 255: bytes on Linux's disks,
+// characters of UTF-16 on NTFS. The folder by default, easyfontkit-<host>,
+// is named in ASCII alone, so both count it alike, and a host of 244
+// characters or more, as a name of the network can have, makes it longer:
+// until 0.2.1 such a run went on once its parameters were taken, a
+// --params-once file removed, and was refused as it looked at the folder.
+const NAME_MOST = 255;
 
 // The two readers of options, the command line's words (readArgv) and the
 // parameters' JSON object (readObject), fill one record: the raw values by
@@ -151,15 +158,24 @@ function build(r) {
   // parameters' object after the parameters, which a reader writes to a file.
   if (r.inputs.length !== 1) throw new Error(`Give one website address, for example: ${r.from === "params" ? '{"url": "acme.com"}' : "easyfontkit acme.com"}`);
   // The address's form, which lib/address.js judges by its text alone,
-  // opening nothing and looking no name up, comes last, where main judged
-  // it until 0.2.1, and is refused with exit 1, as the run has always
-  // refused it. The checks of the world, of the folder and the browser,
-  // come once the parameters are taken (lib/kit.js makeFontKit()).
+  // opening nothing and looking no name up, comes after the other values'
+  // checks, where main judged it until 0.2.1, and is refused with exit 1,
+  // as the run has always refused it. The checks of the world, of the
+  // folder and the browser, come once the parameters are taken (lib/kit.js
+  // makeFontKit()).
+  let address;
   try {
-    normalizeUrl(r.inputs[0]);
+    address = normalizeUrl(r.inputs[0]);
   } catch (err) {
     err.exitCode = 1;
     throw err;
+  }
+  // With no --out, the folder is named from the host as the run names it
+  // (lib/address.js defaultFolder()), and one whose name no disk takes is
+  // refused here, with exit 1, as the run refused it when it looked at it.
+  if (raw.out === undefined) {
+    const name = defaultFolder(address);
+    if (bytes(name) > NAME_MOST) throw Object.assign(new Error(`The folder by default, ${cut(name)}, would have a name of ${bytes(name)} bytes, longer than the ${NAME_MOST} a disk takes in one name. Pick a folder with --out.`), { exitCode: 1 });
   }
   return { ...options, out: raw.out, url: r.inputs[0] };
 }

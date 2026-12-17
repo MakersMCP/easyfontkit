@@ -1,12 +1,13 @@
 "use strict";
 
-// The address a run is given, judged by its text alone: the check opens
-// nothing, looks no name up and reads no file. So build() in easyfontkit.js
-// makes it with the other checks of the values, before any work, and a
-// program that judges a run's parameters with build(), as makersmcp and
-// MakersMCP-Api do before any job, refuses what the run refuses
-// (test/build.test.js). makeFontKit() reads it again for the address it
-// opens (lib/kit.js).
+// The address a run is given, judged by its text alone, and the folder it
+// names by default: neither opens anything, looks a name up or reads a file.
+// So build() in easyfontkit.js judges both with the other checks of the
+// values, before any work, and a program that judges a run's parameters
+// with build(), as makersmcp and MakersMCP-Api do before any job, refuses
+// what the run refuses (test/build.test.js). makeFontKit() reads the address
+// again for the one it opens, and names its folder by defaultFolder()
+// (lib/kit.js).
 
 const { cut } = require("./params");
 
@@ -31,4 +32,16 @@ function normalizeUrl(raw) {
   return url.href;
 }
 
-module.exports = { normalizeUrl };
+// The folder a run saves in when no --out is given, from `url`, an address
+// normalizeUrl gave: easyfontkit- and the host without www., with a hyphen
+// for each character but a to z, 0 to 9, a dot and a hyphen, as makersmcp
+// names its own and easybrandkit its default one: the summary prints it,
+// and a host can hold what a shell acts on, as [::1] a glob does. A host of
+// another script is named in its xn-- form, as the address has it, so the
+// name is ASCII alone.
+function defaultFolder(url) {
+  const host = new URL(url).hostname.toLowerCase().replace(/^www\./, "");
+  return `easyfontkit-${host.replace(/[^a-z0-9.-]/g, "-")}`;
+}
+
+module.exports = { normalizeUrl, defaultFolder };

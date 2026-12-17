@@ -31,7 +31,7 @@ const { buildFamilies, parseStack } = require("./families");
 const { SOURCE_NAMES } = require("./license");
 const { indexed, styleWords, words } = require("./match");
 const { setTimeLimit, sleep } = require("./time");
-const { normalizeUrl } = require("./address");
+const { normalizeUrl, defaultFolder } = require("./address");
 const { md, mdAddress, mdLine, codeSpan, cssString, toJson } = require("./text");
 const version = require("./version");
 
@@ -1290,12 +1290,9 @@ let stopping = false;
 async function makeFontKit(rawUrl, { dir, files = true, timeLimit = 120_000, log = () => {} } = {}) {
   setTimeLimit(timeLimit);
   const url = normalizeUrl(rawUrl);
-  const host = new URL(url).hostname.toLowerCase().replace(/^www\./, "");
-  // The folder by default is named from the host with a hyphen for each
-  // character but a to z, 0 to 9, a dot and a hyphen, as makersmcp names
-  // its own and easybrandkit its default one: the summary prints it, and a
-  // host can hold what a shell acts on, as [::1] a glob does.
-  const target = dir || `easyfontkit-${host.replace(/[^a-z0-9.-]/g, "-")}`;
+  // The folder by default is named from the host (lib/address.js
+  // defaultFolder()), as build() counts its name.
+  const target = dir || defaultFolder(url);
   // A relative --out, as the default is, names a folder in the one the run
   // was started in. When that folder was removed before the run started,
   // as from another shell, the run stops before anything else and says to
