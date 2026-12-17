@@ -12,7 +12,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { spawnSync } = require("child_process");
-const { findProgram, programPath, placesOf, folders, namesOf, isBare, forgetPrograms } = require("../skills/easyfontkit/scripts/lib/program");
+const { findProgram, programPath, placesOf, folders, wholePath, namesOf, isBare, forgetPrograms } = require("../skills/easyfontkit/scripts/lib/program");
 
 // A folder of a test's own, inside one that goes once the file's tests have
 // run.
@@ -117,6 +117,76 @@ test("on Windows, the folder a program starts in is never looked in, nor ., an e
   // Elsewhere, : divides PATH, and \ is a letter of a name.
   assert.deepEqual(folders({ env: { PATH: ".::bin:/usr/bin:/x\\y" }, platform: "linux" }), ["/usr/bin", "/x\\y"]);
   assert.deepEqual(namesOf("ffmpeg", { env, platform: "darwin" }), ["ffmpeg"]);
+});
+
+// libuv reads a folder or a path from the root of a drive left unnamed, as
+// \tools, from the drive of the folder a program starts in, which can be
+// another than the kit's: b8b180d took it as whole as it was. It is made
+// whole on the drive of the folder the kit runs in, where the kit looks.
+test("on Windows a folder or a setting from the root of a drive left unnamed is made whole on the drive of the folder the kit runs in, or on its share, before it is looked in or returned", () => {
+  const env = { Path: `\\tools;C:\\bin;"\\quoted";\\\\srv\\share\\bin;/forward`, PATHEXT: ".EXE" };
+  const at = (cwd) => ({ env, platform: "win32", cwd });
+  assert.deepEqual(folders(at("D:\\work\\film")), ["D:\\tools", "C:\\bin", "D:\\quoted", "\\\\srv\\share\\bin", "D:\\forward"]);
+  assert.deepEqual(folders(at("\\\\host\\films\\a")), ["\\\\host\\films\\tools", "C:\\bin", "\\\\host\\films\\quoted", "\\\\srv\\share\\bin", "\\\\host\\films\\forward"]);
+  assert.deepEqual(placesOf("ffmpeg", at("E:\\x")), ["E:\\tools\\ffmpeg.exe", "C:\\bin\\ffmpeg.exe", "E:\\quoted\\ffmpeg.exe", "\\\\srv\\share\\bin\\ffmpeg.exe", "E:\\forward\\ffmpeg.exe"]);
+  assert.deepEqual(programPath("\\tools\\ffmpeg.exe", at("D:\\work")), { file: "D:\\tools\\ffmpeg.exe" });
+  assert.deepEqual(programPath("/tools/ffmpeg", at("D:\\work")), { file: "D:\\tools\\ffmpeg" });
+  // A path with its drive, and a share's, are whole as they are.
+  assert.deepEqual(programPath("C:\\tools\\ffmpeg.exe", at("D:\\work")), { file: "C:\\tools\\ffmpeg.exe" });
+  assert.deepEqual(programPath("\\\\srv\\share\\ffmpeg.exe", at("D:\\work")), { file: "\\\\srv\\share\\ffmpeg.exe" });
+});
+
+// libuv reads Windows's PATH so: an entry that starts with a quote, double
+// or single, runs to the next such quote, a ; inside among it, and loses a
+// quote at each end; nothing else is taken off, so " C:\bin", with its
+// space, is no absolute folder. ffa08fd took a ; inside quotes for the end
+// of an entry and took spaces off, so it looked in folders the system does
+// not look in.
+test("on Windows PATH's entries are read as libuv reads them: a quote, double or single, holds a ; and is taken off, and a space is a letter of the entry", () => {
+  const at = (Path) => ({ env: { Path }, platform: "win32", cwd: "C:\\work" });
+  assert.deepEqual(folders(at(`"C:\\a;b";'D:\\c';C:\\d; C:\\e;C:\\f ;"C:\\unended;C:\\g`)), ["C:\\a;b", "D:\\c", "C:\\d", "C:\\f ", "C:\\unended;C:\\g"]);
+  assert.deepEqual(folders(at(";;C:\\x;;")), ["C:\\x"]);
+  assert.deepEqual(folders(at(`";C:\\x`)), []);
+  assert.deepEqual(folders(at("")), []);
+});
+
+// What a kit hands a program it starts: PATH's absolute folders alone,
+// after its own, so a program that starts another by its name, as a
+// browser's wrapper script starts readlink, finds none in the folder it
+// starts in. Where none is left, /usr/bin and /bin off Windows, as a shell
+// with an empty PATH looks in that folder, and one with none in a list of
+// its own that can end with ".".
+test("the PATH a kit hands a program holds PATH's absolute folders alone, after its own, in the form the system reads", () => {
+  assert.deepEqual(wholePath({ PATH: ".:/usr/bin::rel:/bin:../x", HOME: "/h" }, { platform: "linux" }), { PATH: "/usr/bin:/bin", HOME: "/h" });
+  assert.deepEqual(wholePath({ PATH: "/opt/bin" }, { platform: "linux", first: ["/stand-ins"] }), { PATH: "/stand-ins:/opt/bin" });
+  for (const PATH of [".", "", undefined]) {
+    assert.deepEqual(wholePath(PATH === undefined ? {} : { PATH }, { platform: "linux" }), { PATH: "/usr/bin:/bin" }, String(PATH));
+    assert.deepEqual(wholePath(PATH === undefined ? {} : { PATH }, { platform: "darwin", first: ["/s"] }), { PATH: "/s:/usr/bin:/bin" }, String(PATH));
+  }
+  // On Windows the name PATH keeps its case, a second spelling goes, and a
+  // folder with a ; in it stands in quotes.
+  assert.deepEqual(wholePath({ Path: `.;C:\\a;"C:\\b;c";rel;\\tools`, PATHEXT: ".EXE" }, { platform: "win32", cwd: "D:\\w" }), { Path: `C:\\a;"C:\\b;c";D:\\tools`, PATHEXT: ".EXE" });
+  assert.deepEqual(wholePath({ PATH: "C:\\x", Path: "C:\\y" }, { platform: "win32", cwd: "C:\\w" }), { PATH: "C:\\x" });
+  assert.deepEqual(wholePath({ Path: ".;rel" }, { platform: "win32", cwd: "C:\\w" }), { Path: "" });
+  assert.deepEqual(wholePath({}, { platform: "win32", cwd: "C:\\w", first: ["C:\\s"] }), { Path: "C:\\s" });
+});
+
+// The folder a kit runs in is asked only where a folder from the root of a
+// drive left unnamed needs its drive: on Linux, asking for a folder that
+// was removed under the process fails, and every look on PATH failed with
+// it.
+test("PATH is looked in, and handed on, with the folder the process runs in removed under it", { skip: (process.platform !== "linux" && "a folder in use cannot be removed on Windows") }, () => {
+  const dir = tmp();
+  const gone = path.join(dir, "gone");
+  fs.mkdirSync(gone);
+  const r = spawnSync(process.execPath, ["-e", `process.chdir(${JSON.stringify(gone)});
+require("fs").rmdirSync(${JSON.stringify(gone)});
+const { findProgram, wholePath } = require(${JSON.stringify(path.join(__dirname, "..", "skills", "easyfontkit", "scripts", "lib", "program.js"))});
+process.stdout.write(JSON.stringify([findProgram("sh"), wholePath({ PATH: ".:/usr/bin:/bin" }).PATH]));`], { encoding: "utf8", env: { ...process.env, PATH: "/usr/bin:/bin" } });
+  assert.equal(r.status, 0, r.stderr);
+  const [sh, PATH] = JSON.parse(r.stdout);
+  assert.ok(sh && path.isAbsolute(sh), sh);
+  assert.equal(PATH, "/usr/bin:/bin");
 });
 
 test("a setting that names a program is taken as a whole path, a bare name in it is looked up as the program's own name is, and a relative path in it is refused, as the folder it is read from would be the one the program starts in", { skip: posix }, () => {

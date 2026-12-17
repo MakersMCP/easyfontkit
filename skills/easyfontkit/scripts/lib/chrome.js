@@ -12,7 +12,7 @@ const path = require("path");
 const { spawn } = require("child_process");
 const { timeLeft, sleep } = require("./time");
 const { NOTHING, SHORT, chromePlace, findChrome, cannotStart, couldNotStart, endedEarly, worded, ownSandbox, lowLimits } = require("./programs");
-const { folders } = require("./program");
+const { wholePath } = require("./program");
 
 // The browsers this process has started and not closed yet, each with its
 // profile, from the moment it is spawned.
@@ -734,7 +734,8 @@ async function launch({ width, height }) {
   // other folder given from the one the browser starts in are left out, so
   // a program put there, as among files downloaded into the folder a run
   // starts in, is not the one the browser starts by a name it looks up on
-  // PATH (lib/program.js folders()). On macOS and Windows the browser asks
+  // PATH; where PATH holds no whole folder, they are /usr/bin and /bin
+  // (lib/program.js wholePath()). On macOS and Windows the browser asks
   // the system, and the guard each page gets (openPage) is what holds there.
   let config;
   let standing = "";
@@ -743,7 +744,7 @@ async function launch({ width, height }) {
     preferencesIn(profile, started.made);
     if (STAND_INS) {
       standing = standIns(profile, started.made);
-      config.PATH = [standing, ...folders({ env: { PATH: process.env.PATH || "/usr/bin:/bin" } })].join(path.delimiter);
+      config.PATH = wholePath(process.env, { first: [standing] }).PATH;
       config.DBUS_SESSION_BUS_ADDRESS = `unix:path=${busPath(path.resolve(profile, "no-bus"))}`;
     }
   } catch (err) {
