@@ -5,17 +5,15 @@
 // program, in a worker thread, and give readObject() and build() the
 // parameters before any job. So build refuses every value the kit refuses
 // before any work, from the values alone, in the kit's own words and with
-// its exit code, the address's form too, and neither loading the script nor
-// calling build reaches outside the values: no file, no environment, no
-// network, no program, no listener and no timer.
+// its exit code, the address's form and the folder by default's name too.
+// pure.test.js holds that neither loading the script nor calling build
+// reaches outside the values.
 
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const test = require("node:test");
-const { spawnSync } = require("node:child_process");
 
 const CLI = path.resolve(__dirname, "../skills/easyfontkit/scripts/easyfontkit.js");
-const PURE = path.join(__dirname, "fixtures", "pure.js");
 const { readArgv, readObject, build } = require(CLI);
 // The check of the address makeFontKit() makes for the address it opens.
 const { normalizeUrl } = require("../skills/easyfontkit/scripts/lib/kit");
@@ -132,88 +130,6 @@ test("with no --out, build refuses an address whose host would give the folder b
     }
     for (const read of [() => readObject({ url: host, out: "fonts" }), () => readArgv([host, "--out", "fonts"])]) assert.ok(judged(read).taken, host);
   }
-});
-
-// Parameters and command lines that take each way through readObject,
-// readArgv and build: makersmcp's lines, the survey's corpus, every member
-// and each kind of value, every refusal before any work and every form of
-// the address the run refuses.
-const JOB = "/srv/jobs/easyfontkit-example.com";
-const CORPUS = [
-  { object: { url: "https://example.com", out: JOB } },
-  { object: { url: "https://example.com", "no-files": true, out: JOB } },
-  { object: { url: "https://example.com", timeout: 30, out: JOB } },
-  { object: { url: "https://acme.com", out: JOB } },
-  { object: { url: "http://127.0.0.1:8080/", out: JOB } },
-  { object: { url: "https://:80", out: JOB } },
-  { object: { url: "https://%00.com/", out: JOB } },
-  { object: { url: "acme.com", out: "fonts/acme", timeout: "240", "no-files": false, json: true } },
-  { object: { url: "acme.com", timeout: 600 } },
-  { object: { url: "acme.com", timeout: "0x40" } },
-  { object: { url: "" } },
-  { object: { url: " \t" } },
-  { object: { url: "ftp://acme.example/" } },
-  { object: { url: "javascript:alert(1)" } },
-  { object: { url: "acme .com" } },
-  { object: {} },
-  { object: { url: "acme.com", timeout: 5 } },
-  { object: { url: "acme.com", timeout: "abc" } },
-  { object: { url: "acme.com", out: "" } },
-  { object: { url: "a".repeat(8193) } },
-  { object: { url: "acme.com", out: "o".repeat(4097) } },
-  { object: { url: "acme.com", wat: 1 } },
-  { object: { "--out": "x" } },
-  { object: { help: true } },
-  { object: { version: false } },
-  { object: { url: 5 } },
-  { object: { url: ["acme.com"] } },
-  { object: { url: "acme.com", json: "yes" } },
-  { object: { url: "acme.com", timeout: true } },
-  { object: { url: "acme.com", out: null } },
-  { object: { url: "acme\u0000.com" } },
-  { object: { url: "a".repeat(243) } },
-  { object: { url: "a".repeat(244) } },
-  { object: { url: "a".repeat(244), out: "fonts/a" } },
-  { argv: ["acme.com"] },
-  { argv: ["acme.com", "--out", "fonts/acme", "--timeout=240", "--no-files", "--json"] },
-  { argv: ["--help"] },
-  { argv: ["-v"] },
-  { argv: ["ftp://acme.example/", "-h"] },
-  { argv: ["https://:80"] },
-  { argv: ["https://%00.com/"] },
-  { argv: [""] },
-  { argv: [] },
-  { argv: ["a.example", "b.example"] },
-  { argv: ["acme.com", "--wat"] },
-  { argv: ["acme.com", "--out"] },
-  { argv: ["acme.com", "--timeout", "-60"] },
-  { argv: ["acme.com", "--out="] },
-  { argv: ["acme.com", "--", "x"] },
-  { argv: ["\u00e9".repeat(238)] },
-];
-
-test("the main script, loaded in a fresh process as a module and not run, loads only modules that do nothing as they load, adds no listener, handle or timer, sets no exit code and touches no stream, reads no environment variable and calls no function of fs, net, child_process or the other modules that reach outside the process, and build, given the corpus with all of those made to throw, judges each item as it does here and reaches none of them", () => {
-  const r = spawnSync(process.execPath, [PURE, CLI], { input: JSON.stringify(CORPUS), encoding: "utf8", timeout: 60000, env: { ...process.env, CHROME_PATH: path.join(__dirname, "no-such-browser") } });
-  assert.equal(r.status, 0, r.stderr);
-  const report = JSON.parse(r.stdout);
-  assert.equal(report.loadError, null);
-  // The modules the main script loads, each a module that defines what it
-  // gives and does nothing else as it loads.
-  assert.deepEqual(report.modules, ["easyfontkit.js", "lib/address.js", "lib/errors.js", "lib/params.js", "lib/text.js", "lib/version.js"]);
-  assert.deepEqual(report.loadChanged, {});
-  assert.deepEqual(report.reached, []);
-  assert.deepEqual(report.modulesInBuild, []);
-  assert.deepEqual(report.buildChanged, {});
-  // Each item judged there as here, where nothing is made to throw, and
-  // the survey's two refused there in the run's words.
-  assert.deepEqual(
-    report.judged,
-    CORPUS.map(({ object, argv }) => JSON.parse(JSON.stringify(judged(() => (argv ? readArgv(argv) : readObject(object)))))),
-  );
-  const at = (url) => report.judged[CORPUS.findIndex(({ object }) => object && object.url === url)];
-  assert.deepEqual(at("https://:80"), { refused: "Not a web address: https://:80", exitCode: 1 });
-  assert.deepEqual(at("https://%00.com/"), { refused: "Not a web address: https://%00.com/", exitCode: 1 });
-  assert.equal(at("http://127.0.0.1:8080/").taken.url, "http://127.0.0.1:8080/");
 });
 
 test("build judges an address at its bound of 8192 bytes within 250 ms of the thread's own time (kit lessons 8.17), the costliest shape tried among them, a host of 2,728 different ideographs, which punycode writes in a time that grows with the square of their count and which takes 12 ms here, as a program that judges parameters with build gives it a short time", () => {

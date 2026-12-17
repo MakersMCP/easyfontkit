@@ -351,9 +351,10 @@ async function main() {
 // judge a run's parameters before any job, in a worker thread, and as the
 // kit's own tests do, it gives its readers and build(), and loading it or
 // calling them reaches for no file, no environment variable, no network,
-// no program, no listener and no timer: build() refuses every value the
-// run refuses before any work, the address's form too, from the values
-// alone (test/build.test.js). The process ends once main's last words are
+// no program, no listener and no timer (test/pure.test.js): build()
+// refuses every value the run refuses before any work, the address's form
+// and the name of the folder by default too, from the values alone
+// (test/build.test.js). The process ends once main's last words are
 // written, or 10 s after a reader that takes none of them last took any
 // (lib/params.js endInTime()).
 if (require.main === module) main().finally(() => endInTime());
