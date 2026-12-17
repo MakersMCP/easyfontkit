@@ -60,9 +60,11 @@ const ADDRESS_MOST = 8192;
 // The most a disk takes in one name of a path, 255: bytes on Linux's disks,
 // characters of UTF-16 on NTFS. The folder by default, easyfontkit-<host>,
 // is named in ASCII alone, so both count it alike, and a host of 244
-// characters or more, as a name of the network can have, makes it longer:
-// until 0.2.1 such a run went on once its parameters were taken, a
-// --params-once file removed, and was refused as it looked at the folder.
+// characters or more, as a name of the network can have, makes it longer.
+// A name in --out, its last or one on the way, is held to 255 bytes as
+// well, as Linux's disks count it, on every system. Until 0.2.1 such a run
+// went on once its parameters were taken, a --params-once file removed,
+// and was refused as it looked at the folder.
 const NAME_MOST = 255;
 
 // The two readers of options, the command line's words (readArgv) and the
@@ -172,10 +174,17 @@ function build(r) {
   }
   // With no --out, the folder is named from the host as the run names it
   // (lib/address.js defaultFolder()), and one whose name no disk takes is
-  // refused here, with exit 1, as the run refused it when it looked at it.
+  // refused here, with exit 1, as the run refused it when it looked at it;
+  // so is an --out that holds such a name.
   if (raw.out === undefined) {
     const name = defaultFolder(address);
     if (bytes(name) > NAME_MOST) throw Object.assign(new Error(`The folder by default, ${cut(name)}, would have a name of ${bytes(name)} bytes, longer than the ${NAME_MOST} a disk takes in one name. Pick a folder with --out.`), { exitCode: 1 });
+  } else {
+    // A name in --out as it is given, parted by the system's separators, \
+    // and / on Windows, so the folder the run would start in, whose names a
+    // disk took, is not looked at.
+    const name = raw.out.split(path.sep === "\\" ? /[\\/]/ : "/").find((each) => bytes(each) > NAME_MOST);
+    if (name !== undefined) throw Object.assign(new Error(`--out holds a name of ${bytes(name)} bytes, ${cut(name)}, longer than the ${NAME_MOST} a disk takes in one name. Pick another folder with --out.`), { exitCode: 1 });
   }
   return { ...options, out: raw.out, url: r.inputs[0] };
 }

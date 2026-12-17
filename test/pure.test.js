@@ -240,6 +240,10 @@ const CORPUS = [
   { object: { url: "a".repeat(300) } },
   { argv: ["a".repeat(300)] },
   { object: { url: "a".repeat(300), out: "fonts/a" } },
+  // An --out with a name past 255 bytes, and one of 255.
+  { object: { url: "acme.com", out: `fonts/${"\u{1f600}".repeat(64)}` } },
+  { argv: ["acme.com", "--out", "o".repeat(256)] },
+  { argv: ["acme.com", "--out", `${"\u00e9".repeat(127)}a`] },
 ];
 
 test("easyfontkit's build stays pure: easyfontkit.js loaded in a process of its own, not as main, does no act and changes nothing, and its build over a corpus of calls, through both readers, does no act, with each way out stubbed to throw, and ends each call as it does here", () => {

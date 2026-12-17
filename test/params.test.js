@@ -537,7 +537,7 @@ test("each option's bounds and refusals give the same exit code and the same wor
   // flag has read it, 0x40, 1e2 and " 60" among them, a value after = that
   // starts with a dash, and the bounds themselves: an address of 8192
   // bytes, and one whose host would give the folder by default a name no
-  // disk takes, given a folder.
+  // disk takes, given a folder, and an --out of 4096 bytes of names of 255.
   for (const args of [
     ["acme.example", "--timeout", "0x40"],
     ["acme.example", "--timeout", "1e2"],
@@ -548,7 +548,7 @@ test("each option's bounds and refusals give the same exit code and the same wor
     ["acme.example", "--timeout=45", "--out=-x"],
     [`acme.example/${"p".repeat(8192 - "acme.example/".length)}`],
     ["a".repeat(8192), "--out", "fonts"],
-    ["acme.example", "--out", "o".repeat(4096)],
+    ["acme.example", "--out", `${"o".repeat(255)}/`.repeat(16)],
   ]) {
     const flags = called(args);
     const params = called(["--params", "-"], { input: JSON.stringify(paramsOf(args)) });
@@ -939,6 +939,38 @@ test("a host that would give the folder by default a name past the 255 bytes a d
   assert.match(first(ok.stderr), /^easyfontkit: No Chrome, Chromium, Edge or Brave found: CHROME_PATH is .*, and .* was removed\.$/);
   assert.ok(!fs.existsSync(fits));
   assert.ok(!fs.existsSync(path.join(dir, `easyfontkit-${"a".repeat(243)}`)));
+});
+
+test("an --out that holds a name past the 255 bytes a disk takes in one name, in ASCII, in an e with an accent or in an emoji, is refused before the --params-once file goes, so the file stays as it was, in the kit's words and with exit code 1, from the flags as from the parameters, where the run took it, removed the file and refused the folder as it looked at it; with a name of 255 bytes the run goes on to its browser, the file removed", () => {
+  for (const [fits, over] of [
+    ["o".repeat(255), "o".repeat(256)],
+    [`${"é".repeat(127)}a`, "é".repeat(128)],
+    [`${"\u{1f600}".repeat(63)}abc`, "\u{1f600}".repeat(64)],
+  ]) {
+    const said = `--out holds a name of 256 bytes, ${cut(over)}, longer than the 255 a disk takes in one name. Pick another folder with --out.`;
+    const out = path.join(dir, over, "kit");
+    const flags = kit(["acme.example", "--out", out]);
+    assert.equal(flags.status, 1, flags.stderr);
+    assert.equal(flags.stderr, `easyfontkit: ${said}\n`);
+    const file = write("long-out.json", { url: "acme.example", out, json: true });
+    const bytes = fs.readFileSync(file);
+    const r = kit(["--params-once", file]);
+    assert.equal(r.status, 1, r.stderr);
+    const words = `${said.slice(0, -1)}, and ${asNamed(file)} was left as it was.`;
+    assert.equal(r.stderr, `easyfontkit: ${words}\n`);
+    assert.deepEqual(JSON.parse(r.stdout), { ok: false, error: words });
+    assert.ok(fs.readFileSync(file).equals(bytes), "the file is as it was");
+    // A name of 255 bytes is one a disk takes: the run goes on past its
+    // folder, which it makes only once the page is read, to the browser that
+    // is not there.
+    const fitsOut = path.join(dir, fits, "kit");
+    const job = write("fits-out.json", { url: "acme.example", out: fitsOut });
+    const ok = kit(["--params-once", job]);
+    assert.equal(ok.status, 1, ok.stderr);
+    assert.match(first(ok.stderr), /^easyfontkit: No Chrome, Chromium, Edge or Brave found: CHROME_PATH is .*, and .* was removed\.$/);
+    assert.ok(!fs.existsSync(job));
+    assert.ok(!fs.existsSync(path.join(dir, fits)), "no folder made");
+  }
 });
 
 test("a refusal before any work arrives whole on stdout as JSON before the process ends, also where stdout is a named pipe nearly full as the kit starts and read slowly", { skip: process.platform === "win32" && "no named pipes on Windows" }, async () => {

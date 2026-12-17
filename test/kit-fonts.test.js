@@ -922,14 +922,27 @@ test("a lock is waited for while another user's run holds it or its run has only
   }
 });
 
-test("an --out with a name too long for the system is refused before the page is read, with a plain message", () => {
+test("an --out with a name longer than any disk takes is refused before any work, and one whose whole path is longer than the system takes, from a folder deep enough, before the page is read, each with a plain message", () => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-long-"));
   try {
+    const env = { ...process.env, CHROME_PATH: path.join(parent, "no-chrome") };
     const out = path.join(parent, "x".repeat(300), "kit");
-    const run = spawnSync(process.execPath, [CLI, "acme.example", "--out", out], { encoding: "utf8", env: { ...process.env, CHROME_PATH: path.join(parent, "no-chrome") } });
+    const run = spawnSync(process.execPath, [CLI, "acme.example", "--out", out], { encoding: "utf8", env });
     assert.equal(run.status, 1);
-    assert.equal(run.stderr, `easyfontkit: ${out} is not a folder this run can use. Pick another folder with --out.\n`);
+    assert.equal(run.stderr, `easyfontkit: --out holds a name of 300 bytes, ${"x".repeat(100)}..., longer than the 255 a disk takes in one name. Pick another folder with --out.\n`);
     assert.deepEqual(fs.readdirSync(parent), []);
+    // Names a disk takes, from a folder whose own path, with them, is longer
+    // than the system takes in a path: the run cannot look at the folder.
+    let deep = path.join(parent, "deep");
+    while (Buffer.byteLength(deep) + 201 < 3990) deep = path.join(deep, "y".repeat(200));
+    deep = path.join(deep, "y".repeat(3990 - Buffer.byteLength(deep) - 1));
+    fs.mkdirSync(deep, { recursive: true });
+    const far = path.join("z".repeat(200), "kit");
+    assert.ok(Buffer.byteLength(path.join(deep, far)) > 4096);
+    const there = spawnSync(process.execPath, [CLI, "acme.example", "--out", far], { cwd: deep, encoding: "utf8", env });
+    assert.equal(there.status, 1, there.stderr);
+    assert.equal(there.stderr, `easyfontkit: ${far} is not a folder this run can use. Pick another folder with --out.\n`);
+    assert.deepEqual(fs.readdirSync(deep), []);
   } finally {
     fs.rmSync(parent, { recursive: true, force: true });
   }

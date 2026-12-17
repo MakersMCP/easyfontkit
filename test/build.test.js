@@ -132,6 +132,30 @@ test("with no --out, build refuses an address whose host would give the folder b
   }
 });
 
+test("build refuses an --out that holds a name past the 255 bytes a disk takes in one name, its last or one on the way, in the kit's words and with exit code 1, as the run refused that folder once its parameters were taken, and takes one of 255 bytes: in ASCII, in an e with an accent of two bytes and in an emoji of four", () => {
+  for (const [fits, over] of [
+    ["o".repeat(255), "o".repeat(256)],
+    [`${"\u00e9".repeat(127)}a`, "\u00e9".repeat(128)],
+    [`${"\u{1f600}".repeat(63)}abc`, "\u{1f600}".repeat(64)],
+  ]) {
+    assert.deepEqual([Buffer.byteLength(fits), Buffer.byteLength(over)], [255, 256]);
+    for (const out of [fits, `fonts/${fits}`, `/srv/${fits}/kit`]) {
+      assert.ok(judged(() => readObject({ url: "acme.com", out })).taken, out);
+      assert.ok(judged(() => readArgv(["acme.com", "--out", out])).taken, out);
+    }
+    const refused = { refused: `--out holds a name of 256 bytes, ${cut(over)}, longer than the 255 a disk takes in one name. Pick another folder with --out.`, exitCode: 1 };
+    for (const out of [over, `fonts/${over}`, `/srv/${over}/kit`, `${over}/`]) {
+      assert.deepEqual(judged(() => readObject({ url: "acme.com", out })), refused, out);
+      assert.deepEqual(judged(() => readArgv(["acme.com", "--out", out])), refused, out);
+      assert.deepEqual(judged(() => readArgv(["acme.com", `--out=${out}`])), refused, out);
+    }
+  }
+  // After the address's form, as the run judged the address before it
+  // looked at the folder, and after the bound of the whole path, exit 2.
+  assert.deepEqual(judged(() => readObject({ url: "ftp://acme.example/", out: "o".repeat(256) })), { refused: "Not a web address: ftp://acme.example/", exitCode: 1 });
+  assert.deepEqual(judged(() => readObject({ url: "acme.com", out: `${"o".repeat(256)}/${"p".repeat(3900)}` })), { refused: `--out takes a folder's path, and was given 4157 bytes, longer than any folder's path: ${"o".repeat(100)}...`, exitCode: 2 });
+});
+
 test("build judges an address at its bound of 8192 bytes within 250 ms of the thread's own time (kit lessons 8.17), the costliest shape tried among them, a host of 2,728 different ideographs, which punycode writes in a time that grows with the square of their count and which takes 12 ms here, as a program that judges parameters with build gives it a short time", () => {
   const BOUND = 8192;
   const filled = (head, unit) => {
