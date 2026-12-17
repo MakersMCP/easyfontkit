@@ -12,6 +12,7 @@ const path = require("path");
 const { spawn } = require("child_process");
 const { timeLeft, sleep } = require("./time");
 const { NOTHING, SHORT, chromePlace, findChrome, cannotStart, couldNotStart, endedEarly, worded, ownSandbox, lowLimits } = require("./programs");
+const { folders } = require("./program");
 
 // The browsers this process has started and not closed yet, each with its
 // profile, from the moment it is spawned.
@@ -728,9 +729,13 @@ async function launch({ width, height }) {
   // none and a program it starts could open a window there: no DISPLAY, and
   // a Wayland display that is a socket in its profile that is never made
   // (unset, a Wayland program looks for the desktop's in XDG_RUNTIME_DIR
-  // too), and the stand-ins first on its PATH, the rest of PATH as it was.
-  // On macOS and Windows the browser asks the system, and the guard each
-  // page gets (openPage) is what holds there.
+  // too), and the stand-ins first on its PATH, then the folders of PATH
+  // that are whole paths, in their order: an empty entry, "." and every
+  // other folder given from the one the browser starts in are left out, so
+  // a program put there, as among files downloaded into the folder a run
+  // starts in, is not the one the browser starts by a name it looks up on
+  // PATH (lib/program.js folders()). On macOS and Windows the browser asks
+  // the system, and the guard each page gets (openPage) is what holds there.
   let config;
   let standing = "";
   try {
@@ -738,7 +743,7 @@ async function launch({ width, height }) {
     preferencesIn(profile, started.made);
     if (STAND_INS) {
       standing = standIns(profile, started.made);
-      config.PATH = [standing, process.env.PATH || "/usr/bin:/bin"].join(path.delimiter);
+      config.PATH = [standing, ...folders({ env: { PATH: process.env.PATH || "/usr/bin:/bin" } })].join(path.delimiter);
       config.DBUS_SESSION_BUS_ADDRESS = `unix:path=${busPath(path.resolve(profile, "no-bus"))}`;
     }
   } catch (err) {

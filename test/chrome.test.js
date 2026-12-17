@@ -137,7 +137,7 @@ test("on Linux, the browser's download folder is in its profile: its config fold
   }
 });
 
-test("on Linux, the browser's PATH starts with a folder in its profile of stand-ins for xdg-open, xdg-email, xdg-settings and the browsers xdg-open goes on to, each a link to itself, so a start of each by its name as Chrome starts it, through glibc's execvp, fails with ELOOP and starts nothing, not even a program of that name later on PATH, also from a temp folder mounted noexec, and the rest of PATH is as it was", { skip: ["darwin", "win32"].includes(process.platform) && "Chrome hands such addresses to the system on macOS and Windows" }, async (t) => {
+test("on Linux, the browser's PATH starts with a folder in its profile of stand-ins for xdg-open, xdg-email, xdg-settings and the browsers xdg-open goes on to, each a link to itself, so a start of each by its name as Chrome starts it, through glibc's execvp, fails with ELOOP and starts nothing, not even a program of that name later on PATH, also from a temp folder mounted noexec, and the rest of PATH is its folders given as whole paths, as they were", { skip: ["darwin", "win32"].includes(process.platform) && "Chrome hands such addresses to the system on macOS and Windows" }, async (t) => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-handlers-"));
   t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
   // A browser that writes down its PATH, where each stand-in leads, and what
@@ -177,7 +177,7 @@ test("on Linux, the browser's PATH starts with a folder in its profile of stand-
     const [folder, ...rest] = first.split(path.delimiter);
     assert.equal(path.basename(folder), "stand-ins");
     assert.ok(path.basename(path.dirname(folder)).startsWith("easyfontkit-chrome-"), folder);
-    assert.equal(rest.join(path.delimiter), ownPath, "the rest of PATH is as it was");
+    assert.equal(rest.join(path.delimiter), ownPath.split(path.delimiter).filter((dir) => path.isAbsolute(dir)).join(path.delimiter), "the rest of PATH is its whole folders as they were");
     // env says it could not run the program with 126 (GNU's and uutils'
     // coreutils alike) and that it found none with 127: never 0, which a
     // program that started and ended well gives.
@@ -200,6 +200,40 @@ test("on Linux, the browser's PATH starts with a folder in its profile of stand-
   else await check({ TMPDIR: mount }, wrap);
   // No program of those names later on PATH was started by any of them.
   assert.equal(fs.existsSync(seen) ? fs.readFileSync(seen, "utf8").includes("started ") : false, false, "nothing later on PATH started");
+});
+
+test("on Linux, the PATH the browser gets holds after the stand-ins only the folders of the run's PATH given as whole paths, in their order: an empty entry, . and a folder given from the one the browser starts in are left out, so a program put in that folder never runs where the browser starts one by its name, as Chrome does through execvp", { skip: ["darwin", "win32"].includes(process.platform) && "the stand-ins and the browser's PATH are set on Linux only" }, (t) => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-browser-path-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const ran = path.join(parent, "ran");
+  const seen = path.join(parent, "seen");
+  // A program the browser starts by its name, put in the folder the run and
+  // the browser start in, and in a folder there.
+  for (const folder of [parent, path.join(parent, "there")]) {
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, "kitplanted"), `#!/bin/sh\necho "$0" >> ${shText(ran)}\n`, { mode: 0o755 });
+  }
+  // A browser that writes down its PATH and starts kitplanted by its name,
+  // as a shell looks it up on PATH, as the script google-chrome is on Linux
+  // starts readlink, dirname, mkdir and cat, and with env, which looks on
+  // PATH with execvp, as Chrome's own start of xdg-settings or xdg-email
+  // does, then quits.
+  const chrome = path.join(parent, "bin", "chrome");
+  fs.mkdirSync(path.dirname(chrome));
+  fs.writeFileSync(chrome, `#!/bin/sh\nprintf '%s\\n' "$PATH" > ${shText(seen)}\nkitplanted >/dev/null 2>&1\nenv kitplanted >/dev/null 2>&1\nexit 3\n`, { mode: 0o755 });
+  const own = process.env.PATH || "/usr/bin:/bin";
+  const whole = own.split(path.delimiter).filter((dir) => path.isAbsolute(dir));
+  const d = path.delimiter;
+  for (const given of [`.${d}${own}`, `${d}${own}`, `there${d}${own}`, `${own}${d}`, `${own}${d}${d}there`, `there${d}.${d}${d}${own}`]) {
+    fs.rmSync(seen, { force: true });
+    const run = spawnSync(process.execPath, [path.resolve(__dirname, "../skills/easyfontkit/scripts/easyfontkit.js"), "http://127.0.0.1:9/", "--out", path.join(parent, "out")], { cwd: parent, encoding: "utf8", env: { ...process.env, CHROME_PATH: chrome, PATH: given }, timeout: 60_000 });
+    assert.equal(run.status, 1, run.stderr);
+    assert.match(run.stderr, /^easyfontkit: chrome did not start: CHROME_PATH is .*, which ended before it answered/, given);
+    const [folder, ...rest] = fs.readFileSync(seen, "utf8").trim().split(d);
+    assert.equal(path.basename(folder), "stand-ins", given);
+    assert.deepEqual(rest, whole, given);
+  }
+  assert.equal(fs.existsSync(ran), false, "no program put in the folder the browser starts in ran");
 });
 
 test("on Linux, the browser starts with a session bus where nothing listens, a socket in its profile that is never made, and with no display, no DISPLAY and a Wayland display that is a socket in its profile that is never made, whatever bus and display this process has, so it cannot hand an address to the desktop's portal and a program it starts finds no display", { skip: ["darwin", "win32"].includes(process.platform) && "Chrome asks the system on macOS and Windows" }, async (t) => {
