@@ -94,7 +94,7 @@ test("the address's form comes after the other checks of the values, where the r
     [() => readArgv([ftp, "--out="]), "--out needs a value"],
     [() => readObject({ url: ftp, out: "" }), "--out needs a value"],
     [() => readObject({ url: `ftp://${"a".repeat(8187)}` }), `The website's address is 8193 bytes, longer than the 8192 bytes easyfontkit takes: ftp://${"a".repeat(94)}...`],
-    [() => readObject({ url: ftp, out: "o".repeat(4097) }), `--out takes a folder's path, and was given 4097 bytes, longer than any folder's path: ${"o".repeat(100)}...`],
+    [() => readObject({ url: ftp, out: "o".repeat(3788) }), `--out takes a folder's path of up to 3787 bytes, as easyfontkit makes paths of up to 308 bytes more inside it and the system takes none longer than 4095; pick a folder with a shorter path, as this one has 3788 bytes: ${"o".repeat(100)}...`],
     [() => readArgv([ftp, "https://:80"]), "Give one website address, for example: easyfontkit acme.com"],
   ]) {
     assert.deepEqual(judged(read), { refused: said, exitCode: 2 }, said);
@@ -153,7 +153,36 @@ test("build refuses an --out that holds a name past the 255 bytes a disk takes i
   // After the address's form, as the run judged the address before it
   // looked at the folder, and after the bound of the whole path, exit 2.
   assert.deepEqual(judged(() => readObject({ url: "ftp://acme.example/", out: "o".repeat(256) })), { refused: "Not a web address: ftp://acme.example/", exitCode: 1 });
-  assert.deepEqual(judged(() => readObject({ url: "acme.com", out: `${"o".repeat(256)}/${"p".repeat(3900)}` })), { refused: `--out takes a folder's path, and was given 4157 bytes, longer than any folder's path: ${"o".repeat(100)}...`, exitCode: 2 });
+  assert.deepEqual(judged(() => readObject({ url: "acme.com", out: `${"o".repeat(256)}/${"p".repeat(3900)}` })), { refused: `--out takes a folder's path of up to 3787 bytes, as easyfontkit makes paths of up to 308 bytes more inside it and the system takes none longer than 4095; pick a folder with a shorter path, as this one has 4157 bytes: ${"o".repeat(100)}...`, exitCode: 2 });
+});
+
+// A folder's path of exactly `size` bytes, in names of `unit` repeated, of
+// at most 255 bytes each, the last of ASCII letters to make up the count.
+function pathOf(size, unit, head = "/srv") {
+  const name = unit.repeat(Math.floor(200 / Buffer.byteLength(unit)));
+  let at = head;
+  while (Buffer.byteLength(at) + 1 + Buffer.byteLength(name) + 1 + 1 <= size) at = `${at}/${name}`;
+  return `${at}/${"z".repeat(size - Buffer.byteLength(at) - 1)}`;
+}
+
+test("build takes an --out of up to 3787 bytes and refuses a longer one, as easyfontkit makes paths of up to 308 bytes more inside the kit's folder, its part folder with the earlier kit's files moved aside in it, and the system takes no path past 4095 bytes, in the kit's words, with exit code 2, from the parameters and from the flags, in ASCII, in an e with an accent and in an emoji, as a whole path and from the folder the run starts in", () => {
+  for (const unit of ["o", "\u00e9", "\u{1f600}"]) {
+    for (const head of ["/srv", "fonts"]) {
+      const fits = pathOf(3787, unit, head);
+      const over = pathOf(3788, unit, head);
+      assert.deepEqual([Buffer.byteLength(fits), Buffer.byteLength(over)], [3787, 3788]);
+      assert.ok(judged(() => readObject({ url: "acme.com", out: fits })).taken, `${unit} ${head}`);
+      assert.ok(judged(() => readArgv(["acme.com", "--out", fits])).taken, `${unit} ${head}`);
+      const refused = { refused: `--out takes a folder's path of up to 3787 bytes, as easyfontkit makes paths of up to 308 bytes more inside it and the system takes none longer than 4095; pick a folder with a shorter path, as this one has 3788 bytes: ${cut(over)}`, exitCode: 2 };
+      assert.deepEqual(judged(() => readObject({ url: "acme.com", out: over })), refused, `${unit} ${head}`);
+      assert.deepEqual(judged(() => readArgv(["acme.com", "--out", over])), refused, `${unit} ${head}`);
+      assert.deepEqual(judged(() => readArgv(["acme.com", `--out=${over}`])), refused, `${unit} ${head}`);
+    }
+  }
+  // The room, counted from what easyfontkit makes: a part folder with a
+  // process id of up to 10 digits, earlier/files/ and a name of 255 bytes.
+  assert.equal(1 + ".easyfontkit-part-".length + 10 + 1 + 8 + "/earlier/files/".length + 255, 308);
+  assert.equal(require(CLI).PATH_MOST, 4095 - 308);
 });
 
 test("build judges an address at its bound of 8192 bytes within 250 ms of the thread's own time (kit lessons 8.17), the costliest shape tried among them, a host of 2,728 different ideographs, which punycode writes in a time that grows with the square of their count and which takes 12 ms here, as a program that judges parameters with build gives it a short time", () => {

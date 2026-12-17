@@ -13,6 +13,7 @@ const { spawn } = require("child_process");
 const { timeLeft, sleep } = require("./time");
 const { NOTHING, SHORT, chromePlace, findChrome, cannotStart, couldNotStart, endedEarly, worded, ownSandbox, lowLimits } = require("./programs");
 const { wholePath } = require("./program");
+const { cut } = require("./params");
 
 // The browsers this process has started and not closed yet, each with its
 // profile, from the moment it is spawned.
@@ -27,6 +28,37 @@ const open = new Set();
 // Windows it asks the system instead.
 const HANDLERS = ["xdg-open", "xdg-email", "xdg-settings", "x-www-browser", "www-browser", "sensible-browser"];
 const STAND_INS = process.platform !== "darwin" && process.platform !== "win32";
+
+// The temp folder holds the browser's profile, easyfontkit-chrome- and the
+// 6 characters mkdtemp adds, and the longest path easyfontkit makes in it
+// is a stand-in's, stand-ins/sensible-browser (standIns()): 53 bytes past
+// the temp folder's own path, which leaves the temp folder 4042 of the 4095
+// bytes Linux takes in a path, the system's temp folder judged by its whole
+// path. The links to the entries of the user's own config folder are left
+// out where their names do not fit (downloadsIn()), and the browser makes
+// its own files from inside the profile where its path is long (tempOf()).
+// A longer temp folder is refused as the run takes its parameters, where
+// until 0.2.1 the run was refused only as it made the profile, once a
+// --params-once file was gone (tempTooLong()).
+const PROFILE_ROOM = 1 + "easyfontkit-chrome-".length + 6 + "/stand-ins/".length + Math.max(...HANDLERS.map((name) => name.length));
+const TEMP_MOST = 4095 - PROFILE_ROOM;
+
+// An error with exit code 1 for a temp folder whose whole path is longer
+// than TEMP_MOST bytes, or null. One the run cannot make whole, as from a
+// folder that was removed before the run started, is left to launch(),
+// which says so.
+function tempTooLong() {
+  const variable = process.platform === "win32" ? "TEMP" : "TMPDIR";
+  let temp;
+  try {
+    temp = path.resolve(os.tmpdir());
+  } catch {
+    return null;
+  }
+  const bytes = Buffer.byteLength(temp);
+  if (bytes <= TEMP_MOST) return null;
+  return Object.assign(new Error(`${variable} is a folder of ${bytes} bytes, and easyfontkit takes one of up to ${TEMP_MOST}, as the browser's profile it makes there takes paths of up to ${PROFILE_ROOM} bytes more and the system takes none longer than 4095; set ${variable} to a folder with a shorter path: ${cut(temp)}`), { exitCode: 1 });
+}
 
 // A path as a D-Bus address writes it: each byte but a letter, a digit and
 // -_/.\* as %xx.
@@ -1417,4 +1449,4 @@ async function currentAddress(cdp) {
   }
 }
 
-module.exports = { findChrome, launch, killBrowsers, connect, openPage, stoppedAnswering, navigate, currentAddress, triedSoFar, handedOut, GUARD_WORLD, STAND_INS, HANDLERS, CLOSED_UNDER };
+module.exports = { findChrome, launch, killBrowsers, connect, openPage, stoppedAnswering, navigate, currentAddress, triedSoFar, handedOut, tempTooLong, GUARD_WORLD, STAND_INS, HANDLERS, CLOSED_UNDER, TEMP_MOST };

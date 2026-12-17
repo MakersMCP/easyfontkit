@@ -510,7 +510,8 @@ test("each option's bounds and refusals give the same exit code and the same wor
     [["--timeout", "60"], /^easyfontkit: Give one website address, for example: easyfontkit acme\.com$/m],
     [["a".repeat(8193)], new RegExp(`^easyfontkit: The website's address is 8193 bytes, longer than the 8192 bytes easyfontkit takes: ${"a".repeat(100)}\\.\\.\\.$`, "m")],
     [["\u{e9}".repeat(4097)], new RegExp(`^easyfontkit: The website's address is 8194 bytes, longer than the 8192 bytes easyfontkit takes: ${"\u{e9}".repeat(100)}\\.\\.\\.$`, "m")],
-    [["acme.example", "--out", "o".repeat(4097)], new RegExp(`^easyfontkit: --out takes a folder's path, and was given 4097 bytes, longer than any folder's path: ${"o".repeat(100)}\\.\\.\\.$`, "m")],
+    [["acme.example", "--out", "o".repeat(4097)], new RegExp(`^easyfontkit: --out takes a folder's path of up to 3787 bytes, as easyfontkit makes paths of up to 308 bytes more inside it and the system takes none longer than 4095; pick a folder with a shorter path, as this one has 4097 bytes: ${"o".repeat(100)}\\.\\.\\.$`, "m")],
+    [["acme.example", "--out", `${"o".repeat(255)}/`.repeat(14) + "p".repeat(204)], new RegExp(`^easyfontkit: --out takes a folder's path of up to 3787 bytes, as easyfontkit makes paths of up to 308 bytes more inside it and the system takes none longer than 4095; pick a folder with a shorter path, as this one has 3788 bytes: ${"o".repeat(100)}\\.\\.\\.$`, "m")],
   ]) {
     const r = same(args);
     assert.equal(r.status, 2, args.join(" "));
@@ -537,7 +538,9 @@ test("each option's bounds and refusals give the same exit code and the same wor
   // flag has read it, 0x40, 1e2 and " 60" among them, a value after = that
   // starts with a dash, and the bounds themselves: an address of 8192
   // bytes, and one whose host would give the folder by default a name no
-  // disk takes, given a folder, and an --out of 4096 bytes of names of 255.
+  // disk takes, given a folder, and an --out of 3787 bytes, the most, as
+  // easyfontkit makes paths of up to 308 bytes more inside it, of names of
+  // 255.
   for (const args of [
     ["acme.example", "--timeout", "0x40"],
     ["acme.example", "--timeout", "1e2"],
@@ -548,7 +551,7 @@ test("each option's bounds and refusals give the same exit code and the same wor
     ["acme.example", "--timeout=45", "--out=-x"],
     [`acme.example/${"p".repeat(8192 - "acme.example/".length)}`],
     ["a".repeat(8192), "--out", "fonts"],
-    ["acme.example", "--out", `${"o".repeat(255)}/`.repeat(16)],
+    ["acme.example", "--out", `${"o".repeat(255)}/`.repeat(14) + "p".repeat(203)],
   ]) {
     const flags = called(args);
     const params = called(["--params", "-"], { input: JSON.stringify(paramsOf(args)) });
@@ -663,7 +666,7 @@ test("a value of 60 MB that a refusal shows is cut before it is split into chara
     for (const [value, said] of [
       [{ url: big }, `The website's address is 60000000 bytes, longer than the 8192 bytes easyfontkit takes: ${"a".repeat(100)}...`],
       [null, `Unknown option: --${"a".repeat(100)}...`],
-      [{ url: "acme.example", out: big }, `--out takes a folder's path, and was given 60000000 bytes, longer than any folder's path: ${"a".repeat(100)}...`],
+      [{ url: "acme.example", out: big }, `--out takes a folder's path of up to 3787 bytes, as easyfontkit makes paths of up to 308 bytes more inside it and the system takes none longer than 4095; pick a folder with a shorter path, as this one has 60000000 bytes: ${"a".repeat(100)}...`],
       [{ url: ["acme.example", { x: big }] }, `url takes the website's address as a text, not ${cutJson(["acme.example", { x: "a".repeat(200) }], 60)}`],
       [{ url: "acme.example", timeout: { x: big } }, `--timeout takes a text or a finite number, not ${cutJson({ x: "a".repeat(200) }, 60)}`],
     ]) {
@@ -712,7 +715,7 @@ test("a refusal writes only the head of the value it shows: no list of all its c
     for (const [object, said] of [
       [{ url: big }, `The website's address is 4194304 bytes, longer than the 8192 bytes easyfontkit takes: ${"a".repeat(100)}...`],
       [{ [big]: 1 }, `Unknown option: --${"a".repeat(100)}...`],
-      [{ url: "acme.example", out: big }, `--out takes a folder's path, and was given 4194304 bytes, longer than any folder's path: ${"a".repeat(100)}...`],
+      [{ url: "acme.example", out: big }, `--out takes a folder's path of up to 3787 bytes, as easyfontkit makes paths of up to 308 bytes more inside it and the system takes none longer than 4095; pick a folder with a shorter path, as this one has 4194304 bytes: ${"a".repeat(100)}...`],
       [{ url: ["acme.example", { x: big }] }, `url takes the website's address as a text, not ["acme.example",{"x":"${"a".repeat(38)}...`],
       [{ url: { [big]: 1 } }, `url takes the website's address as a text, not {"${"a".repeat(58)}...`],
       [{ url: "acme.example", out: [big] }, `--out takes a text, not ["${"a".repeat(58)}...`],
@@ -971,6 +974,53 @@ test("an --out that holds a name past the 255 bytes a disk takes in one name, in
     assert.ok(!fs.existsSync(job));
     assert.ok(!fs.existsSync(path.join(dir, fits)), "no folder made");
   }
+});
+
+// A folder's path of exactly `size` bytes under `root`, in names of 200
+// letters and a last one to make up the count, made when `make` is set.
+function sized(root, size, make = false) {
+  let at = root;
+  while (Buffer.byteLength(at) + 202 < size) at = path.join(at, "d".repeat(200));
+  at = path.join(at, "z".repeat(size - Buffer.byteLength(at) - 1));
+  if (make) fs.mkdirSync(at, { recursive: true });
+  return at;
+}
+
+test("an --out of more than 3787 bytes, and a TMPDIR of more than 4042, each the most that leaves room for the paths easyfontkit makes inside it, are refused before the --params-once file goes, so the file stays as it was, in the kit's words, from the flags as from the parameters, where the run took them, removed the file and failed in Node's own words once the page was read; at the bounds the run goes on to its browser, the file removed", () => {
+  const out = (size) => `--out takes a folder's path of up to 3787 bytes, as easyfontkit makes paths of up to 308 bytes more inside it and the system takes none longer than 4095; pick a folder with a shorter path, as this one has ${size} bytes: ${cut(sized(dir, size))}`;
+  const temp = (folder) => `TMPDIR is a folder of ${Buffer.byteLength(folder)} bytes, and easyfontkit takes one of up to 4042, as the browser's profile it makes there takes paths of up to 53 bytes more and the system takes none longer than 4095; set TMPDIR to a folder with a shorter path: ${cut(folder)}`;
+  const deep = sized(dir, 4043);
+  for (const [args, env, said, code] of [
+    [["acme.example", "--out", sized(dir, 3788)], ENV, out(3788), 2],
+    [["acme.example", "--out", path.join(dir, "kit")], { ...ENV, TMPDIR: deep }, temp(deep), 1],
+    // A TMPDIR given from the folder the run starts in, by its whole path.
+    [["acme.example", "--out", path.join(dir, "kit")], { ...ENV, TMPDIR: path.relative(dir, deep) }, temp(deep), 1],
+  ]) {
+    const flags = kit(args, { env });
+    assert.equal(flags.status, code, flags.stderr);
+    assert.equal(first(flags.stderr), `easyfontkit: ${said}`);
+    const file = write("long-path.json", { ...paramsOf(args), json: true });
+    const bytes = fs.readFileSync(file);
+    const r = kit(["--params-once", file], { env });
+    assert.equal(r.status, code, r.stderr);
+    const words = `${said}, and ${asNamed(file)} was left as it was`;
+    assert.equal(r.stderr, `easyfontkit: ${words}\n`);
+    assert.deepEqual(JSON.parse(r.stdout), { ok: false, error: words });
+    assert.ok(fs.readFileSync(file).equals(bytes), "the file is as it was");
+  }
+  // At the bounds the run takes them and goes on to the browser that is not
+  // there, which it looks for before it makes anything in either folder.
+  for (const [object, env] of [
+    [{ url: "acme.example", out: sized(dir, 3787) }, ENV],
+    [{ url: "acme.example", out: path.join(dir, "kit") }, { ...ENV, TMPDIR: sized(dir, 4042, true) }],
+  ]) {
+    const job = write("fits-path.json", object);
+    const ok = kit(["--params-once", job], { env });
+    assert.equal(ok.status, 1, ok.stderr);
+    assert.match(first(ok.stderr), /^easyfontkit: No Chrome, Chromium, Edge or Brave found: CHROME_PATH is .*, and .* was removed\.$/);
+    assert.ok(!fs.existsSync(job));
+  }
+  assert.ok(!fs.existsSync(path.join(dir, "kit")), "no folder made");
 });
 
 test("a refusal before any work arrives whole on stdout as JSON before the process ends, also where stdout is a named pipe nearly full as the kit starts and read slowly", { skip: process.platform === "win32" && "no named pipes on Windows" }, async () => {

@@ -948,6 +948,52 @@ test("an --out with a name longer than any disk takes is refused before any work
   }
 });
 
+// A folder's path of exactly `size` bytes under `root`, in names of 200
+// letters and a last one to make up the count, its folders made but the
+// last unless `last` is set.
+function sized(root, size, last = false) {
+  let at = root;
+  while (Buffer.byteLength(at) + 202 < size) at = path.join(at, "d".repeat(200));
+  at = path.join(at, "z".repeat(size - Buffer.byteLength(at) - 1));
+  fs.mkdirSync(last ? at : path.dirname(at), { recursive: true });
+  return at;
+}
+
+test("at the bounds easyfontkit takes, a kit is saved whole: into an --out of 3787 bytes, over an earlier kit whose font file has a name of 255 bytes, which goes aside into the part folder as the new one comes in, with a font file of a long name of the kit's own, and with a TMPDIR of 4042 bytes, where the browser's profile is made and goes; nothing is left beside the kit or in the temp folder", { skip: noBrowser, timeout: 240_000 }, async () => {
+  // A font whose own family and style names are long, so its file in the kit
+  // gets a long name of the kit's own making.
+  const long = interAs({ names: { 1: "Extraordinarily Wide Display Grotesque Family Name Written Out At A Great Length", 2: "Condensed Hairline Backslanted Compressed Outline Shadow", 4: "Extraordinarily Wide Display", 6: "ExtraordinarilyWide-Display" } });
+  const { server, origin } = await serve({
+    "/": { body: '<!doctype html><html><head><title>Bounds</title><style>@font-face { font-family: "Long Face"; src: url("/long.ttf") format("truetype"); } body { font-family: "Long Face"; }</style></head><body><h1>Headings</h1><p>Body text.</p><button>Go</button></body></html>' },
+    "/long.ttf": { type: "font/ttf", body: long },
+  });
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-bounds-"));
+  try {
+    const out = sized(path.join(parent, "o"), 3787);
+    const earlier = `${"e".repeat(251)}.ttf`;
+    fs.mkdirSync(path.join(out, "files"), { recursive: true });
+    fs.writeFileSync(path.join(out, "fonts.json"), JSON.stringify({ version: 1, generator: "easyfontkit 0.1.1", url: "https://acme.example/", families: [{ files: [{ file: `files/${earlier}` }] }] }));
+    fs.writeFileSync(path.join(out, "FONTS.md"), "# Fonts of acme.example\n");
+    fs.writeFileSync(path.join(out, "fonts.css"), ":root {}\n");
+    fs.writeFileSync(path.join(out, "files", earlier), fixture("inter-latin-400.woff2"));
+    const temp = sized(path.join(parent, "t"), 4042, true);
+    const result = await run([`${origin}/`, "--out", out, "--json"], { ...process.env, TMPDIR: temp });
+    assert.equal(result.status, 0, result.stderr);
+    const kit = JSON.parse(result.stdout);
+    const [file] = kit.families.flatMap((family) => family.files).map((each) => each.file);
+    // The family's name in its first 80 letters, the weight and the style's
+    // words in their first 40.
+    assert.equal(file, "files/extraordinarily-wide-display-grotesque-family-name-written-out-at-a-great-length-400-condensed-backslanted-compressed-outline.ttf");
+    assert.ok(fs.readFileSync(path.join(out, file)).equals(long), "saved byte for byte");
+    assert.deepEqual(fs.readdirSync(out).sort(), ["FONTS.md", "files", "fonts.css", "fonts.json"]);
+    assert.deepEqual(fs.readdirSync(path.join(out, "files")), [path.basename(file)], "the earlier kit's file went");
+    assert.deepEqual(fs.readdirSync(temp), [], "nothing left in the temp folder");
+  } finally {
+    server.close();
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
 test("an earlier kit whose fonts.json another run is moving in as it is read is not refused", () => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-reread-"));
   const readFileSync = fs.readFileSync;

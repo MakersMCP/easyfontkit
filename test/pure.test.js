@@ -273,6 +273,9 @@ const CORPUS = [
   { object: { url: "acme.com", out: `fonts/${"\u{1f600}".repeat(64)}` } },
   { argv: ["acme.com", "--out", "o".repeat(256)] },
   { argv: ["acme.com", "--out", `${"\u00e9".repeat(127)}a`] },
+  // An --out at the most easyfontkit takes, 3787 bytes, and past it.
+  { object: { url: "acme.com", out: `${"o".repeat(255)}/`.repeat(14) + "p".repeat(203) } },
+  { argv: ["acme.com", "--out", `${"o".repeat(255)}/`.repeat(14) + "p".repeat(204)] },
 ];
 
 test("easyfontkit's build stays pure: easyfontkit.js loaded in a process of its own, not as main, does no act and changes nothing, and its build over a corpus of calls, through both readers, does no act, with each way out stubbed to throw, and ends each call as it does here", () => {

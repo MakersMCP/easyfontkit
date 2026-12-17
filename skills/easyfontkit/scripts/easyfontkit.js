@@ -51,11 +51,9 @@ const VALUED_NAMES = ["out", "timeout"];
 const SWITCH_NAMES = ["json", "no-files"];
 const VALUED = new Set(VALUED_NAMES.map((name) => `--${name}`));
 const SWITCHES = new Map(SWITCH_NAMES.map((name) => [`--${name}`, name]));
-// A folder's path is at most 4096 bytes, as the system takes no longer one,
-// and an address at most 8192, launch-film 0.3.5's bound for a page's
+// An address is at most 8192 bytes, launch-film 0.3.5's bound for a page's
 // address: the command line held a value to 128 KiB by itself, and the
 // parameters hold one to 64 MiB.
-const PATH_MOST = 4096;
 const ADDRESS_MOST = 8192;
 // The most a disk takes in one name of a path, 255: bytes on Linux's disks,
 // characters of UTF-16 on NTFS. The folder by default, easyfontkit-<host>,
@@ -66,6 +64,21 @@ const ADDRESS_MOST = 8192;
 // went on once its parameters were taken, a --params-once file removed,
 // and was refused as it looked at the folder.
 const NAME_MOST = 255;
+// The most Linux takes in a path, 4095 bytes, as PATH_MAX counts the NUL
+// that ends it.
+const WHOLE_MOST = 4095;
+// The longest path easyfontkit makes inside the kit's folder, past the
+// folder's own path: its part folder, .easyfontkit-part- with the process's
+// id, of up to 10 digits, a hyphen and 8 hex digits, and in it
+// earlier/files/ and the name of a font file of the earlier kit it moves
+// aside, which a disk holds to 255 bytes (lib/kit.js makePart() and
+// putInPlace()); the kit's own font files take shorter names (saveFiles()).
+// A folder's path is held to what leaves room for that, 3787 bytes: until
+// 0.2.1 the bound was 4096, and a run in a folder from about 3908 bytes, as
+// for a site whose fonts have long names, failed in Node's own words,
+// ENAMETOOLONG, once the page was read.
+const OUT_ROOM = 1 + ".easyfontkit-part-".length + 10 + 1 + 8 + "/earlier/files/".length + NAME_MOST;
+const PATH_MOST = WHOLE_MOST - OUT_ROOM;
 
 // The two readers of options, the command line's words (readArgv) and the
 // parameters' JSON object (readObject), fill one record: the raw values by
@@ -155,7 +168,7 @@ function build(r) {
   // Bounded before any work, the address before it is parsed.
   const bytes = (value) => Buffer.byteLength(String(value));
   for (const input of r.inputs) if (bytes(input) > ADDRESS_MOST) throw new Error(`The website's address is ${bytes(input)} bytes, longer than the ${ADDRESS_MOST} bytes easyfontkit takes: ${cut(input)}`);
-  if (raw.out !== undefined && bytes(raw.out) > PATH_MOST) throw new Error(`--out takes a folder's path, and was given ${bytes(raw.out)} bytes, longer than any folder's path: ${cut(raw.out)}`);
+  if (raw.out !== undefined && bytes(raw.out) > PATH_MOST) throw new Error(`--out takes a folder's path of up to ${PATH_MOST} bytes, as easyfontkit makes paths of up to ${OUT_ROOM} bytes more inside it and the system takes none longer than ${WHOLE_MOST}; pick a folder with a shorter path, as this one has ${bytes(raw.out)} bytes: ${cut(raw.out)}`);
   // An example run as the run itself came: a command line after flags, the
   // parameters' object after the parameters, which a reader writes to a file.
   if (r.inputs.length !== 1) throw new Error(`Give one website address, for example: ${r.from === "params" ? '{"url": "acme.com"}' : "easyfontkit acme.com"}`);
@@ -293,6 +306,14 @@ async function main() {
   // assistant writes: its refusals come without the usage of the flags.
   const params = spellingAt(argv, VALUED) >= 0;
   const { makeFontKit, stopRuns } = require("./lib/kit");
+  // The temp folder's path, the length of a path as the environment gives
+  // it, held with the values' checks, after them (lib/chrome.js).
+  const { tempTooLong } = require("./lib/chrome");
+  const temp = (taken) => {
+    const refused = taken.help || taken.version ? null : tempTooLong();
+    if (refused) throw refused;
+    return taken;
+  };
   try {
     form = paramsForm(argv, VALUED);
     if (form) {
@@ -303,10 +324,10 @@ async function main() {
       // refusal says (lib/params.js takeParams()).
       options = await takeParams(form, (object) => {
         json = object.json === true;
-        return build(readObject(object));
+        return temp(build(readObject(object)));
       });
     } else {
-      options = parse(argv);
+      options = temp(parse(argv));
     }
   } catch (err) {
     // Asked for JSON, a caller reading stdout gets a wrong argument as JSON
