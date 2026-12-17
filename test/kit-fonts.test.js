@@ -1663,7 +1663,7 @@ test("the summary's Files line says how many of the page's font files were not r
     };
     const stub = path.join(parent, "stub.js");
     const lib = path.resolve(__dirname, "../skills/easyfontkit/scripts/lib/kit.js");
-    fs.writeFileSync(stub, `require.cache[${JSON.stringify(lib)}] = { id: ${JSON.stringify(lib)}, filename: ${JSON.stringify(lib)}, loaded: true, children: [], exports: { normalizeUrl: (url) => url, stopRuns: () => [], makeFontKit: async () => ({ dir: "kit", kit: ${JSON.stringify(kit)}, unread: 1 }) } };\n`);
+    fs.writeFileSync(stub, `require.cache[${JSON.stringify(lib)}] = { id: ${JSON.stringify(lib)}, filename: ${JSON.stringify(lib)}, loaded: true, children: [], exports: { stopRuns: () => [], makeFontKit: async () => ({ dir: "kit", kit: ${JSON.stringify(kit)}, unread: 1 }) } };\n`);
     const cli = spawnSync(process.execPath, ["-r", stub, CLI, "acme.example"], { encoding: "utf8" });
     assert.equal(cli.status, 0, cli.stderr);
     assert.match(cli.stdout, /^ {2}Files {5}1 not read \(see the notes\)$/m);

@@ -55,7 +55,7 @@ const asNamed = (file) => cut(file);
 // `message`, as a page that leads to an address that long and fails would.
 function failing(name, message) {
   const stub = path.join(dir, name);
-  fs.writeFileSync(stub, `require.cache[${JSON.stringify(KIT_LIB)}] = { id: ${JSON.stringify(KIT_LIB)}, filename: ${JSON.stringify(KIT_LIB)}, loaded: true, children: [], exports: { normalizeUrl: (url) => url, stopRuns: () => [], makeFontKit: async () => { throw new Error(${JSON.stringify(message)}); } } };\n`);
+  fs.writeFileSync(stub, `require.cache[${JSON.stringify(KIT_LIB)}] = { id: ${JSON.stringify(KIT_LIB)}, filename: ${JSON.stringify(KIT_LIB)}, loaded: true, children: [], exports: { stopRuns: () => [], makeFontKit: async () => { throw new Error(${JSON.stringify(message)}); } } };\n`);
   return stub;
 }
 

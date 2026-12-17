@@ -5,6 +5,7 @@ const os = require("os");
 const path = require("path");
 const version = require("./lib/version");
 const { spellingAt, paramsForm, takeParams, removedWords, writeAll, endInTime, cut, cutJson } = require("./lib/params");
+const { normalizeUrl } = require("./lib/address");
 const { oneLine, toJson } = require("./lib/text");
 
 const USAGE = `Usage: easyfontkit <url> [options]
@@ -149,6 +150,17 @@ function build(r) {
   // An example run as the run itself came: a command line after flags, the
   // parameters' object after the parameters, which a reader writes to a file.
   if (r.inputs.length !== 1) throw new Error(`Give one website address, for example: ${r.from === "params" ? '{"url": "acme.com"}' : "easyfontkit acme.com"}`);
+  // The address's form, which lib/address.js judges by its text alone,
+  // opening nothing and looking no name up, comes last, where main judged
+  // it until 0.2.1, and is refused with exit 1, as the run has always
+  // refused it. The checks of the world, of the folder and the browser,
+  // come once the parameters are taken (lib/kit.js makeFontKit()).
+  try {
+    normalizeUrl(r.inputs[0]);
+  } catch (err) {
+    err.exitCode = 1;
+    throw err;
+  }
   return { ...options, out: raw.out, url: r.inputs[0] };
 }
 
@@ -255,17 +267,7 @@ async function main() {
   // A run made with one of the parameters' spellings, which a program or an
   // assistant writes: its refusals come without the usage of the flags.
   const params = spellingAt(argv, VALUED) >= 0;
-  const { makeFontKit, normalizeUrl, stopRuns } = require("./lib/kit");
-  // The address's form, a check that opens nothing and the last of the
-  // values' checks, refused with exit 1 as the run has always refused it.
-  const address = (url) => {
-    try {
-      normalizeUrl(url);
-    } catch (err) {
-      err.exitCode = 1;
-      throw err;
-    }
-  };
+  const { makeFontKit, stopRuns } = require("./lib/kit");
   try {
     form = paramsForm(argv, VALUED);
     if (form) {
@@ -276,13 +278,10 @@ async function main() {
       // refusal says (lib/params.js takeParams()).
       options = await takeParams(form, (object) => {
         json = object.json === true;
-        const taken = build(readObject(object));
-        address(taken.url);
-        return taken;
+        return build(readObject(object));
       });
     } else {
       options = parse(argv);
-      if (!options.help && !options.version) address(options.url);
     }
   } catch (err) {
     // Asked for JSON, a caller reading stdout gets a wrong argument as JSON
@@ -332,10 +331,15 @@ async function main() {
   }
 }
 
-// Run as a program; required, as makersmcp's tests and the kit's own do,
-// it gives its readers and its check of the options and starts nothing. The
-// process ends once main's last words are written, or 10 s after a reader
-// that takes none of them last took any (lib/params.js endInTime()).
+// Run as a program; required, as makersmcp and MakersMCP-Api require it to
+// judge a run's parameters before any job, in a worker thread, and as the
+// kit's own tests do, it gives its readers and build(), and loading it or
+// calling them reaches for no file, no environment variable, no network,
+// no program, no listener and no timer: build() refuses every value the
+// run refuses before any work, the address's form too, from the values
+// alone (test/build.test.js). The process ends once main's last words are
+// written, or 10 s after a reader that takes none of them last took any
+// (lib/params.js endInTime()).
 if (require.main === module) main().finally(() => endInTime());
 
 module.exports = { readArgv, readObject, build, parse, summary, USAGE, MEMBERS, PATH_MOST, ADDRESS_MOST };
