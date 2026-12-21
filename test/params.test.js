@@ -538,9 +538,8 @@ test("each option's bounds and refusals give the same exit code and the same wor
   // flag has read it, 0x40, 1e2 and " 60" among them, a value after = that
   // starts with a dash, and the bounds themselves: an address of 8192
   // bytes, and one whose host would give the folder by default a name no
-  // disk takes, given a folder, and an --out of 3787 bytes, the most, as
-  // easyfontkit makes paths of up to 308 bytes more inside it, of names of
-  // 255.
+  // disk takes, given a folder, and an --out of 3787 bytes as a whole path,
+  // the most, as easyfontkit makes paths of up to 308 bytes more inside it.
   for (const args of [
     ["acme.example", "--timeout", "0x40"],
     ["acme.example", "--timeout", "1e2"],
@@ -551,7 +550,7 @@ test("each option's bounds and refusals give the same exit code and the same wor
     ["acme.example", "--timeout=45", "--out=-x"],
     [`acme.example/${"p".repeat(8192 - "acme.example/".length)}`],
     ["a".repeat(8192), "--out", "fonts"],
-    ["acme.example", "--out", `${"o".repeat(255)}/`.repeat(14) + "p".repeat(203)],
+    ["acme.example", "--out", sized(dir, 3787)],
   ]) {
     const flags = called(args);
     const params = called(["--params", "-"], { input: JSON.stringify(paramsOf(args)) });
