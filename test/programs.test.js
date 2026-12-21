@@ -155,6 +155,11 @@ test("a CHROME_PATH that names no browser the system could start, as a path wher
     const plain = put(root, "plain", "#!/bin/sh\nexec google-chrome \"$@\"\n", 0o644);
     const empty = put(root, "empty", "");
     const script = put(root, "script", "#!/nonexistent/interpreter\n");
+    fs.mkdirSync(at("X"));
+    fs.mkdirSync(at("Y", "real"), { recursive: true });
+    fs.symlinkSync(at("Y", "real"), at("X", "link"));
+    put(at("Y"), "bin", "");
+    put(at("X"), "bin", "#!/bin/sh\nexit 9\n", 0o644);
     cases.push(
       // A folder, like an app's whole folder where its program is in it.
       [{ PATH, CHROME_PATH: at("folder", "chrome") }, `chrome did not start: CHROME_PATH is ${at("folder", "chrome")}, a folder, not a program. ${POINT}`],
@@ -166,11 +171,14 @@ test("a CHROME_PATH that names no browser the system could start, as a path wher
       // The system would take it for a script with nothing in it, which
       // ends at once and well.
       [{ PATH, CHROME_PATH: empty }, `chrome did not start: CHROME_PATH is ${empty}, an empty file, not a program. ${POINT}`],
-      // A whole path is read as path.resolve leaves it, as 0.2.0 read it: a
-      // slash at its end, or a folder that is not there before a .., names
-      // the same file.
+      // A whole path is read as 0.2.0 read it: a slash at its end names the
+      // same file, and one with a .. in it is the system's to follow, which
+      // goes up from wherever a link leads (X/link to Y/real, so
+      // X/link/../bin is Y/bin, and never X/bin, its letters), and finds
+      // nothing past a folder that is not there.
       ...["/", "/."].map((end) => [{ PATH, CHROME_PATH: `${empty}${end}` }, `chrome did not start: CHROME_PATH is ${empty}${end}, an empty file, not a program. ${POINT}`]),
-      [{ PATH, CHROME_PATH: `${at("gone")}/../empty/chrome` }, `chrome did not start: CHROME_PATH is ${at("gone")}/../empty/chrome, an empty file, not a program. ${POINT}`],
+      [{ PATH, CHROME_PATH: `${at("X", "link")}/../bin/chrome` }, `chrome did not start: CHROME_PATH is ${at("X", "link")}/../bin/chrome, an empty file, not a program. ${POINT}`],
+      [{ PATH, CHROME_PATH: `${at("gone")}/../empty/chrome` }, `${NONE}: CHROME_PATH is ${at("gone")}/../empty/chrome, and there is no file there. ${POINT}`],
       [{ PATH, CHROME_PATH: script }, `chrome did not start: CHROME_PATH is ${script}, which could not be started: an interpreter or a loader it needs is not there, and its first line is "#!/nonexistent/interpreter". ${POINT}`],
       // A path that is not whole is refused, as the folder the browser
       // starts in would read it, with nothing there started: until 0.2.1 it

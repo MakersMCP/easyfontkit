@@ -240,7 +240,12 @@ function chromePlace() {
       if (!other) return { file: "", name: value, value, what: "and no program by that name is in a folder your PATH gives as a whole path", none: true };
       return { file: other, name: path.basename(other), value, ...look(other) };
     }
-    return { file: set.file, name: path.basename(set.file), value, ...look(set.file) };
+    // path.resolve, which programPath() reads a whole path by, works a .. out
+    // by its letters, while the system goes up from wherever a link on the way
+    // leads: a path with a .. in it is looked at and started as it is written.
+    // Windows goes by the letters too.
+    const file = !WINDOWS && value.split("/").includes("..") ? value : set.file;
+    return { file, name: path.basename(file), value, ...look(file) };
   }
   const installed = (file) => ({ file, name: path.basename(file), where: "installed on this machine", ...look(file) });
   if (process.platform === "darwin") {
