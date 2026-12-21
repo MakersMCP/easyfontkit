@@ -995,6 +995,33 @@ test("a name in --out that is not longer than any disk takes is left to its own 
   assert.ok(!fs.existsSync(path.join(dir, "new")), "no folder made");
 });
 
+// macOS takes no path of 1024 bytes, however short its names. Below a folder
+// so deep that a name of 250 bytes, which its disk takes, makes the path
+// longer, that name was told as longer than its disk takes, and one that
+// left no room for what a run makes in it failed once the page was read. A
+// run's own names take 195 bytes in it.
+test("a kit's folder longer than the system takes as a whole path, with what a run makes in it, as macOS takes none of 1024 bytes, is told as that and never as a name in it, before any browser starts", () => {
+  const mac = write("mac.js", `"use strict";
+const fs = require("node:fs");
+const real = { lstatSync: fs.lstatSync, statSync: fs.statSync, mkdirSync: fs.mkdirSync };
+for (const name of Object.keys(real)) fs[name] = (file, ...rest) => {
+  if (Buffer.byteLength(String(file)) > 1023) throw Object.assign(new Error("ENAMETOOLONG: name too long"), { code: "ENAMETOOLONG", syscall: name });
+  return real[name](file, ...rest);
+};
+`);
+  const deep = sized(path.join(dir, "mac"), 700, true);
+  const run = (out) => spawnSync(process.execPath, ["--require", mac, CLI, "acme.example", "--out", out], { cwd: dir, env: { ...process.env, CHROME_PATH: path.join(dir, "no-browser") }, encoding: "utf8", timeout: 60_000 });
+  for (const [out, size] of [[path.join(deep, "n".repeat(250)), 951], [path.join(deep, "n".repeat(829 - 701)), 829], [path.join(deep, "new", ...Array(120).fill("n")), 944]]) {
+    const r = run(out);
+    assert.equal(r.status, 1, r.stderr);
+    assert.equal(r.stderr, `easyfontkit: The kit's folder is ${size} bytes as a whole path, ${size + 195} with what easyfontkit makes in it, longer than the system takes. Pick another folder with --out.\n`);
+  }
+  const fits = run(path.join(deep, "n".repeat(828 - 701)));
+  assert.equal(fits.status, 1, fits.stderr);
+  assert.match(fits.stderr, /^easyfontkit: No Chrome, Chromium, Edge or Brave found: CHROME_PATH is /);
+  assert.deepEqual(fs.readdirSync(deep), []);
+});
+
 test("on an NTFS disk, which takes 255 characters in a name on Linux too, a run from a folder named in 99 Japanese letters, into one of 255 letters of two bytes, goes on to its browser, as with 0.2.0", { skip: ["mkntfs", "ntfs-3g", "fusermount"].some((tool) => spawnSync("sh", ["-c", `command -v ${tool}`]).status !== 0) && "mkntfs, ntfs-3g or fusermount is not on this system" }, (t) => {
   const image = path.join(dir, "names.img");
   const mount = path.join(dir, "names-ntfs");
@@ -1026,6 +1053,43 @@ function sized(root, size, make = false) {
   if (make) fs.mkdirSync(at, { recursive: true });
   return at;
 }
+
+test("a CHROME_PATH that is a path but not a whole one is refused as the parameters are taken, by its form, with exit code 1 and the --params-once file left as it was, where it was read from the folder the run was started in; --help and --version, which start no browser, answer all the same, and with a temp folder too long for a run too", () => {
+  for (const given of ["./chrome", "bin/chrome", "../chrome"]) {
+    const env = { ...ENV, CHROME_PATH: given };
+    const said = `No Chrome, Chromium, Edge or Brave found: CHROME_PATH is ${given}, a path that is not whole, which would be read from whatever folder the browser starts in: give its whole path, or a name on your PATH. Point CHROME_PATH at the program of a Chrome, Chromium, Edge or Brave that runs, or unset it and install one`;
+    const flags = kit(["acme.example", "--out", "kit"], { env });
+    assert.equal(flags.status, 1);
+    assert.equal(flags.stderr, `easyfontkit: ${said}.\n`);
+    const file = write("relative-chrome.json", { url: "acme.example", out: "kit" });
+    const bytes = fs.readFileSync(file);
+    const r = kit(["--params-once", file], { env });
+    assert.equal(r.status, 1);
+    assert.equal(r.stderr, `easyfontkit: ${said}, and ${asNamed(file)} was left as it was.\n`);
+    assert.ok(fs.readFileSync(file).equals(bytes), "the file is as it was");
+  }
+  for (const env of [{ ...ENV, CHROME_PATH: "./chrome" }, { ...ENV, TMPDIR: sized(dir, 4043) }]) {
+    for (const flag of ["--help", "--version"]) {
+      const r = kit([flag], { env });
+      assert.equal(r.status, 0, r.stderr);
+      assert.ok(r.stdout && !r.stderr, flag);
+    }
+  }
+});
+
+test("a temp folder too long for a run is named by the variable it comes from, TMPDIR, TMP or TEMP, as the system's own order has it", { skip: process.platform === "win32" && "Windows reads TEMP, then TMP" }, () => {
+  const { TMPDIR, TMP, TEMP, ...env } = ENV;
+  const deep = sized(dir, 4043);
+  for (const [set, name] of [
+    [{ TMPDIR: deep, TMP: dir }, "TMPDIR"],
+    [{ TMP: deep, TEMP: dir }, "TMP"],
+    [{ TEMP: deep }, "TEMP"],
+  ]) {
+    const r = kit(["acme.example", "--out", "kit"], { env: { ...env, ...set } });
+    assert.equal(r.status, 1);
+    assert.equal(r.stderr, `easyfontkit: ${name} is a folder of 4043 bytes, and easyfontkit takes one of up to 4042, as the browser's profile it makes there takes paths of up to 53 bytes more and the system takes none longer than 4095; set ${name} to a folder with a shorter path: ${cut(deep)}\n`);
+  }
+});
 
 test("an --out of more than 3787 bytes, and a TMPDIR of more than 4042, each the most that leaves room for the paths easyfontkit makes inside it, are refused before the --params-once file goes, so the file stays as it was, in the kit's words, from the flags as from the parameters, where the run took them, removed the file and failed in Node's own words once the page was read; at the bounds the run goes on to its browser, the file removed", () => {
   const out = (size) => `--out takes a folder's path of up to 3787 bytes, as easyfontkit makes paths of up to 308 bytes more inside it and the system takes none longer than 4095; pick a folder with a shorter path, as this one has ${size} bytes: ${cut(sized(dir, size))}`;

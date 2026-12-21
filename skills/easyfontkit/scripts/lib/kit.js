@@ -191,16 +191,24 @@ function checkFolder(dir) {
   }
 }
 
-// Why there can be no folder at `target` on the disk it would be on, in
-// words that follow its name, or null: a name on the way to it from `at`,
-// the nearest folder that is there, is longer than that disk takes, 255
-// bytes on ext4 and APFS and 255 characters of UTF-16 on NTFS, on Linux
-// too, or the path is longer than the system does, as macOS takes one of
-// 1023 bytes. The disk is asked: lstat answers ENAMETOOLONG where mkdir
-// would, and makes nothing. A name past a folder that is not there is not
-// looked at, so each is asked for right under the one that is. No disk takes
-// less than 143 bytes in a name (eCryptfs), so a shorter one is not at fault.
-const NAME_LEAST = 143;
+// The most a run's own files take in the kit's folder, in bytes past its
+// whole path: a part folder's earlier/files/ (makePart(), with a pid of up
+// to 10 digits, and putInPlace()) and the longest name saveFiles() gives a
+// font file. That is the room asked of the system, so one with a lower bound
+// than Linux's, as macOS, refuses no folder for longer names than those in
+// it; Linux's own is held with room for any (easyfontkit.js OUT_ROOM).
+const OWN_ROOM = "/.easyfontkit-part-".length + 10 + 1 + 8 + "/earlier/files/".length + 80 + "-1000-".length + 40 + "-italic-99.woff2".length;
+
+// Why there can be no kit in a folder at `target` on the disk it would be
+// on, in words that follow its name, or null: the path is longer than the
+// system takes, with what a run makes in it (OWN_ROOM), as macOS takes none
+// of 1024 bytes, or a name on the way to it from `at`, the nearest folder
+// that is there, is longer than that disk takes, 255 bytes on ext4 and 255
+// characters of UTF-16 on NTFS, on Linux too. The disk is asked: lstat
+// answers ENAMETOOLONG where mkdir would, and makes nothing. A name past a
+// folder that is not there is not looked at, so each is asked for right
+// under the one that is. The system answers the same for a whole path, so
+// one as long, but of names of one letter, is asked first.
 function pastDisk(at, target) {
   const past = (file) => {
     try {
@@ -210,9 +218,11 @@ function pastDisk(at, target) {
       return err.code === "ENAMETOOLONG";
     }
   };
+  const size = Buffer.byteLength(target);
+  const rest = size + OWN_ROOM - Buffer.byteLength(at);
+  if (past(`${at}${`${path.sep}a`.repeat(rest >> 1)}${"a".repeat(rest % 2)}`)) return `is ${size} bytes as a whole path, ${size + OWN_ROOM} with what easyfontkit makes in it, longer than the system takes`;
   const name = path.relative(at, target).split(path.sep).find((each) => each && past(path.join(at, each)));
-  if (name !== undefined && Buffer.byteLength(name) > NAME_LEAST) return `holds a name of ${Buffer.byteLength(name)} bytes, ${cutShort(name)}, longer than its disk takes`;
-  return name !== undefined || past(target) ? `is ${Buffer.byteLength(target)} bytes as a whole path, longer than the system takes` : null;
+  return name === undefined ? null : `holds a name of ${Buffer.byteLength(name)} bytes, ${cutShort(name)}, longer than its disk takes`;
 }
 
 function lookAtFolder(dir) {
@@ -230,8 +240,9 @@ function lookAtFolder(dir) {
       if (err.code === "ELOOP") throw new Error(`${dir} is not a folder this run can use. Pick another folder with --out.`);
       // A link whose target is missing, at --out or on the way to it: statSync
       // finds nothing there, as for a folder not made yet, but mkdir cannot
-      // make it, and would fail only once the page has been read.
-      if (err.code === "ENOENT" && entry(at) && entry(at).isSymbolicLink()) {
+      // make it, and would fail only once the page has been read. So is one
+      // that leads to a name its disk does not take: nothing can be there.
+      if (["ENOENT", "ENAMETOOLONG"].includes(err.code) && entry(at) && entry(at).isSymbolicLink()) {
         throw new Error(`${shownAt(at)} is a link to a folder that is not there${thenAt(at)}. Pick another folder with --out.`);
       }
       // ENOTDIR: a file on the way. EACCES/EPERM: a folder on the way this
@@ -1319,8 +1330,12 @@ async function makeFontKit(rawUrl, { dir, files = true, timeLimit = 120_000, log
   setTimeLimit(timeLimit);
   const url = normalizeUrl(rawUrl);
   // The folder by default is named from the host (lib/address.js
-  // defaultFolder()), as build() counts its name.
-  const target = dir || defaultFolder(url);
+  // defaultFolder()), as build() counts its name. One given with .. in it is
+  // read as its text says, a name before a .. left out with it, so the folder
+  // looked at below is the one the kit is saved in: the system reads such a
+  // name all the same, and follows it where it is a link, or refuses the
+  // whole path for it.
+  const target = dir ? (/(^|[\\/])\.\.([\\/]|$)/.test(dir) ? path.normalize(dir) : dir) : defaultFolder(url);
   // A relative --out, as the default is, names a folder in the one the run
   // was started in. When that folder was removed before the run started,
   // as from another shell, the run stops before anything else and says to

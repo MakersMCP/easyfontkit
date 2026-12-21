@@ -56,7 +56,7 @@ const SWITCHES = new Map(SWITCH_NAMES.map((name) => [`--${name}`, name]));
 // parameters hold one to 64 MiB.
 const ADDRESS_MOST = 8192;
 // The most any disk takes in one name of a path, 255 characters of UTF-16,
-// as NTFS counts them, on Linux too; ext4 and APFS take 255 bytes, which
+// as NTFS counts them, on Linux too; ext4 takes 255 bytes, which
 // no longer name fits in. The folder by default, easyfontkit-<host>, is
 // named in ASCII alone, so both count it alike, and a host of 244
 // characters or more, as a name of the network can have, makes it longer.
@@ -333,11 +333,13 @@ async function main() {
   const params = spellingAt(argv, VALUED) >= 0;
   const { makeFontKit, stopRuns } = require("./lib/kit");
   // The temp folder's path, the length of a path as the environment gives
-  // it, and the kit's folder with the one the run starts in before it, held
-  // with the values' checks, after them (lib/chrome.js, folderTooLong()).
+  // it, the kit's folder with the one the run starts in before it, and a
+  // CHROME_PATH that is a path but not a whole one, held with the values'
+  // checks, after them (lib/chrome.js, folderTooLong(), lib/programs.js).
   const { tempTooLong } = require("./lib/chrome");
+  const { browserRefused } = require("./lib/programs");
   const held = (taken) => {
-    const refused = taken.help || taken.version ? null : tempTooLong() || folderTooLong(taken);
+    const refused = taken.help || taken.version ? null : tempTooLong() || folderTooLong(taken) || browserRefused();
     if (refused) throw refused;
     return taken;
   };

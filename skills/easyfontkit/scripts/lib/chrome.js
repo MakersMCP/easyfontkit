@@ -43,12 +43,17 @@ const STAND_INS = process.platform !== "darwin" && process.platform !== "win32";
 const PROFILE_ROOM = 1 + "easyfontkit-chrome-".length + 6 + "/stand-ins/".length + Math.max(...HANDLERS.map((name) => name.length));
 const TEMP_MOST = 4095 - PROFILE_ROOM;
 
+// The variable the temp folder comes from, as Node's os.tmpdir() reads
+// them: the first that is set, else the one that would set it.
+const TEMP_NAMES = process.platform === "win32" ? ["TEMP", "TMP"] : ["TMPDIR", "TMP", "TEMP"];
+const tempVariable = () => TEMP_NAMES.find((name) => process.env[name]) || TEMP_NAMES[0];
+
 // An error with exit code 1 for a temp folder whose whole path is longer
 // than TEMP_MOST bytes, or null. One the run cannot make whole, as from a
 // folder that was removed before the run started, is left to launch(),
 // which says so.
 function tempTooLong() {
-  const variable = process.platform === "win32" ? "TEMP" : "TMPDIR";
+  const variable = tempVariable();
   let temp;
   try {
     temp = path.resolve(os.tmpdir());
@@ -483,23 +488,27 @@ function stoppedAnswering(name, err) {
   return new Error(`${name} stopped answering, so no kit was made. ${lowLimits() || "The machine may be busy; try again."}`);
 }
 
+// What the browser's environment says of the temp folder, for a browser
+// that starts in its profile, never in the folder the run was started in
+// (see launch): each variable that names one from that folder is made
+// whole. `temp` is the run's temp folder and `profile` the browser's, both
+// whole paths.
+//
 // Chrome on Linux takes its temp folder from TMPDIR, and makes there the
 // socket that hands a second start of a profile over to the first one. A
 // socket's path may not pass 107 bytes: the socket's own folder takes up to
 // 32 more, and /SingletonSocket 16, and Chrome does not start when it does
 // not fit. Chrome is given its profile as its temp folder when that leaves
 // room for the socket, so anything else it leaves there when it is closed
-// soon after it starts goes with the profile too. Else it keeps the temp
-// folder it would have had, and when that leaves no room either, it is
-// started in its profile and given that as ".", which leaves room however
-// long the path is.
+// soon after it starts goes with the profile too. Else it is given the
+// run's temp folder, and when that leaves no room either, its profile as
+// ".", the folder it starts in, which leaves room however long the path is.
 const fits = (folder) => Buffer.byteLength(folder) + 1 + 32 + 16 <= 107;
-function tempOf(profile) {
-  if (process.platform === "darwin" || process.platform === "win32") return { profile };
-  if (fits(profile)) return { profile, env: { ...process.env, TMPDIR: profile } };
-  if (fits(os.tmpdir())) return { profile };
-  const whole = path.resolve(profile);
-  return { profile: whole, cwd: whole, env: { ...process.env, TMPDIR: "." } };
+function tempOf(profile, temp) {
+  const named = TEMP_NAMES.filter((name) => process.env[name] && !path.isAbsolute(process.env[name]));
+  const env = Object.fromEntries(named.map((name) => [name, path.resolve(process.env[name])]));
+  if (process.platform === "darwin" || process.platform === "win32") return env;
+  return { ...env, TMPDIR: fits(profile) ? profile : fits(temp) ? temp : "." };
 }
 
 // Chrome writes the first bytes of a file a page starts to download before
@@ -713,12 +722,12 @@ async function launch({ width, height }) {
   if (!place) throw new Error(NOTHING);
   if (place.what) throw new Error(cannotStart(place));
   const { file: binary, name } = place;
-  const variable = process.platform === "win32" ? "TEMP" : "TMPDIR";
+  const variable = tempVariable();
   // The temp folder by its whole path: a relative TMPDIR names a folder in
-  // the one easyfontkit was started in, and the stand-ins' folder in it goes
-  // on the browser's PATH by its whole path (see below). One in a folder
-  // that was removed before the run started, as from another shell, names
-  // none.
+  // the one easyfontkit was started in, and the browser starts in its
+  // profile there, with the stand-ins' folder on its PATH, both by their
+  // whole paths (see below). One in a folder that was removed before the run
+  // started, as from another shell, names none.
   let temp;
   try {
     temp = path.resolve(os.tmpdir());
@@ -741,13 +750,12 @@ async function launch({ width, height }) {
     if (err.noLinks) return new Error(`${name} did not start: the stand-ins that keep a site from starting a program of this machine are links, and the disk of the temp folder ${temp} takes none (${worded(err)}). Set ${variable} to a folder on a disk that takes links.`);
     return new Error(`${name} did not start: easyfontkit could not make the browser's profile in ${temp} (${worded(err)}). Set ${variable} to a folder this user may write in, with room to spare.`);
   };
-  let fresh;
+  let profile;
   try {
-    fresh = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-chrome-"));
+    profile = fs.mkdtempSync(path.join(temp, "easyfontkit-chrome-"));
   } catch (err) {
     throw unmade(err);
   }
-  const { profile, env = process.env, ...where } = tempOf(fresh);
   const started = { child: null, profile, singleton: "", crashHandler: null, made: { "": [] } };
   // A site can send the browser to mailto:, news: or snews:, which Chrome on
   // Linux hands on without asking: over the session bus to the desktop's
@@ -761,14 +769,21 @@ async function launch({ width, height }) {
   // none and a program it starts could open a window there: no DISPLAY, and
   // a Wayland display that is a socket in its profile that is never made
   // (unset, a Wayland program looks for the desktop's in XDG_RUNTIME_DIR
-  // too), and the stand-ins first on its PATH, then the folders of PATH
-  // that are whole paths, in their order: an empty entry, "." and every
-  // other folder given from the one the browser starts in are left out, so
-  // a program put there, as among files downloaded into the folder a run
-  // starts in, is not the one the browser starts by a name it looks up on
-  // PATH; where PATH holds no whole folder, they are /usr/bin and /bin
-  // (lib/program.js wholePath()). On macOS and Windows the browser asks
-  // the system, and the guard each page gets (openPage) is what holds there.
+  // too), and the stand-ins first on its PATH. On macOS and Windows the
+  // browser asks the system, and the guard each page gets (openPage) is what
+  // holds there.
+  //
+  // On every system the browser starts in its profile, a folder of the run's
+  // own, and never in the folder the run was started in, which can hold
+  // files from anywhere, as a folder of downloads does: what the browser, a
+  // library it loads or a program it starts reads by a name from no folder
+  // in particular is read from the folder the browser starts in. Until
+  // 0.2.1 that was the folder the run was started in. So each path it is
+  // given is whole: its profile, its temp folder (tempOf()) and the folders
+  // of its PATH, which are those the run's PATH gives as whole paths, in
+  // their order, after the stand-ins: an empty entry, "." and every other
+  // relative one are left out, and where PATH holds no whole folder they are
+  // /usr/bin and /bin, or none on Windows (lib/program.js wholePath()).
   let config;
   let standing = "";
   try {
@@ -776,7 +791,6 @@ async function launch({ width, height }) {
     preferencesIn(profile, started.made);
     if (STAND_INS) {
       standing = standIns(profile, started.made);
-      config.PATH = wholePath(process.env, { first: [standing] }).PATH;
       config.DBUS_SESSION_BUS_ADDRESS = `unix:path=${busPath(path.resolve(profile, "no-bus"))}`;
     }
   } catch (err) {
@@ -787,7 +801,7 @@ async function launch({ width, height }) {
     removeProfile(started, 10, 100);
     throw parted("the path of the stand-ins' folder", standing);
   }
-  const browserEnv = { ...env, ...config, BREAKPAD_DUMP_LOCATION: path.resolve(profile, "Crash Reports") };
+  const browserEnv = { ...wholePath({ ...process.env, ...tempOf(profile, temp) }, { first: standing ? [standing] : [] }), ...config, BREAKPAD_DUMP_LOCATION: path.join(profile, "Crash Reports") };
   // Behind a proxy that the environment names, the browser hands a name to
   // the proxy, and the resolver rule that fails the name of its report of
   // use (see --host-resolver-rules below) never sees it: the report went to
@@ -917,7 +931,7 @@ async function launch({ width, height }) {
         ...(process.getuid && process.getuid() === 0 ? ["--no-sandbox"] : []),
         "about:blank",
       ],
-      { stdio: ["ignore", "pipe", "pipe", "pipe", "pipe"], ...where, env: browserEnv },
+      { cwd: profile, stdio: ["ignore", "pipe", "pipe", "pipe", "pipe"], env: browserEnv },
     );
   } catch (error) {
     // Node gives some errors at once, as for a path that changed since it

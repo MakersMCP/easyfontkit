@@ -143,7 +143,7 @@ test("a CHROME_PATH that names no browser the system could start, as a path wher
   fs.mkdirSync(root, { recursive: true });
   const cases = [
     [{ PATH, CHROME_PATH: at("nothing", "chrome") }, `${NONE}: CHROME_PATH is ${at("nothing", "chrome")}, and there is no file there. ${POINT}`],
-    [{ PATH, CHROME_PATH: "chrome-not-there" }, `${NONE}: CHROME_PATH is chrome-not-there, and no program by that name is on your PATH. ${POINT}`],
+    [{ PATH, CHROME_PATH: "chrome-not-there" }, `${NONE}: CHROME_PATH is chrome-not-there, and no program by that name is in a folder your PATH gives as a whole path. ${POINT}`],
   ];
   if (process.platform !== "win32") {
     fs.mkdirSync(at("folder", "chrome"), { recursive: true });
@@ -166,6 +166,11 @@ test("a CHROME_PATH that names no browser the system could start, as a path wher
       // The system would take it for a script with nothing in it, which
       // ends at once and well.
       [{ PATH, CHROME_PATH: empty }, `chrome did not start: CHROME_PATH is ${empty}, an empty file, not a program. ${POINT}`],
+      // A whole path is read as path.resolve leaves it, as 0.2.0 read it: a
+      // slash at its end, or a folder that is not there before a .., names
+      // the same file.
+      ...["/", "/."].map((end) => [{ PATH, CHROME_PATH: `${empty}${end}` }, `chrome did not start: CHROME_PATH is ${empty}${end}, an empty file, not a program. ${POINT}`]),
+      [{ PATH, CHROME_PATH: `${at("gone")}/../empty/chrome` }, `chrome did not start: CHROME_PATH is ${at("gone")}/../empty/chrome, an empty file, not a program. ${POINT}`],
       [{ PATH, CHROME_PATH: script }, `chrome did not start: CHROME_PATH is ${script}, which could not be started: an interpreter or a loader it needs is not there, and its first line is "#!/nonexistent/interpreter". ${POINT}`],
       // A path that is not whole is refused, as the folder the browser
       // starts in would read it, with nothing there started: until 0.2.1 it
@@ -249,6 +254,9 @@ test("a browser is looked for in PATH's whole folders only, by each of its names
     [{ PATH: `there::${at("bin")}`, CHROME_PATH: "google-chrome" }, named],
     [{ PATH: `.:${at("bin")}`, CHROME_PATH: "./google-chrome" }, `${NONE}: CHROME_PATH is ./google-chrome, ${RELATIVE}. ${POINT}`],
     [{ PATH: `.:${at("bin")}`, CHROME_PATH: "there/google-chrome" }, `${NONE}: CHROME_PATH is there/google-chrome, ${RELATIVE}. ${POINT}`],
+    // A name that only a folder given from this one holds is on the user's
+    // PATH as their shell reads it, so the words say where it is looked for.
+    [{ PATH: `there:${at("empty")}`, CHROME_PATH: "google-chrome" }, `${NONE}: CHROME_PATH is google-chrome, and no program by that name is in a folder your PATH gives as a whole path. ${POINT}`],
   ]);
   // Each run started the one in the whole folder, by its whole path, and
   // the refused ones started nothing: five runs, each with the summary and

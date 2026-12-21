@@ -245,7 +245,7 @@ test("a folder the kit cannot be saved in is refused before the browser starts",
   }
 });
 
-test("an --out that is a broken link or a link loop is refused before the page is read", { skip: process.platform === "win32" && "no symlinks of this kind on Windows" }, () => {
+test("an --out that is a broken link, one that leads to a name its disk does not take among them, or a link loop is refused before the page is read", { skip: process.platform === "win32" && "no symlinks of this kind on Windows" }, () => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-link-"));
   const env = { ...process.env, CHROME_PATH: path.join(parent, "no-chrome") };
   const cli = (out) => spawnSync(process.execPath, [CLI, "acme.example", "--out", out], { encoding: "utf8", env });
@@ -260,12 +260,39 @@ test("an --out that is a broken link or a link loop is refused before the page i
     const below = cli(path.join(broken, "kit"));
     assert.equal(below.status, 1);
     assert.equal(below.stderr, `easyfontkit: ${broken} is a link to a folder that is not there, so ${path.join(broken, "kit")} cannot be made there. Pick another folder with --out.\n`);
+    // A link to a folder whose name, 99 letters of 3 bytes, this disk does
+    // not take, as one made on an NTFS disk that is not in place now: the
+    // system answers for the name, not for the folder, and the run went on
+    // to words of Node's or of a path too long.
+    const far = path.join(parent, "far");
+    fs.symlinkSync(path.join(parent, "\u65e5".repeat(99)), far);
+    assert.equal(cli(far).stderr, `easyfontkit: ${far} is a link to a folder that is not there. Pick another folder with --out.\n`);
+    assert.equal(cli(path.join(far, "kit")).stderr, `easyfontkit: ${far} is a link to a folder that is not there, so ${path.join(far, "kit")} cannot be made there. Pick another folder with --out.\n`);
     // A loop of links on the way to --out.
     fs.symlinkSync(path.join(parent, "b"), path.join(parent, "a"));
     fs.symlinkSync(path.join(parent, "a"), path.join(parent, "b"));
     const run2 = cli(path.join(parent, "a", "kit"));
     assert.equal(run2.status, 1);
     assert.equal(run2.stderr, `easyfontkit: ${path.join(parent, "a", "kit")} is not a folder this run can use. Pick another folder with --out.\n`);
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test("an --out with a .. in it is read as its text says, so the folder a run looks at is the one it saves in: a name before the .. that is no folder's, or that no disk takes, is left out with it, and a link before it is not followed", { skip: process.platform === "win32" && "no symlinks of this kind on Windows" }, () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-up-"));
+  const env = { ...process.env, CHROME_PATH: path.join(parent, "no-chrome") };
+  const cli = (out) => spawnSync(process.execPath, [CLI, "acme.example", "--out", out], { cwd: parent, encoding: "utf8", env }).stderr;
+  try {
+    // Until 0.2.1 the first stopped with Node's ENAMETOOLONG, and the last
+    // was looked at beside the link and saved beside where the link leads.
+    for (const out of [`${"\u65e5".repeat(86)}/../kit`, "gone/../kit"]) assert.match(cli(out), /^easyfontkit: No Chrome, Chromium, Edge or Brave found: CHROME_PATH is /, out);
+    fs.mkdirSync(path.join(parent, "elsewhere", "there"), { recursive: true });
+    fs.symlinkSync(path.join("elsewhere", "there"), path.join(parent, "link"));
+    fs.mkdirSync(path.join(parent, "site"));
+    fs.writeFileSync(path.join(parent, "site", "index.html"), "mine");
+    assert.equal(cli("link/../site"), "easyfontkit: site is not empty and holds no earlier font kit. Pick another folder with --out.\n");
+    assert.deepEqual(fs.readdirSync(parent).sort(), ["elsewhere", "link", "site"], "nothing was made");
   } finally {
     fs.rmSync(parent, { recursive: true, force: true });
   }

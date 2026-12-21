@@ -214,25 +214,30 @@ function look(file, depth = 0) {
   return { what: "", none: false };
 }
 
+// The place of a CHROME_PATH that is a path but not a whole one, or null.
+const relativePlace = (value) => (isBare(value) || path.isAbsolute(value) ? null : { file: "", name: path.basename(value), value, what: RELATIVE, none: true });
+
 // Where this run's browser is: { file, name, value, where, what, none }, or
 // null when there is none at all. `value` is what CHROME_PATH holds when it
 // is set, which names the browser by its whole path or by a name looked for
-// in PATH's whole folders, on Windows with each extension of PATHEXT too
+// in PATH's whole folders, on Windows with .com and .exe after it too
 // (lib/program.js); a path that is not whole is refused, as the folder the
-// browser starts in would read it. Else the browser is looked for
-// where macOS and Windows install it, and on Linux in PATH's whole folders
-// by each of its names: the first this user may run, or the first thing by
-// such a name, to say what is wrong with it. `where` says where it was found
-// then. `what` says what keeps it from being a program this user may run, ""
-// when nothing does, and `none` that nothing is there to start.
+// browser starts in would read it (browserRefused()). Else the browser is
+// looked for where macOS and Windows install it, and on Linux in PATH's
+// whole folders by each of its names: the first this user may run, or the
+// first thing by such a name, to say what is wrong with it. `where` says
+// where it was found then. `what` says what keeps it from being a program
+// this user may run, "" when nothing does, and `none` that nothing is there
+// to start.
 function chromePlace() {
   const value = process.env.CHROME_PATH;
   if (value) {
+    const refused = relativePlace(value);
+    if (refused) return refused;
     const set = programPath(value);
-    if (set.relative) return { file: "", name: path.basename(value), value, what: RELATIVE, none: true };
     if (set.missing) {
       const { other } = lookOnPath(value);
-      if (!other) return { file: "", name: value, value, what: "and no program by that name is on your PATH", none: true };
+      if (!other) return { file: "", name: value, value, what: "and no program by that name is in a folder your PATH gives as a whole path", none: true };
       return { file: other, name: path.basename(other), value, ...look(other) };
     }
     return { file: set.file, name: path.basename(set.file), value, ...look(set.file) };
@@ -278,6 +283,15 @@ function cannotStart(place, what = place.what) {
   // A file that was found is there, unless it went since.
   const is = what.startsWith("and ") ? `gone: ${what.slice(4)}` : what;
   return `${lead}: ${place.file}, the ${place.name} ${place.where}, is ${is}. ${FIX.found}`;
+}
+
+// The refusal of a CHROME_PATH that is a path but not a whole one, or null:
+// told by its form alone, with no look at the disk, so it is held as the run
+// takes its parameters (easyfontkit.js held()), with exit code 1, as a run
+// whose browser cannot start ends, and a --params-once file stays.
+function browserRefused() {
+  const place = process.env.CHROME_PATH && relativePlace(process.env.CHROME_PATH);
+  return place ? Object.assign(new Error(cannotStart(place)), { exitCode: 1 }) : null;
 }
 
 // The message for a browser that was there to start and did not start:
@@ -557,4 +571,4 @@ function ownSandbox(file, pids = [], proc = "/proc") {
   });
 }
 
-module.exports = { NOTHING, SHORT, chromePlace, findChrome, cannotStart, couldNotStart, endedEarly, worded, quoted, ownSandbox, lowLimits };
+module.exports = { NOTHING, SHORT, chromePlace, browserRefused, findChrome, cannotStart, couldNotStart, endedEarly, worded, quoted, ownSandbox, lowLimits };
