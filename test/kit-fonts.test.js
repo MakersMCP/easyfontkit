@@ -285,7 +285,7 @@ test("an --out with a .. in it is read as its text says, so the folder a run loo
   const cli = (out) => spawnSync(process.execPath, [CLI, "acme.example", "--out", out], { cwd: parent, encoding: "utf8", env }).stderr;
   try {
     // Until 0.2.1 the first stopped with Node's ENAMETOOLONG, and the last
-    // was looked at beside the link and saved beside where the link leads.
+    // was looked at beside where the link leads and saved beside the link.
     for (const out of [`${"\u65e5".repeat(86)}/../kit`, "gone/../kit"]) assert.match(cli(out), /^easyfontkit: No Chrome, Chromium, Edge or Brave found: CHROME_PATH is /, out);
     fs.mkdirSync(path.join(parent, "elsewhere", "there"), { recursive: true });
     fs.symlinkSync(path.join("elsewhere", "there"), path.join(parent, "link"));
