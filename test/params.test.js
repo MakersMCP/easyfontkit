@@ -944,13 +944,9 @@ test("a host that would give the folder by default a name past the 255 bytes a d
   assert.ok(!fs.existsSync(path.join(dir, `easyfontkit-${"a".repeat(243)}`)));
 });
 
-test("an --out that holds a name past the 255 bytes a disk takes in one name, in ASCII, in an e with an accent or in an emoji, is refused before the --params-once file goes, so the file stays as it was, in the kit's words and with exit code 1, from the flags as from the parameters, where the run took it, removed the file and refused the folder as it looked at it; with a name of 255 bytes the run goes on to its browser, the file removed", () => {
-  for (const [fits, over] of [
-    ["o".repeat(255), "o".repeat(256)],
-    [`${"é".repeat(127)}a`, "é".repeat(128)],
-    [`${"\u{1f600}".repeat(63)}abc`, "\u{1f600}".repeat(64)],
-  ]) {
-    const said = `--out holds a name of 256 bytes, ${cut(over)}, longer than the 255 a disk takes in one name. Pick another folder with --out.`;
+test("an --out that holds a name past the 255 characters of UTF-16 any disk takes in one name, in ASCII, in an e with an accent or in an emoji, is refused before the --params-once file goes, so the file stays as it was, in the kit's words and with exit code 1, from the flags as from the parameters, where the run took it, removed the file and refused the folder as it looked at it", () => {
+  for (const over of ["o".repeat(256), "é".repeat(256), "\u{1f600}".repeat(128)]) {
+    const said = `--out holds a name of 256 characters, ${cut(over)}, longer than the 255 a disk takes in one name. Pick another folder with --out.`;
     const out = path.join(dir, over, "kit");
     const flags = kit(["acme.example", "--out", out]);
     assert.equal(flags.status, 1, flags.stderr);
@@ -963,16 +959,61 @@ test("an --out that holds a name past the 255 bytes a disk takes in one name, in
     assert.equal(r.stderr, `easyfontkit: ${words}\n`);
     assert.deepEqual(JSON.parse(r.stdout), { ok: false, error: words });
     assert.ok(fs.readFileSync(file).equals(bytes), "the file is as it was");
-    // A name of 255 bytes is one a disk takes: the run goes on past its
-    // folder, which it makes only once the page is read, to the browser that
-    // is not there.
-    const fitsOut = path.join(dir, fits, "kit");
-    const job = write("fits-out.json", { url: "acme.example", out: fitsOut });
+  }
+});
+
+// What the disk of `folder` takes in one name, asked as the kit asks it.
+const takes = (folder, name) => {
+  try {
+    fs.lstatSync(path.join(folder, name));
+  } catch (err) {
+    return err.code === "ENOENT";
+  }
+  return true;
+};
+
+test("a name in --out that is not longer than any disk takes is left to its own disk, asked before any browser starts: of 255 bytes it is taken here, and of 256 and of 99 Japanese letters it is told in the kit's words, where the folder it goes in is there and where it is still to be made", { skip: takes(dir, "é".repeat(128)) && "the disk of the temp folder takes a name of 256 bytes" }, () => {
+  for (const [fits, over] of [
+    ["o".repeat(255), "日".repeat(99)],
+    [`${"é".repeat(127)}a`, "é".repeat(128)],
+    [`${"\u{1f600}".repeat(63)}abc`, "\u{1f600}".repeat(64)],
+  ]) {
+    for (const out of [over, `new/${over}/kit`, path.join(dir, "new", "of it", over)]) {
+      const job = write("disk-out.json", { url: "acme.example", out });
+      const r = kit(["--params-once", job]);
+      assert.equal(r.status, 1, r.stderr);
+      assert.equal(r.stderr, `easyfontkit: The kit's folder holds a name of ${Buffer.byteLength(over)} bytes, ${cut(over)}, longer than its disk takes. Pick another folder with --out, and ${asNamed(job)} was removed.\n`);
+      assert.ok(!fs.existsSync(job));
+    }
+    // The run goes on past its folder, which it makes only once the page is
+    // read, to the browser that is not there.
+    const job = write("fits-out.json", { url: "acme.example", out: `new/${fits}/kit` });
     const ok = kit(["--params-once", job]);
     assert.equal(ok.status, 1, ok.stderr);
     assert.match(first(ok.stderr), /^easyfontkit: No Chrome, Chromium, Edge or Brave found: CHROME_PATH is .*, and .* was removed\.$/);
-    assert.ok(!fs.existsSync(job));
-    assert.ok(!fs.existsSync(path.join(dir, fits)), "no folder made");
+  }
+  assert.ok(!fs.existsSync(path.join(dir, "new")), "no folder made");
+});
+
+test("on an NTFS disk, which takes 255 characters in a name on Linux too, a run from a folder named in 99 Japanese letters, into one of 255 letters of two bytes, goes on to its browser, as with 0.2.0", { skip: ["mkntfs", "ntfs-3g", "fusermount"].some((tool) => spawnSync("sh", ["-c", `command -v ${tool}`]).status !== 0) && "mkntfs, ntfs-3g or fusermount is not on this system" }, (t) => {
+  const image = path.join(dir, "names.img");
+  const mount = path.join(dir, "names-ntfs");
+  fs.mkdirSync(mount);
+  fs.closeSync(fs.openSync(image, "w"));
+  fs.truncateSync(image, 24 * 1048576);
+  const formatted = spawnSync("mkntfs", ["-F", "-f", "-Q", image], { encoding: "utf8" });
+  assert.equal(formatted.status, 0, formatted.stderr);
+  const mounted = spawnSync("ntfs-3g", ["-o", `uid=${process.getuid()},gid=${process.getgid()}`, image, mount], { encoding: "utf8" });
+  if (mounted.status !== 0) return t.skip(`ntfs-3g could not mount the image here: ${mounted.stderr.trim()}`);
+  try {
+    const start = path.join(mount, "日".repeat(99));
+    fs.mkdirSync(start);
+    for (const args of [["acme.example"], ["acme.example", "--out", "é".repeat(255)], ["acme.example", "--out", path.join(mount, "\u{1f600}".repeat(127), "日".repeat(255))]]) {
+      const r = kit(args, { cwd: start });
+      assert.match(first(r.stderr), /^easyfontkit: No Chrome, Chromium, Edge or Brave found: CHROME_PATH is /, args.join(" "));
+    }
+  } finally {
+    spawnSync("fusermount", ["-u", "-z", mount]);
   }
 });
 
@@ -1008,6 +1049,26 @@ test("an --out of more than 3787 bytes, and a TMPDIR of more than 4042, each the
     assert.deepEqual(JSON.parse(r.stdout), { ok: false, error: words });
     assert.ok(fs.readFileSync(file).equals(bytes), "the file is as it was");
   }
+  // A folder given from the one the run starts in counts with it, the one
+  // by default as well.
+  const start = sized(dir, 3785, true);
+  for (const [object, named, size] of [
+    [{ url: "acme.example", out: "kit" }, "The folder --out gives, kit,", 3789],
+    [{ url: "acme.example" }, "The folder by default, easyfontkit-acme.example,", 3810],
+  ]) {
+    const said = `${named} is ${size} bytes once the folder easyfontkit runs in is put before it, and easyfontkit takes a folder's path of up to 3787, as it makes paths of up to 308 bytes more inside it and the system takes none longer than 4095. Pick a folder with a shorter path with --out.`;
+    const flags = kit(object.out ? [object.url, "--out", object.out] : [object.url], { cwd: start });
+    assert.equal(flags.status, 1, flags.stderr);
+    assert.equal(flags.stderr, `easyfontkit: ${said}\n`);
+    const file = write("deep-start.json", object);
+    const bytes = fs.readFileSync(file);
+    const r = kit(["--params-once", file], { cwd: start });
+    assert.equal(r.status, 1, r.stderr);
+    assert.equal(r.stderr, `easyfontkit: ${said.slice(0, -1)}, and ${asNamed(file)} was left as it was.\n`);
+    assert.ok(fs.readFileSync(file).equals(bytes), "the file is as it was");
+  }
+  const fits = kit(["acme.example", "--out", "k"], { cwd: start });
+  assert.match(first(fits.stderr), /^easyfontkit: No Chrome, Chromium, Edge or Brave found: CHROME_PATH is /);
   // At the bounds the run takes them and goes on to the browser that is not
   // there, which it looks for before it makes anything in either folder.
   for (const [object, env] of [

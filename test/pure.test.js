@@ -269,8 +269,8 @@ const CORPUS = [
   { object: { url: "a".repeat(300) } },
   { argv: ["a".repeat(300)] },
   { object: { url: "a".repeat(300), out: "fonts/a" } },
-  // An --out with a name past 255 bytes, and one of 255.
-  { object: { url: "acme.com", out: `fonts/${"\u{1f600}".repeat(64)}` } },
+  // An --out with a name past 255 characters, and one of 255 bytes.
+  { object: { url: "acme.com", out: `fonts/${"\u{1f600}".repeat(128)}` } },
   { argv: ["acme.com", "--out", "o".repeat(256)] },
   { argv: ["acme.com", "--out", `${"\u00e9".repeat(127)}a`] },
   // An --out at the most easyfontkit takes, 3787 bytes, and past it.

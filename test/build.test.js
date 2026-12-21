@@ -132,18 +132,18 @@ test("with no --out, build refuses an address whose host would give the folder b
   }
 });
 
-test("build refuses an --out that holds a name past the 255 bytes a disk takes in one name, its last or one on the way, in the kit's words and with exit code 1, as the run refused that folder once its parameters were taken, and takes one of 255 bytes: in ASCII, in an e with an accent of two bytes and in an emoji of four", () => {
+test("build refuses an --out that holds a name past the 255 characters of UTF-16 any disk takes in one name, its last or one on the way, in the kit's words and with exit code 1, and takes one of 255, however many bytes: in ASCII, in an e with an accent and in an emoji, as NTFS takes it", () => {
   for (const [fits, over] of [
     ["o".repeat(255), "o".repeat(256)],
-    [`${"\u00e9".repeat(127)}a`, "\u00e9".repeat(128)],
-    [`${"\u{1f600}".repeat(63)}abc`, "\u{1f600}".repeat(64)],
+    ["\u00e9".repeat(255), "\u00e9".repeat(256)],
+    [`${"\u{1f600}".repeat(127)}a`, "\u{1f600}".repeat(128)],
   ]) {
-    assert.deepEqual([Buffer.byteLength(fits), Buffer.byteLength(over)], [255, 256]);
+    assert.deepEqual([fits.length, over.length], [255, 256]);
     for (const out of [fits, `fonts/${fits}`, `/srv/${fits}/kit`]) {
       assert.ok(judged(() => readObject({ url: "acme.com", out })).taken, out);
       assert.ok(judged(() => readArgv(["acme.com", "--out", out])).taken, out);
     }
-    const refused = { refused: `--out holds a name of 256 bytes, ${cut(over)}, longer than the 255 a disk takes in one name. Pick another folder with --out.`, exitCode: 1 };
+    const refused = { refused: `--out holds a name of 256 characters, ${cut(over)}, longer than the 255 a disk takes in one name. Pick another folder with --out.`, exitCode: 1 };
     for (const out of [over, `fonts/${over}`, `/srv/${over}/kit`, `${over}/`]) {
       assert.deepEqual(judged(() => readObject({ url: "acme.com", out })), refused, out);
       assert.deepEqual(judged(() => readArgv(["acme.com", "--out", out])), refused, out);

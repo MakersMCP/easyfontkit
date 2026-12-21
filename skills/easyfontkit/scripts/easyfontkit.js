@@ -55,12 +55,15 @@ const SWITCHES = new Map(SWITCH_NAMES.map((name) => [`--${name}`, name]));
 // address: the command line held a value to 128 KiB by itself, and the
 // parameters hold one to 64 MiB.
 const ADDRESS_MOST = 8192;
-// The most a disk takes in one name of a path, 255: bytes on Linux's disks,
-// characters of UTF-16 on NTFS. The folder by default, easyfontkit-<host>,
-// is named in ASCII alone, so both count it alike, and a host of 244
+// The most any disk takes in one name of a path, 255 characters of UTF-16,
+// as NTFS counts them, on Linux too; ext4 and APFS take 255 bytes, which
+// no longer name fits in. The folder by default, easyfontkit-<host>, is
+// named in ASCII alone, so both count it alike, and a host of 244
 // characters or more, as a name of the network can have, makes it longer.
-// A name in --out, its last or one on the way, is held to 255 bytes as
-// well, as Linux's disks count it, on every system. Until 0.2.1 such a run
+// A name in --out, its last or one on the way, is held to the same here,
+// where nothing on a disk is read; one its own disk does not take, as 256
+// bytes in fewer characters on ext4, is told as the run looks at the folder,
+// before any browser starts (lib/kit.js pastDisk()). Until 0.2.1 such a run
 // went on once its parameters were taken, a --params-once file removed,
 // and was refused as it looked at the folder.
 const NAME_MOST = 255;
@@ -196,14 +199,37 @@ function build(r) {
     // A name in --out as it is given, parted by the system's separators, \
     // and / on Windows, so the folder the run would start in, whose names a
     // disk took, is not looked at.
-    const name = raw.out.split(path.sep === "\\" ? /[\\/]/ : "/").find((each) => bytes(each) > NAME_MOST);
-    if (name !== undefined) throw Object.assign(new Error(`--out holds a name of ${bytes(name)} bytes, ${cut(name)}, longer than the ${NAME_MOST} a disk takes in one name. Pick another folder with --out.`), { exitCode: 1 });
+    const name = raw.out.split(path.sep === "\\" ? /[\\/]/ : "/").find((each) => each.length > NAME_MOST);
+    if (name !== undefined) throw Object.assign(new Error(`--out holds a name of ${name.length} characters, ${cut(name)}, longer than the ${NAME_MOST} a disk takes in one name. Pick another folder with --out.`), { exitCode: 1 });
   }
   return { ...options, out: raw.out, url: r.inputs[0] };
 }
 
 // The options a command line gives.
 const parse = (argv) => build(readArgv(argv));
+
+// An error with exit code 1 where the kit's folder, given or by default, is
+// longer than PATH_MOST bytes as a whole path, with the folder easyfontkit
+// runs in put before a relative one, or null: build() reads the value alone,
+// so a short --out given from a deep folder went on to its browser and could
+// fail in Node's own words once the page was read. Asked for as the
+// parameters are taken, so a --params-once file stays where it is refused.
+// A folder the run cannot make whole, as from one that was removed before
+// the run started, is left to makeFontKit(), which says so.
+function folderTooLong({ out, url }) {
+  const dir = out === undefined ? defaultFolder(normalizeUrl(url)) : out;
+  let whole;
+  try {
+    whole = path.resolve(dir);
+  } catch {
+    return null;
+  }
+  const size = Buffer.byteLength(whole);
+  if (size <= PATH_MOST) return null;
+  const what = out === undefined ? `The folder by default, ${cut(dir)},` : `The folder --out gives, ${cut(dir)},`;
+  const as = path.isAbsolute(dir) ? "as a whole path" : "once the folder easyfontkit runs in is put before it";
+  return Object.assign(new Error(`${what} is ${size} bytes ${as}, and easyfontkit takes a folder's path of up to ${PATH_MOST}, as it makes paths of up to ${OUT_ROOM} bytes more inside it and the system takes none longer than ${WHOLE_MOST}. Pick a folder with a shorter path with --out.`), { exitCode: 1 });
+}
 
 // The folder as the summary names it: whole when it is, else from the
 // folder the run was started in after ./, so no folder's name reads as an
@@ -307,10 +333,11 @@ async function main() {
   const params = spellingAt(argv, VALUED) >= 0;
   const { makeFontKit, stopRuns } = require("./lib/kit");
   // The temp folder's path, the length of a path as the environment gives
-  // it, held with the values' checks, after them (lib/chrome.js).
+  // it, and the kit's folder with the one the run starts in before it, held
+  // with the values' checks, after them (lib/chrome.js, folderTooLong()).
   const { tempTooLong } = require("./lib/chrome");
-  const temp = (taken) => {
-    const refused = taken.help || taken.version ? null : tempTooLong();
+  const held = (taken) => {
+    const refused = taken.help || taken.version ? null : tempTooLong() || folderTooLong(taken);
     if (refused) throw refused;
     return taken;
   };
@@ -324,10 +351,10 @@ async function main() {
       // refusal says (lib/params.js takeParams()).
       options = await takeParams(form, (object) => {
         json = object.json === true;
-        return temp(build(readObject(object)));
+        return held(build(readObject(object)));
       });
     } else {
-      options = temp(parse(argv));
+      options = held(parse(argv));
     }
   } catch (err) {
     // Asked for JSON, a caller reading stdout gets a wrong argument as JSON

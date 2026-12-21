@@ -32,6 +32,7 @@ const { SOURCE_NAMES } = require("./license");
 const { indexed, styleWords, words } = require("./match");
 const { setTimeLimit, sleep } = require("./time");
 const { normalizeUrl, defaultFolder } = require("./address");
+const { cut: cutShort } = require("./params");
 const { md, mdAddress, mdLine, codeSpan, cssString, toJson } = require("./text");
 const version = require("./version");
 
@@ -190,6 +191,30 @@ function checkFolder(dir) {
   }
 }
 
+// Why there can be no folder at `target` on the disk it would be on, in
+// words that follow its name, or null: a name on the way to it from `at`,
+// the nearest folder that is there, is longer than that disk takes, 255
+// bytes on ext4 and APFS and 255 characters of UTF-16 on NTFS, on Linux
+// too, or the path is longer than the system does, as macOS takes one of
+// 1023 bytes. The disk is asked: lstat answers ENAMETOOLONG where mkdir
+// would, and makes nothing. A name past a folder that is not there is not
+// looked at, so each is asked for right under the one that is. No disk takes
+// less than 143 bytes in a name (eCryptfs), so a shorter one is not at fault.
+const NAME_LEAST = 143;
+function pastDisk(at, target) {
+  const past = (file) => {
+    try {
+      fs.lstatSync(file);
+      return false;
+    } catch (err) {
+      return err.code === "ENAMETOOLONG";
+    }
+  };
+  const name = path.relative(at, target).split(path.sep).find((each) => each && past(path.join(at, each)));
+  if (name !== undefined && Buffer.byteLength(name) > NAME_LEAST) return `holds a name of ${Buffer.byteLength(name)} bytes, ${cutShort(name)}, longer than its disk takes`;
+  return name !== undefined || past(target) ? `is ${Buffer.byteLength(target)} bytes as a whole path, longer than the system takes` : null;
+}
+
 function lookAtFolder(dir) {
   const target = path.resolve(dir);
   const shownAt = (at) => (at === target ? dir : path.isAbsolute(dir) ? at : path.relative(process.cwd(), at) || ".");
@@ -201,8 +226,8 @@ function lookAtFolder(dir) {
       stat = fs.statSync(at);
       break;
     } catch (err) {
-      // A path this run cannot use at all: a link loop, a name too long.
-      if (err.code === "ELOOP" || err.code === "ENAMETOOLONG") throw new Error(`${dir} is not a folder this run can use. Pick another folder with --out.`);
+      // A path this run cannot use at all: a link loop.
+      if (err.code === "ELOOP") throw new Error(`${dir} is not a folder this run can use. Pick another folder with --out.`);
       // A link whose target is missing, at --out or on the way to it: statSync
       // finds nothing there, as for a folder not made yet, but mkdir cannot
       // make it, and would fail only once the page has been read.
@@ -211,11 +236,14 @@ function lookAtFolder(dir) {
       }
       // ENOTDIR: a file on the way. EACCES/EPERM: a folder on the way this
       // user may not enter. Both are found one level up, where the message
-      // is plain, instead of as a raw system error later.
-      if (!["ENOENT", "ENOTDIR", "EACCES", "EPERM"].includes(err.code) || path.dirname(at) === at) throw err;
+      // is plain, instead of as a raw system error later. ENAMETOOLONG: a
+      // name its disk does not take, or the path, told below (pastDisk()).
+      if (!["ENOENT", "ENOTDIR", "EACCES", "EPERM", "ENAMETOOLONG"].includes(err.code) || path.dirname(at) === at) throw err;
       at = path.dirname(at);
     }
   }
+  const past = pastDisk(at, target);
+  if (past) throw new Error(`The kit's folder ${past}. Pick another folder with --out.`);
   if (!stat.isDirectory()) throw new Error(`${shownAt(at)} is not a folder${thenAt(at)}. Pick another folder with --out.`);
   try {
     fs.accessSync(at, fs.constants.W_OK | fs.constants.X_OK | (at === target ? fs.constants.R_OK : 0));
