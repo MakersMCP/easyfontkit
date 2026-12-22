@@ -2389,7 +2389,9 @@ test("SKILL.md quotes the refusals of a run whose folder, or one on its way, is 
     "The kit goes only into the folder easyfontkit looked at before it opened the page.",
     "An earlier kit in either folder stays as it was, and a hidden folder of the run's in the one it looked at goes with the next run that saves a kit there.",
     "Nobody but you may write in the hidden folder where the new kit waits until it is whole, also where your umask lets others write in what you make.",
-    "so such a temp folder's path takes up to 4025 bytes; and where its disk gives every folder the same mode too, as Linux mounts an NTFS one, the profile is made in `/tmp` or `/var/tmp`.",
+    "There the profile is a folder inside the one it would be, under a name made anew for each run, so a folder put at the name the temp folder shows is not taken for it, and the run removes it only while it is the one it made.",
+    "The path of such a temp folder takes up to 4025 bytes; and where its disk gives every folder the same mode too, as Linux mounts an NTFS one, the profile is made in `/tmp` or `/var/tmp`.",
+    "The machine's list of processes shows the profile's name while the browser runs, so a temp folder that only you may write in is safer still.",
   ]) assert.ok(words("README.md").includes(said), said);
 });
 
