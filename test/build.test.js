@@ -132,7 +132,7 @@ test("with no --out, build refuses an address whose host would give the folder b
   }
 });
 
-test("build refuses an --out that holds a name past the 255 characters of UTF-16 any disk takes in one name, its last or one on the way, in the kit's words and with exit code 1, and takes one of 255, however many bytes: in ASCII, in an e with an accent and in an emoji, as NTFS takes it", () => {
+test("build refuses an --out that holds a name past the 255 characters of UTF-16 easyfontkit takes in one name, its last or one on the way, in the kit's words and with exit code 1, and takes one of 255, however many bytes: in ASCII, in an e with an accent and in an emoji, as NTFS takes it", () => {
   for (const [fits, over] of [
     ["o".repeat(255), "o".repeat(256)],
     ["\u00e9".repeat(255), "\u00e9".repeat(256)],

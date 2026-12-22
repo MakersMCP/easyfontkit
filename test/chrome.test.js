@@ -78,6 +78,42 @@ exit 3
   }
 });
 
+// Node 24's fs.rmSync gives up without an error, and leaves the folder, once
+// something in it is gone before it comes to it, as when a helper of the
+// browser's that is ending removes its own files, and its retries do not wait.
+test("the browser's profile goes though the first removals of it end without a word, or say that something in it is still used, and leave it, and one that says the folder may not be changed is not tried again", { skip: process.platform === "win32" && "the browser here is a shell script" }, (t) => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-stays-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const chrome = path.join(parent, "chrome");
+  fs.writeFileSync(chrome, "#!/bin/sh\nexit 3\n", { mode: 0o755 });
+  const temp = path.join(parent, "tmp");
+  fs.mkdirSync(temp);
+  const preload = path.join(parent, "removals.js");
+  const asked = path.join(parent, "asked");
+  for (const [answers, left] of [
+    [["", ""], 3],
+    [["ENOTEMPTY", "", "EBUSY"], 4],
+    [["EACCES"], 1],
+  ]) {
+    fs.writeFileSync(preload, `const fs = require("node:fs");
+const answers = ${JSON.stringify(answers)};
+const real = fs.rmSync;
+fs.rmSync = (at, ...rest) => {
+  if (!/^easyfontkit-chrome-\\w{6}$/.test(require("node:path").basename(String(at)))) return real(at, ...rest);
+  fs.appendFileSync(${JSON.stringify(asked)}, "x");
+  if (!answers.length) return real(at, ...rest);
+  const code = answers.shift();
+  if (code) throw Object.assign(new Error(code), { code });
+};
+`);
+    fs.rmSync(asked, { force: true });
+    const run = spawnSync(process.execPath, ["-r", preload, CLI, "http://127.0.0.1:9/", "--out", path.join(parent, "out")], { encoding: "utf8", env: { ...process.env, CHROME_PATH: chrome, TMPDIR: temp }, timeout: 60_000 });
+    assert.match(run.stderr, /^easyfontkit: chrome did not start: CHROME_PATH is .*, which ended before it answered/);
+    assert.equal(fs.readFileSync(asked, "utf8").length, left, JSON.stringify(answers));
+    assert.deepEqual(fs.readdirSync(temp), [], JSON.stringify(answers));
+  }
+});
+
 test("the line of user-dirs.dirs that names the browser's download folder is written only for a path the file can hold: none with a line feed in it, and none that makes the line longer than the 511 bytes the browser reads of one, its escapes counted", () => {
   // 511 bytes less XDG_DOWNLOAD_DIR=, the two quotes and the line feed.
   const most = 511 - 17 - 3;
@@ -375,6 +411,14 @@ test("on Linux, a temp folder whose path has a : in it, which parts the folders 
   const run = spawnSync("/bin/sh", ["-c", 'cd "$1" && rmdir "$1" && shift && exec "$@"', "sh", gone, process.execPath, path.resolve(__dirname, "../skills/easyfontkit/scripts/easyfontkit.js"), "http://127.0.0.1:9/", "--out", out], { encoding: "utf8", env: { ...process.env, CHROME_PATH: chrome, TMPDIR: "tmp" }, timeout: 60_000 });
   assert.equal(run.status, 1, run.stderr);
   assert.equal(run.stderr, "easyfontkit: chrome did not start: easyfontkit could not make the browser's profile in tmp, as the folder the run was started in is gone. Set TMPDIR to the full path of a folder this user may write in, with room to spare.\n");
+  // One whose path the system does not give is told as that, and not as gone.
+  const unnamed = path.join(parent, "unnamed.js");
+  for (const [code, why] of [["EPERM", "the system does not give the path of the folder the run was started in (EPERM)"], ["ENOBUFS", "the folder the run was started in has a path longer than the system takes"]]) {
+    fs.writeFileSync(unnamed, `process.cwd = () => {\n  throw Object.assign(new Error("${code}: uv_cwd"), { code: "${code}", syscall: "uv_cwd" });\n};\n`);
+    const kept = spawnSync(process.execPath, ["-r", unnamed, path.resolve(__dirname, "../skills/easyfontkit/scripts/easyfontkit.js"), "http://127.0.0.1:9/", "--out", out], { encoding: "utf8", env: { ...process.env, CHROME_PATH: chrome, TMPDIR: "tmp" }, timeout: 60_000 });
+    assert.equal(kept.stderr, `easyfontkit: chrome did not start: easyfontkit could not make the browser's profile in tmp, as ${why}. Set TMPDIR to the full path of a folder this user may write in, with room to spare.\n`);
+    assert.equal(kept.status, 1);
+  }
   assert.equal(fs.existsSync(started), false, "the browser was not started");
   assert.equal(fs.existsSync(out), false, "no out folder");
 });

@@ -54,6 +54,17 @@ const TEMP_MOST = 4095 - PROFILE_ROOM;
 const TEMP_NAMES = process.platform === "win32" ? ["TEMP", "TMP"] : ["TMPDIR", "TMP", "TEMP"];
 const tempVariable = () => TEMP_NAMES.find((name) => process.env[name]) || TEMP_NAMES[0];
 
+// Why the folder the run was started in names nothing for it, by the code the
+// system gave for its path, and where to run it from: it was removed, as from
+// another shell; its path is longer than the system gives, past 4095 bytes;
+// or the system keeps it from the run, as macOS the path of a folder the
+// terminal has no permission for (EPERM).
+function startSaid(code) {
+  if (code === "ENOENT") return { why: "the folder the run was started in is gone", from: "a folder that is there" };
+  if (["ENOBUFS", "ERANGE", "ENAMETOOLONG"].includes(code)) return { why: "the folder the run was started in has a path longer than the system takes", from: "a folder nearer the root" };
+  return { why: `the system does not give the path of the folder the run was started in (${code})`, from: "another folder" };
+}
+
 // An error with exit code 1 for a temp folder whose whole path is longer
 // than TEMP_MOST bytes, or null. One the run cannot make whole, as from a
 // folder that was removed before the run started, is left to launch(),
@@ -270,19 +281,39 @@ function singletonOf(profile) {
   return "";
 }
 
-// A browser's profile and its socket folder, once the browser has ended,
-// each removal tried again a few times with the given delay.
-function removeProfile({ profile, singleton, made }, maxRetries, retryDelay) {
+// Removes a folder, or a file, with all it holds, and returns whether it is
+// gone. What is still used, or goes as the removal comes to it, as the files
+// of a browser's helper that is ending, is tried again up to `retries` times,
+// `delay` ms longer after each, and the folder is looked for after each try:
+// Node 24's rmSync gives up without an error, and leaves the folder, once
+// something in it is gone before it comes to it, and its own retries do not
+// wait.
+const AGAIN = new Set(["EBUSY", "EMFILE", "ENFILE", "ENOENT", "ENOTEMPTY", "EPERM"]);
+function removed(folder, retries, delay) {
+  for (let tries = 1; ; tries++) {
+    let code = "";
+    try {
+      fs.rmSync(folder, { recursive: true, force: true });
+    } catch (err) {
+      code = err.code;
+    }
+    try {
+      fs.lstatSync(folder);
+    } catch (err) {
+      if (err.code === "ENOENT") return true;
+    }
+    if (tries > retries || (code && !AGAIN.has(code))) return false;
+    pause(delay * tries);
+  }
+}
+
+// A browser's profile and its socket folder, once the browser has ended.
+function removeProfile({ profile, singleton, made }, retries, delay) {
   for (const [folder, names] of [
     [profile, made],
     [singleton, {}],
   ]) {
-    if (!folder) continue;
-    try {
-      fs.rmSync(folder, { recursive: true, force: true, maxRetries, retryDelay });
-    } catch {
-      removeTree(folder, names);
-    }
+    if (folder && !removed(folder, retries, delay)) removeTree(folder, names);
   }
 }
 
@@ -761,8 +792,8 @@ async function launch(size, { rule = null } = {}) {
   let temp;
   try {
     temp = path.resolve(os.tmpdir());
-  } catch {
-    throw new Error(`${name} did not start: easyfontkit could not make the browser's profile in ${os.tmpdir()}, as the folder the run was started in is gone. Set ${variable} to the full path of a folder this user may write in, with room to spare.`);
+  } catch (err) {
+    throw new Error(`${name} did not start: easyfontkit could not make the browser's profile in ${os.tmpdir()}, as ${startSaid(err.code).why}. Set ${variable} to the full path of a folder this user may write in, with room to spare.`);
   }
   // The folders of PATH are parted by its delimiter, so the folder of
   // stand-ins in a temp folder whose path has one in it could not come first
@@ -1742,4 +1773,4 @@ async function currentAddress(cdp) {
   }
 }
 
-module.exports = { findChrome, launch, killBrowsers, connect, openPage, stoppedAnswering, navigate, currentAddress, triedSoFar, handedOut, tempTooLong, proxyFailure, proxyNotes, downloadLine, GUARD_WORLD, STAND_INS, HANDLERS, CLOSED_UNDER, TEMP_MOST };
+module.exports = { findChrome, launch, killBrowsers, connect, openPage, stoppedAnswering, navigate, currentAddress, triedSoFar, handedOut, startSaid, tempTooLong, removed, proxyFailure, proxyNotes, downloadLine, GUARD_WORLD, STAND_INS, HANDLERS, CLOSED_UNDER, TEMP_MOST };

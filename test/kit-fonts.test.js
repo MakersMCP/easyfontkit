@@ -1895,6 +1895,79 @@ test("a run started in a folder that was removed before it started, with the def
   }
 });
 
+test("a run started in a folder whose path the system does not give, one past 4095 bytes or one it keeps from the run, as macOS a folder the terminal has no permission for, with the default --out or another that is not a full path, stops before anything else and says why and what to give as full paths, and so does one started in a folder that was removed; each as it takes its parameters, so a --params-once file is left as it was", { skip: noSignals }, () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-unnamed-"));
+  const here = process.cwd();
+  try {
+    const started = path.join(parent, "started");
+    const chrome = path.join(parent, "chrome");
+    fs.writeFileSync(chrome, `#!/bin/sh\necho started >> ${shText(started)}\n`, { mode: 0o755 });
+    const temp = path.join(parent, "tmp");
+    fs.mkdirSync(temp);
+    const job = path.join(parent, "job.json");
+    // How the run is started, as the start of its command line.
+    const refused = (why, from, before = [], node = []) => {
+      for (const [out, tmp, end] of [
+        [undefined, temp, "or give --out as a full path"],
+        ["fonts/acme", temp, "or give --out as a full path"],
+        [undefined, "tmp", "or give --out and TMPDIR as full paths"],
+      ]) {
+        const [program, ...args] = [...before, process.execPath, ...node, CLI];
+        const options = { encoding: "utf8", env: { ...process.env, CHROME_PATH: chrome, TMPDIR: tmp }, timeout: 60_000 };
+        const said = `easyfontkit: ${why}, so no kit was made. Run it from ${from}, ${end}`;
+        const flags = spawnSync(program, [...args, "http://127.0.0.1:9/", ...(out ? ["--out", out] : [])], options);
+        assert.equal(flags.stderr, `${said}.\n`);
+        assert.equal(flags.status, 1);
+        const text = JSON.stringify({ url: "http://127.0.0.1:9/", out });
+        fs.writeFileSync(job, text);
+        const params = spawnSync(program, [...args, "--params-once", job], options);
+        assert.equal(params.stderr, `${said}, and ${job} was left as it was.\n`);
+        assert.equal(params.status, 1);
+        assert.equal(fs.readFileSync(job, "utf8"), text);
+      }
+      assert.equal(fs.existsSync(started), false, "the browser was not started");
+      assert.deepEqual(fs.readdirSync(temp), [], "nothing was made in the temp folder");
+    };
+    // Removed by the shell that starts the run.
+    const gone = path.join(parent, "gone");
+    refused("The folder the run was started in is gone", "a folder that is there", ["/bin/sh", "-c", 'mkdir "$1" && cd "$1" && rmdir "$1" && shift && exec "$@"', "sh", gone]);
+    // Made and entered one folder at a time, as no path names the last one,
+    // and removed by rm, which walks down the same way: the first of 4096
+    // bytes, of which the system says ENOBUFS, and one past it.
+    const deep = path.join(parent, "deep");
+    fs.mkdirSync(deep);
+    const into = (letters) => {
+      fs.mkdirSync("d".repeat(letters));
+      process.chdir("d".repeat(letters));
+    };
+    process.chdir(deep);
+    for (let rest = 4096 - Buffer.byteLength(process.cwd()); rest; ) {
+      const letters = rest <= 251 ? rest - 1 : rest < 260 ? 200 : 250;
+      into(letters);
+      rest -= letters + 1;
+    }
+    const long = ["The folder the run was started in has a path longer than the system takes", "a folder nearer the root"];
+    refused(...long);
+    into(250);
+    refused(...long);
+    process.chdir(here);
+    // A system that keeps the folder's path from the run, stood in for here.
+    const kept = path.join(parent, "kept.js");
+    fs.writeFileSync(kept, `process.cwd = () => {
+  throw Object.assign(new Error("EPERM: operation not permitted, uv_cwd"), { code: "EPERM", syscall: "uv_cwd" });
+};
+`);
+    refused("The system does not give the path of the folder the run was started in (EPERM)", "another folder", [], ["--require", kept]);
+    // With full paths the run goes on, to a browser that quits at once.
+    const whole = spawnSync(process.execPath, ["--require", kept, CLI, "http://127.0.0.1:9/", "--out", path.join(parent, "out")], { encoding: "utf8", env: { ...process.env, CHROME_PATH: chrome, TMPDIR: temp }, timeout: 60_000 });
+    assert.match(whole.stderr, /^easyfontkit: chrome did not start: CHROME_PATH is .*, which ended before it answered/);
+    assert.equal(fs.existsSync(started), true, "the browser was started");
+  } finally {
+    process.chdir(here);
+    spawnSync("rm", ["-rf", parent]);
+  }
+});
+
 test("a run whose folder it was started in is removed while the page is read, with the default --out or another that is not a full path, says that folder is gone and leaves nothing made, where it waited for a lock no run held and said another run was saving a kit there", { skip: noSignals }, () => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-gonelater-"));
   try {

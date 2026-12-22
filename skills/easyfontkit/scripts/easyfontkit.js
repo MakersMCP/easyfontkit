@@ -73,11 +73,12 @@ const SWITCHES = new Map(SWITCH_NAMES.map((name) => [`--${name}`, name]));
 // address: the command line held a value to 128 KiB by itself, and the
 // parameters hold one to 64 MiB.
 const ADDRESS_MOST = 8192;
-// The most any disk takes in one name of a path, 255 characters of UTF-16,
-// as NTFS counts them, on Linux too; ext4 takes 255 bytes, which
-// no longer name fits in. The folder by default, easyfontkit-<host>, is
-// named in ASCII alone, so both count it alike, and a host of 244
-// characters or more, as a name of the network can have, makes it longer.
+// The most easyfontkit takes in one name of a path, 255 characters of UTF-16,
+// as NTFS counts them, on Linux too, and most disks take no more; ext4 takes
+// 255 bytes, which no longer name fits in. The folder by default,
+// easyfontkit-<host>, is named in ASCII alone, so both count it alike, and a
+// host of 244 characters or more, as a name of the network can have, makes it
+// longer.
 // A name in --out, its last or one on the way, is held to the same here,
 // where nothing on a disk is read; one its own disk does not take, as 256
 // bytes in fewer characters on ext4, is told as the run looks at the folder,
@@ -207,9 +208,9 @@ function build(r) {
     throw err;
   }
   // With no --out, the folder is named from the host as the run names it
-  // (lib/address.js defaultFolder()), and one whose name no disk takes is
-  // refused here, with exit 1, as the run refused it when it looked at it;
-  // so is an --out that holds such a name.
+  // (lib/address.js defaultFolder()), and one of a longer name is refused
+  // here, with exit 1, as the run refused it when it looked at it; so is an
+  // --out that holds such a name.
   if (raw.out === undefined) {
     const name = defaultFolder(address);
     if (bytes(name) > NAME_MOST) throw Object.assign(new Error(`The folder by default, ${cut(name)}, would have a name of ${bytes(name)} bytes, longer than the ${NAME_MOST} a disk takes in one name. Pick a folder with --out.`), { exitCode: 1 });
@@ -232,15 +233,15 @@ const parse = (argv) => build(readArgv(argv));
 // so a short --out given from a deep folder went on to its browser and could
 // fail in Node's own words once the page was read. Asked for as the
 // parameters are taken, so a --params-once file stays where it is refused.
-// A folder the run cannot make whole, as from one that was removed before
-// the run started, is left to makeFontKit(), which says so.
+// So does one where the folder the run was started in cannot be put before a
+// relative path, as one that was removed since (lib/kit.js startMessage()).
 function folderTooLong({ out, url }) {
   const dir = out === undefined ? defaultFolder(normalizeUrl(url)) : out;
   let whole;
   try {
     whole = path.resolve(dir);
-  } catch {
-    return null;
+  } catch (err) {
+    return Object.assign(new Error(require("./lib/kit").startMessage(err.code)), { exitCode: 1 });
   }
   const size = Buffer.byteLength(whole);
   if (size <= PATH_MOST) return null;

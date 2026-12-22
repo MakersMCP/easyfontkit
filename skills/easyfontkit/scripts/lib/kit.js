@@ -23,7 +23,7 @@ const fs = require("fs");
 const { STATUS_CODES } = require("http");
 const os = require("os");
 const path = require("path");
-const { launch, killBrowsers, openPage, stoppedAnswering, handedOut, proxyNotes, STAND_INS } = require("./chrome");
+const { launch, killBrowsers, openPage, stoppedAnswering, handedOut, proxyNotes, startSaid, removed, STAND_INS } = require("./chrome");
 const { SHORT } = require("./programs");
 const { askedAs } = require("./proxy");
 const { interfacesUnread, notPublicByForm, refusedAddresses, ruleFor } = require("./rule");
@@ -72,13 +72,8 @@ const namesIn = (dir) => {
   }
 };
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-const remove = (file) => {
-  try {
-    fs.rmSync(file, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
-  } catch {
-    // Left for the next run.
-  }
-};
+// What cannot be removed is left for the next run.
+const remove = (file) => removed(file, 3, 100);
 
 // A run's part folder in the kit's folder, .easyfontkit-part-<pid>-<random>;
 // the list of moves a run writes in it before it moves its kit in; and the
@@ -441,9 +436,14 @@ function startGone() {
     return false;
   }
 }
-// The message for a run whose folder is gone: a relative --out, as the
-// default is, names nothing, and a relative TMPDIR neither.
-const goneMessage = () => `The folder the run was started in is gone, so no kit was made. Run it from a folder that is there, or give ${path.isAbsolute(os.tmpdir()) ? "--out as a full path" : "--out and TMPDIR as full paths"}.`;
+// The message for a run whose folder is gone, or has a path the system does
+// not give (chrome.js startSaid()): a relative --out, as the default is, names
+// nothing, and a relative TMPDIR neither.
+function startMessage(code) {
+  const { why, from } = startSaid(code);
+  return `${why[0].toUpperCase()}${why.slice(1)}, so no kit was made. Run it from ${from}, or give ${path.isAbsolute(os.tmpdir()) ? "--out as a full path" : "--out and TMPDIR as full paths"}.`;
+}
+const goneMessage = () => startMessage("ENOENT");
 
 // Two runs that save into one folder at the same moment take turns: the
 // first makes the lock file, with its pid in it, and the second waits for it
@@ -1480,15 +1480,15 @@ async function makeFontKit(rawUrl, { dir, files = true, timeLimit = 120_000, log
   const target = dir ? (/(^|[\\/])\.\.([\\/]|$)/.test(dir) ? path.normalize(dir) : dir) : defaultFolder(url);
   // A relative --out, as the default is, names a folder in the one the run
   // was started in. When that folder was removed before the run started,
-  // as from another shell, the run stops before anything else and says to
-  // give full paths, which do not need it: --out, and TMPDIR when that is
-  // relative too (see launch).
+  // as from another shell, or the system does not give its path, the run
+  // stops before anything else and says to give full paths, which do not
+  // need it: --out, and TMPDIR when that is relative too (see launch). The
+  // command asks as it takes its parameters (easyfontkit.js folderTooLong()).
   if (!path.isAbsolute(target)) {
     try {
       process.cwd();
     } catch (err) {
-      if (err.code !== "ENOENT") throw err;
-      throw new Error(goneMessage());
+      throw new Error(startMessage(err.code));
     }
   }
   // Refused before the page is read: a folder of someone else's, or one
@@ -1619,4 +1619,4 @@ function stopRuns() {
   return stopped;
 }
 
-module.exports = { makeFontKit, normalizeUrl, prepareDir, earlierKit, saveKit, stopRuns, slug, triedNotes, unreadNotes, skippedNotes, lostNotes, scriptNotes, walkNotes };
+module.exports = { makeFontKit, normalizeUrl, prepareDir, earlierKit, saveKit, startMessage, stopRuns, slug, triedNotes, unreadNotes, skippedNotes, lostNotes, scriptNotes, walkNotes };

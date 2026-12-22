@@ -41,21 +41,22 @@ const { brokenPunycode } = require("./address");
 // counts them: this machine, private and shared networks, link-local, and
 // in IPv4 the ranges kept for protocol assignments (192.0.0.0/24), 6to4
 // relays (192.88.99.0/24), documentation, benchmarks, multicast and later
-// use; in IPv6 multicast, the documentation range 2001:db8::/32, the discard
-// range 100::/64, Teredo (2001::/32), whose addresses hold the IPv4
+// use; in IPv6 multicast, the documentation ranges 2001:db8::/32 and
+// 3fff::/20, the benchmarking one, 2001:2::/48, the discard range 100::/64
+// and the dummy one beside it, 100:0:0:1::/64, the identifiers of segment
+// routing (5f00::/16), Teredo (2001::/32), whose addresses hold the IPv4
 // addresses of a server and of a client, either of which can be this
 // machine or its network, NAT64's local use prefix (64:ff9b:1::/48) and the
-// site local range (fec0::/10). The other IPv6 ranges count as public, the
-// newer documentation range 3fff::/20 and the benchmarking one, 2001:2::/48,
-// among them, as the worker counts them too.
+// site local range (fec0::/10). The other IPv6 ranges count as public.
 const V4 = [
   ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16],
   ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24], ["192.88.99.0", 24], ["192.168.0.0", 16],
   ["198.18.0.0", 15], ["198.51.100.0", 24], ["203.0.113.0", 24], ["224.0.0.0", 4], ["240.0.0.0", 4],
 ];
 const V6 = [
-  ["::", 128], ["::1", 128], ["64:ff9b:1::", 48], ["100::", 64], ["2001::", 32], ["2001:db8::", 32],
-  ["fc00::", 7], ["fe80::", 10], ["fec0::", 10], ["ff00::", 8],
+  ["::", 128], ["::1", 128], ["64:ff9b:1::", 48], ["100::", 64], ["100:0:0:1::", 64], ["2001::", 32],
+  ["2001:2::", 48], ["2001:db8::", 32], ["3fff::", 20], ["5f00::", 16], ["fc00::", 7], ["fe80::", 10],
+  ["fec0::", 10], ["ff00::", 8],
 ];
 const blocked4 = new net.BlockList();
 for (const [address, prefix] of V4) blocked4.addSubnet(address, prefix, "ipv4");
