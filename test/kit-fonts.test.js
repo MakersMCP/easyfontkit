@@ -1269,10 +1269,11 @@ test("at the bounds easyfontkit takes, a kit is saved whole: into an --out of 37
     const out = sized(path.join(parent, "o"), 3787);
     const earlier = `${"e".repeat(251)}.ttf`;
     fs.mkdirSync(path.join(out, "files"), { recursive: true });
-    fs.writeFileSync(path.join(out, "fonts.json"), JSON.stringify({ version: 1, generator: "easyfontkit 0.1.1", url: "https://acme.example/", families: [{ files: [{ file: `files/${earlier}`, bytes: fixture("inter-latin-400.woff2").length }] }] }));
     fs.writeFileSync(path.join(out, "FONTS.md"), "# Fonts of acme.example\n");
     fs.writeFileSync(path.join(out, "fonts.css"), ":root {}\n");
     fs.writeFileSync(path.join(out, "files", earlier), fixture("inter-latin-400.woff2"));
+    // fonts.json last, as every version wrote it.
+    fs.writeFileSync(path.join(out, "fonts.json"), JSON.stringify({ version: 1, generator: "easyfontkit 0.1.1", url: "https://acme.example/", families: [{ files: [{ file: `files/${earlier}`, bytes: fixture("inter-latin-400.woff2").length }] }] }));
     const temp = sized(path.join(parent, "t"), 4042, true);
     const result = await run([`${origin}/`, "--out", out, "--json"], { ...process.env, TMPDIR: temp });
     assert.equal(result.status, 0, result.stderr);
