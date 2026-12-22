@@ -36,6 +36,11 @@ const MARKDOWN = /[\\`*_[\]<>|#~]|&(?=[a-z][a-z0-9]*;)/gi;
 const REFERENCES = { "<": "&lt;", "&": "&amp;" };
 const escapeMarkdown = (text) => text.replace(MARKDOWN, (char) => REFERENCES[char] || `\\${char}`);
 
+// A web address in angle brackets, which GitHub shows and links as it is but
+// for a reference in it, as the &copy; of ?a=1&copy;=2, which it takes for the
+// character there too. No backslash counts in them.
+const inBrackets = (address) => `<${address.replace(/&(?=(?:[a-z][a-z0-9]*|#x?[0-9a-f]+);)/gi, "&amp;")}>`;
+
 // A line set into Markdown so, but for each web address in it, which goes in
 // angle brackets as it is: it can still be copied as the address, and what
 // comes after it is no part of it. An address ends at a space, < or >, and the
@@ -66,7 +71,7 @@ function setLine(text, addresses) {
   for (const found of line.matchAll(addresses)) {
     const end = found.index + addressLength(found[0]);
     if (end <= found.index + "https://".length) continue;
-    out += `${escapeMarkdown(line.slice(at, found.index))}<${line.slice(found.index, end)}>`;
+    out += `${escapeMarkdown(line.slice(at, found.index))}${inBrackets(line.slice(found.index, end))}`;
     at = end;
   }
   return out + escapeMarkdown(line.slice(at));
@@ -86,7 +91,7 @@ const mdLine = (text) => setLine(text, /(?<![a-z])https?:\/\/[^\s<>]+/gi);
 function mdAddress(raw) {
   try {
     const url = new URL(String(raw));
-    if (/^https?:$/.test(url.protocol) && !/[\s<>]/.test(url.href)) return `<${url.href}>`;
+    if (/^https?:$/.test(url.protocol) && !/[\s<>]/.test(url.href)) return inBrackets(url.href);
   } catch {
     // Not an address.
   }

@@ -11,7 +11,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { siteText, oneLine, shortLine, toJson, cssString, md, mdLine } = require("../skills/easyfontkit/scripts/lib/text");
+const { siteText, oneLine, shortLine, toJson, cssString, md, mdLine, mdAddress } = require("../skills/easyfontkit/scripts/lib/text");
 
 const LIB = path.resolve(__dirname, "../skills/easyfontkit/scripts/lib");
 const u = (code) => `U+${code.toString(16).toUpperCase().padStart(4, "0")}`;
@@ -141,6 +141,9 @@ test("what follows a web address in a name or a license stays text in FONTS.md a
     ["See HTTPS://a.example/a_b*c* now.", "See <HTTPS://a.example/a_b*c*> now."],
     ["(https://a.example/my_font).", "(<https://a.example/my_font>)."],
     ["https://en.wikipedia.org/wiki/Inter_(typeface), 2026", "<https://en.wikipedia.org/wiki/Inter_(typeface)>, 2026"],
+    // A reference in one would be the character it names, and an & that starts
+    // none is as it is.
+    ["https://a.example/?a=1&copy;=2&#173;&#xAD;&b=3&c;d", "<https://a.example/?a=1&amp;copy;=2&amp;#173;&amp;#xAD;&b=3&amp;c;d>"],
     // Not in brackets, as GitHub links it by its own rule.
     ["www.a.example/<img src=x>", "www.a.example/&lt;img src=x\\>"],
     // No address of its own, and none at all.
@@ -151,6 +154,7 @@ test("what follows a web address in a name or a license stays text in FONTS.md a
   // A table's cell ends at a |, in angle brackets too, and a line has none.
   assert.equal(md("https://a.example/a|b"), "<https://a.example/a>\\|b");
   assert.equal(mdLine("https://a.example/a|b"), "<https://a.example/a|b>");
+  assert.equal(mdAddress("https://a.example/?a=1&copy;=2&b=3"), "<https://a.example/?a=1&amp;copy;=2&b=3>");
 });
 
 // The kit made from what a stand-in for the browser read, in a process of
