@@ -11,7 +11,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { oneLine, shortLine, toJson, cssString, md } = require("../skills/easyfontkit/scripts/lib/text");
+const { siteText, oneLine, shortLine, toJson, cssString, md, mdLine } = require("../skills/easyfontkit/scripts/lib/text");
 
 const LIB = path.resolve(__dirname, "../skills/easyfontkit/scripts/lib");
 const u = (code) => `U+${code.toString(16).toUpperCase().padStart(4, "0")}`;
@@ -43,9 +43,9 @@ test("every character that does not show or acts on a terminal is ? on a line fo
 });
 
 test("a variation selector or a joiner right after the character it is made for stays on a line for the terminal, as in the name of the user's folder or of a page's font, and a run of them, which can carry bytes no one sees, does not", () => {
-  for (const name of ["/home/me/❤\ufe0f fonts", "1\ufe0f", "葛\u{e0100}城", "辻\ufe00"]) assert.equal(oneLine(name), name);
+  for (const name of ["/home/me/❤\ufe0f fonts", "1\ufe0f\u20e3", "葛\u{e0100}城", "辻\u{e0100}"]) assert.equal(oneLine(name), name);
   assert.equal(oneLine("❤\ufe0f\ufe0f\ufe01"), "❤\ufe0f??");
-  assert.equal(oneLine("a\ufe0f葛\ufe0f\u{e0101}"), "a?葛\ufe0f?");
+  assert.equal(oneLine("a\ufe0f葛\ufe0f\u{e0101}"), "a?葛??");
   // Persian, Hindi, a family, a heart on fire, and Mongolian with a selector
   // and a vowel separator.
   for (const name of ["می\u200cخواهم", "क्\u200dष", "👩🏽\u200d👩\u200d👧", "❤\ufe0f\u200d🔥", "ᠬ\u180bᠠ", "ᠨ\u180eᠠ"]) {
@@ -56,7 +56,6 @@ test("a variation selector or a joiner right after the character it is made for 
 });
 
 test("a joiner stays beside a letter of a script that needs it, also after a digit or a Latin name before Persian, and between the parts of an emoji, and none stays behind a letter that needs none, where a row of them spelled words no screen shows", () => {
-  const { siteText } = require("../skills/easyfontkit/scripts/lib/text");
   // Persian in a word, after a digit, a Latin name and a closing quote, and an
   // abbreviation whose letter keeps its joined form; Hindi; a flag, a person
   // at a computer and a heart on fire.
@@ -76,6 +75,19 @@ test("a joiner stays beside a letter of a script that needs it, also after a dig
   }
   // Nor behind a letter no screen shows itself.
   assert.equal(siteText("ta\u3164\u200dke"), "take");
+});
+
+// Which character stays where is one rule for every kit (lib/unseen.js,
+// test/unseen.test.js). These are the ones the kit had another answer for until
+// 0.2.4: it kept any selector right after a digit or an ideograph, and none of
+// the joiners of Rohingya and Yezidi.
+test("a name from a page keeps the selector and the joiner its writing needs, and none that no sign or letter is written with, on a line for the terminal, in FONTS.md and in what the kit reads of it alike", () => {
+  // A digit in its keycap, an ideograph by a registered selector, and joined
+  // letters of Rohingya and Yezidi.
+  for (const name of ["1\ufe0f\u20e3", "葛\u{e0101}", "\u{10d00}\u200c\u{10d01}", "\u{10e80}\u200d\u{10e81}"]) assert.deepEqual([siteText(name), md(name), oneLine(name)], [name, name, name], JSON.stringify(name));
+  // A selector after a digit, after an ideograph no registered sequence has it
+  // with, and a grapheme joiner between two letters.
+  for (const [name, left] of [["Inter 4\ufe0f", "Inter 4*"], ["海\ufe0f", "海*"], ["那\u{e01ef}", "那*"], ["a\u034fb", "a*b"]]) assert.deepEqual([siteText(name), md(name), oneLine(name)], [left.replace("*", ""), left.replace("*", ""), left.replace("*", "?")], JSON.stringify(name));
 });
 
 test("a line of the summary keeps its start and its end where a name or an address a site gave makes it longer than 20,000 characters, and a refusal's line is whole however long", () => {

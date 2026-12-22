@@ -8,9 +8,10 @@
 // person who reads the kit while an assistant reads them (kit lessons
 // 3.18), so none reaches the terminal, the JSON, FONTS.md or fonts.css as it
 // is: each is escaped by that format's own rules, or left out where the
-// format has no escape for it. withoutHidden, md, mdAddress and mdLine are
-// easybrandkit 0.4.5's lib/text.js, but for the character references md
-// keeps as text here.
+// format has no escape for it. Which characters no screen shows, and where a
+// language or an emoji needs one, is in unseen.js, the same file in every kit.
+// md, mdAddress and mdLine come from easybrandkit 0.4.5's lib/text.js.
+const { UNSHOWN, unneeded, withoutHidden } = require("./unseen");
 
 // C0 and C1 controls, but for the line break.
 const CONTROLS = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]+/g;
@@ -18,55 +19,6 @@ const CONTROLS = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]+/g;
 // Text with its control characters out and its line breaks kept: what the
 // kit prints, the user's own paths and names among it, as they were given.
 const noControls = (text) => String(text === undefined || text === null ? "" : text).replace(CONTROLS, " ");
-
-// Where a zero width joiner or non joiner (U+200D, U+200C) is needed, as the
-// lookarounds of a pattern. Anywhere else one shows nothing, and a row of
-// them can spell words no screen shows. The scripts written from right to
-// left, those of India and South East Asia and Mongolian need one beside a
-// letter, a mark or a digit of theirs, on either side, as Persian parts a
-// word after a digit or a Latin name too, and an emoji needs the joiner
-// between two of its parts. A mark or a sign that such a script shares with
-// Latin, Greek, Cyrillic or Chinese, as the diaeresis of an ä written as two
-// characters, needs none, and neither does a letter no screen shows.
-const scripts = (names) => names.map((name) => `\\p{Script_Extensions=${name}}`).join("");
-const JOINING = scripts(["Arabic", "Hebrew", "Syriac", "Thaana", "Nko", "Adlam", "Mandaic", "Mongolian", "Phags_Pa", "Devanagari", "Bengali", "Gurmukhi", "Gujarati", "Oriya", "Tamil", "Telugu", "Kannada", "Malayalam", "Sinhala", "Tibetan", "Myanmar", "Khmer", "Balinese", "Javanese", "Chakma", "Meetei_Mayek", "Newa", "Tirhuta"]);
-const NEEDS_JOINER = String.raw`(?![\ufff9-\ufffb\u{13430}-\u{1343f}\p{Default_Ignorable_Code_Point}${scripts(["Latin", "Greek", "Cyrillic", "Han"])}])[${JOINING}]`;
-const JOINS = [
-  String.raw`(?<=${NEEDS_JOINER})[\u200c\u200d]`,
-  String.raw`(?<![\u200c\u200d])[\u200c\u200d](?=${NEEDS_JOINER})`,
-  String.raw`(?<=[\p{Extended_Pictographic}\p{Emoji_Modifier}]\ufe0f?)\u200d(?=\p{Extended_Pictographic})`,
-].join("|");
-const UNNEEDED_JOINER = new RegExp(`(?=[\\u200c\\u200d])(?!${JOINS})[\\u200c\\u200d]`, "gu");
-
-// Text a site wrote without the characters that do not show, which can hide
-// words from a person who reads the kit while an agent reads them, or turn
-// the words around. A byte order mark is a space, as between two words.
-// Unicode tags spell ASCII no screen shows, so they go, but for the tag
-// sequences of the flags of England, Scotland and Wales. Every other default
-// ignorable character goes too (as the soft hyphen, the Hangul fillers, the
-// zero width space, the marks, embeddings, overrides and isolates of bidi
-// text, the word joiner and the code points kept for more of them), and so do
-// the interlinear annotation characters and the format controls of Egyptian
-// hieroglyphs. A variation selector stays only right after a character it is
-// made for: the text and emoji presentation selectors after an emoji or a
-// keycap's digit, # or *, the others after an ideograph, which keeps one, as
-// Japanese names need it, Mongolian's free variation selectors after a
-// Mongolian letter, and its vowel separator between two. One after any other
-// character, or a run of them, which can carry bytes no screen shows, goes.
-// The zero width joiner and non joiner stay, one at a time, where a script or
-// an emoji needs them (JOINS). Each text is cleaned as a whole, so one that
-// starts with a selector loses it, as a text node of a page does whose letter
-// ends the node before it.
-function withoutHidden(text) {
-  return String(text)
-    .replace(/\ufeff/g, " ")
-    .replace(/(\u{1f3f4}\u{e0067}\u{e0062}(?:\u{e0065}\u{e006e}\u{e0067}|\u{e0073}\u{e0063}\u{e0074}|\u{e0077}\u{e006c}\u{e0073})\u{e007f})|[\u{e0000}-\u{e007f}]/gu, (all, flag) => flag || "")
-    .replace(/(?![\u180b-\u180f\u200c\u200d\ufe00-\ufe0f\u{e0020}-\u{e007f}\u{e0100}-\u{e01ef}])[\p{Default_Ignorable_Code_Point}\ufff9-\ufffb\u{13430}-\u{1343f}]/gu, "")
-    .replace(/(\p{Extended_Pictographic}|[#*0-9])([\ufe0e\ufe0f])|(\p{Ideographic})([\ufe00-\ufe0f\u{e0100}-\u{e01ef}])|[\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, (all, emoji, presentation, ideograph, variant) => (emoji ? emoji + presentation : ideograph ? ideograph + variant : ""))
-    .replace(/((?=\p{L})\p{Script=Mongolian})([\u180b-\u180d\u180f])|((?=\p{L})\p{Script=Mongolian})\u180e(?=(?=\p{L})\p{Script=Mongolian})|[\u180b-\u180f]/gu, (all, letter, variant, before) => (letter ? letter + variant : before ? `${before}\u180e` : ""))
-    .replace(/([\u200c\u200d])[\u200c\u200d]+/gu, "$1")
-    .replace(UNNEEDED_JOINER, "");
-}
 
 // Text a site wrote, with its control characters and the characters that do
 // not show out and its line breaks kept.
@@ -144,27 +96,18 @@ function codeSpan(text) {
 
 // Every character that acts on a terminal or hides in text: C0 and C1
 // controls, DEL, the line and paragraph separators, and all that Unicode has
-// for characters no screen shows (Default_Ignorable_Code_Point: the zero
-// width characters, the direction marks, embeddings, overrides and isolates,
-// the soft hyphen, the Hangul fillers, the byte order mark, the variation
-// selectors and the tags among them), with the interlinear annotation
-// characters and the format controls of Egyptian hieroglyphs.
-const ACTS = /[\x00-\x1f\x7f-\x9f\u2028\u2029\ufff9-\ufffb\u{13430}-\u{1343f}\p{Default_Ignorable_Code_Point}]/gu;
+// for characters no screen shows (unseen.js UNSHOWN).
+const ACTING = String.raw`\x00-\x1f\x7f-\x9f\u2028\u2029${UNSHOWN}`;
+const ACTS = new RegExp(`[${ACTING}]`, "gu");
 
 // Text for the terminal, on one line: each of those characters, a line
 // break among them, as ?, so a value a line repeats, a page's font name or
 // the user's folder, sets no title, writes to no clipboard and starts no
-// line of its own. A variation selector right after a character it is made
-// for and a joiner where it is needed stay, as withoutHidden keeps them: the user's
-// folder can be named with an emoji or an ideograph that has one, and a
-// page's font in Mongolian, Persian or a script of India.
-const MADE_FOR = [
-  String.raw`(?<=[\p{Extended_Pictographic}#*0-9])[\ufe0e\ufe0f]`,
-  String.raw`(?<=\p{Ideographic})[\ufe00-\ufe0f\u{e0100}-\u{e01ef}]`,
-  String.raw`(?<=(?=\p{L})\p{Script=Mongolian})(?:[\u180b-\u180d\u180f]|\u180e(?=(?=\p{L})\p{Script=Mongolian}))`,
-  JOINS,
-].join("|");
-const UNSEEN = new RegExp(`(?!${MADE_FOR})${ACTS.source}`, "gu");
+// line of its own. One a language or an emoji needs where it stands stays, as
+// withoutHidden keeps it: the user's folder can be named with an emoji or an
+// ideograph that has a variation selector, and a page's font in Mongolian,
+// Persian or a script of India.
+const UNSEEN = unneeded(ACTING);
 const oneLine = (text) => String(text).replace(UNSEEN, "?");
 
 // A line of the summary: past LINE_MOST characters, as a font name of a
@@ -182,7 +125,7 @@ function shortLine(text) {
 // escapes itself in a string and which is otherwise the line breaks of its
 // own indent, written as a \u escape, as JSON's own rules allow, so every
 // value reads back the same.
-const HIDES = /[\x7f-\x9f\u2028\u2029\ufff9-\ufffb\u{13430}-\u{1343f}\p{Default_Ignorable_Code_Point}]/gu;
+const HIDES = new RegExp(String.raw`[\x7f-\x9f\u2028\u2029${UNSHOWN}]`, "gu");
 const toJson = (value, space) => JSON.stringify(value, null, space).replace(HIDES, (c) => Array.from({ length: c.length }, (_, i) => `\\u${c.charCodeAt(i).toString(16).padStart(4, "0")}`).join(""));
 
 // A text as a CSS string in double quotes, as fonts.css names a family: a
