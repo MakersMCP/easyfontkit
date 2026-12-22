@@ -24,31 +24,23 @@ const noControls = (text) => String(text === undefined || text === null ? "" : t
 // not show out and its line breaks kept.
 const siteText = (text) => withoutHidden(noControls(text));
 
-// Text a site wrote, set into Markdown as plain text on one line: no link,
-// emphasis, HTML, heading or table cell of its own can come out of it, nor
-// the character a named reference in it, as &shy;, would be shown as.
-const escapeMarkdown = (text) => text.replace(/[\\`*_[\]<>|#~]|&(?=[a-z][a-z0-9]*;)/gi, "\\$&");
-const md = (text) => escapeMarkdown(siteText(text).replace(/\s+/g, " ").trim());
+// Text set into Markdown as plain text: no emphasis, HTML, heading or table
+// cell of its own can come out of it, nor the character a named reference in
+// it, as &shy;, would be shown as. A < and the & of such a reference become
+// references themselves, never one after a backslash: GitHub makes a link of
+// an address in words, www. ones too, and takes a backslash right after it for
+// a part of the address. Until 0.2.4 the \< of a font's copyright line such as
+// "www.acme.com/<img src=...>" so started HTML where FONTS.md is viewed on
+// GitHub, a picture from any address.
+const MARKDOWN = /[\\`*_[\]<>|#~]|&(?=[a-z][a-z0-9]*;)/gi;
+const REFERENCES = { "<": "&lt;", "&": "&amp;" };
+const escapeMarkdown = (text) => text.replace(MARKDOWN, (char) => REFERENCES[char] || `\\${char}`);
 
-// An address set into Markdown: in angle brackets as the browser writes it,
-// or as text, as md sets it, when it is no web address or would end the
-// brackets.
-function mdAddress(raw) {
-  try {
-    const url = new URL(String(raw));
-    if (/^https?:$/.test(url.protocol) && !/[\s<>]/.test(url.href)) return `<${url.href}>`;
-  } catch {
-    // Not an address.
-  }
-  return md(raw);
-}
-
-// A line of the kit's own words that names what a site wrote, as a note does,
-// set into Markdown as md sets text, but for each web address in it, which
-// goes in angle brackets as it is, so it can still be copied as the address.
-// An address ends at a space, < or >, and the end of a sentence or a closing
-// bracket that it opened none for is not part of it, as in GitHub's Markdown.
-const ADDRESS = /\bhttps?:\/\/[^\s<>]+/g;
+// A line set into Markdown so, but for each web address in it, which goes in
+// angle brackets as it is: it can still be copied as the address, and what
+// comes after it is no part of it. An address ends at a space, < or >, and the
+// end of a sentence or a closing bracket that it opened none for is not part
+// of it, as in GitHub's Markdown.
 function addressLength(address) {
   let end = address.length;
   let open = 0;
@@ -67,17 +59,38 @@ function addressLength(address) {
   }
   return end;
 }
-function mdLine(text) {
+function setLine(text, addresses) {
   const line = siteText(text).replace(/\s+/g, " ").trim();
   let out = "";
   let at = 0;
-  for (const found of line.matchAll(ADDRESS)) {
+  for (const found of line.matchAll(addresses)) {
     const end = found.index + addressLength(found[0]);
     if (end <= found.index + "https://".length) continue;
     out += `${escapeMarkdown(line.slice(at, found.index))}<${line.slice(found.index, end)}>`;
     at = end;
   }
   return out + escapeMarkdown(line.slice(at));
+}
+
+// Text a site wrote, set into Markdown on one line. An address in it ends at a
+// | too, as the text goes into a table, whose cells a | parts in angle
+// brackets as well.
+const md = (text) => setLine(text, /(?<![a-z])https?:\/\/[^\s<>|]+/gi);
+
+// A line of the kit's own words that names what a site wrote, as a note does.
+const mdLine = (text) => setLine(text, /(?<![a-z])https?:\/\/[^\s<>]+/gi);
+
+// An address set into Markdown: in angle brackets as the browser writes it,
+// or as text, as md sets it, when it is no web address or would end the
+// brackets.
+function mdAddress(raw) {
+  try {
+    const url = new URL(String(raw));
+    if (/^https?:$/.test(url.protocol) && !/[\s<>]/.test(url.href)) return `<${url.href}>`;
+  } catch {
+    // Not an address.
+  }
+  return md(raw);
 }
 
 // Text as one inline code span of Markdown, as a page's font stack is set

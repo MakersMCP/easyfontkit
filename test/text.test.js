@@ -115,10 +115,33 @@ test("SKILL.md says, in the step that has FONTS.md read first, that the names, w
 });
 
 test("a named character reference in a name stays text in Markdown, as &shy; or &ZeroWidthSpace;, which a viewer showed as the character", () => {
-  assert.equal(md("Inter&shy;Sans &ZeroWidthSpace;x &lt;b&gt;"), "Inter\\&shy;Sans \\&ZeroWidthSpace;x \\&lt;b\\&gt;");
+  assert.equal(md("Inter&shy;Sans &ZeroWidthSpace;x &lt;b&gt;"), "Inter&amp;shy;Sans &amp;ZeroWidthSpace;x &amp;lt;b&amp;gt;");
   assert.equal(md("A&#173;B"), "A&\\#173;B");
   // One that is no reference stays as it is, as in a maker's name.
   assert.equal(md("Hoefler & Co; Smith&Sons"), "Hoefler & Co; Smith&Sons");
+});
+
+// GitHub makes a link of an address in words by itself, and takes a backslash
+// right after it for a part of the address, so what the backslash was to keep as
+// text was read as Markdown: GitHub's own renderer (api.github.com/markdown)
+// made a picture of "http://a.example/\\<img src=x\\>" on 2026-12-22, and none of
+// what stands here.
+test("what follows a web address in a name or a license stays text in FONTS.md as GitHub shows it, HTML too: an address at http or https goes in angle brackets, as it can be copied, and no < stands behind a backslash", () => {
+  for (const [text, set] of [
+    ["http://a.example/<img src=http://b.example/p.png>", "<http://a.example/>&lt;img src=<http://b.example/p.png>\\>"],
+    ["See HTTPS://a.example/a_b*c* now.", "See <HTTPS://a.example/a_b*c*> now."],
+    ["(https://a.example/my_font).", "(<https://a.example/my_font>)."],
+    ["https://en.wikipedia.org/wiki/Inter_(typeface), 2026", "<https://en.wikipedia.org/wiki/Inter_(typeface)>, 2026"],
+    // Not in brackets, as GitHub links it by its own rule.
+    ["www.a.example/<img src=x>", "www.a.example/&lt;img src=x\\>"],
+    // No address of its own, and none at all.
+    ["https:// a", "https:// a"],
+    ["xhttp://a.example/<b>", "xhttp://a.example/&lt;b\\>"],
+    ["<b>*Inter* _Sans_ [a](b) `c` #1 ~~d~~ \\", "&lt;b\\>\\*Inter\\* \\_Sans\\_ \\[a\\](b) \\`c\\` \\#1 \\~\\~d\\~\\~ \\\\"],
+  ]) assert.deepEqual([md(text), mdLine(text)], [set, set], text);
+  // A table's cell ends at a |, in angle brackets too, and a line has none.
+  assert.equal(md("https://a.example/a|b"), "<https://a.example/a>\\|b");
+  assert.equal(mdLine("https://a.example/a|b"), "<https://a.example/a|b>");
 });
 
 // The kit made from what a stand-in for the browser read, in a process of
