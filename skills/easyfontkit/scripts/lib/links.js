@@ -1,8 +1,9 @@
 "use strict";
 
 // Whether the folder a run is to write in is reached through a link that can
-// lead the run elsewhere. The file is the same in every kit that has it, and
-// so is its test, test/links.test.js: a change to one is a change to all.
+// lead the run elsewhere, and whether it is still the folder it was, as the
+// run goes on. The file is the same in every kit, and so is its test,
+// test/links.test.js: a change to one is a change to all.
 
 const fs = require("fs");
 const path = require("path");
@@ -178,8 +179,20 @@ function linksTo(target) {
   return { met, seen, stuck: null };
 }
 
+// What a refusal has the user give in place of the folder it is about, by the
+// name linkOnWay() has for it.
+const INSTEAD = { itself: "the folder it leads to", real: "the folder by its real path", other: "a folder that is not below it", whole: "a whole path" };
+
 // Why `kit` writes nothing to `dir` over a link, in the words that follow the
-// folder's name in a refusal, or null. A project or an archive can bring a
+// folder's name in a refusal, or null.
+function throughLink(dir, given) {
+  const link = linkOnWay(dir, given);
+  return link && `${link.why}: give ${INSTEAD[link.give]} as --out`;
+}
+
+// The same as { why, give }: the words, and the name INSTEAD has for what helps,
+// for a kit that says it of something else than --out, as params.js does of the
+// file that --params-once removes. A project or an archive can bring a
 // link, which git, tar and unzip make as this user, and through it a run
 // would write, and remove an earlier run's files, wherever it leads. So no
 // folder is written to through a link at its own name, nor through one on its
@@ -196,17 +209,17 @@ function linksTo(target) {
 // in, null where it is gone, `files` are the paths of the user's files and
 // folders the run reads, as they were given, and `shown` gives a path of the
 // user's as the kit's messages show one.
-function throughLink(dir, { kit, start = startFolder(), files = [], shown = (at) => at }) {
+function linkOnWay(dir, { kit, start = startFolder(), files = [], shown = (at) => at }) {
   // A name that is not UTF-8 is read as another one, which can be there too.
   const nameless = start === null || (start.includes("\ufffd") && !same(start, "."));
-  if (nameless && !path.isAbsolute(dir)) return `it is named from the folder ${kit} runs in, which is gone or has a name that is not UTF-8: give a whole path as --out`;
+  if (nameless && !path.isAbsolute(dir)) return { why: `it is named from the folder ${kit} runs in, which is gone or has a name that is not UTF-8`, give: "whole" };
   const whole = (at) => path.resolve(start || "", at);
   const target = whole(dir);
   const own = there(target);
-  if (own && own.isSymbolicLink()) return `it is a link, and ${kit} writes to no folder that is one: give the folder it leads to as --out`;
+  if (own && own.isSymbolicLink()) return { why: `it is a link, and ${kit} writes to no folder that is one`, give: "itself" };
   const named = (at) => shown(path.isAbsolute(dir) ? at : path.relative(start, at) || at);
-  const refused = ({ by, below }, why) => `${named(by)}, on its way, ${below ? "leads through" : "is"} a link ${why}: give the folder by its real path as --out`;
-  const lost = (by) => `${named(by)}, on its way, is a link ${kit} cannot follow to its end: give a folder that is not below it as --out`;
+  const refused = ({ by, below }, why) => ({ why: `${named(by)}, on its way, ${below ? "leads through" : "is"} a link ${why}`, give: "real" });
+  const lost = (by) => ({ why: `${named(by)}, on its way, is a link ${kit} cannot follow to its end`, give: "other" });
 
   const known = [];
   const knows = (folder, as) => {
@@ -247,4 +260,61 @@ function throughLink(dir, { kit, start = startFolder(), files = [], shown = (at)
   return !met.length || !seen || same(seen.by, seen.at) ? null : lost(met[met.length - 1].by);
 }
 
-module.exports = { throughLink };
+// Whether `at` leads to the folder that `was`, a look at one with the real path
+// `place`, is of. A folder that gives no look now is not told from it, as one
+// below a folder this user may no longer search. A disk that numbers a folder
+// anew at every look, as some reached over a network do, or not at all, has the
+// real paths compared.
+function stays(at, was, place) {
+  const now = reached(at);
+  if (!now) return now === undefined;
+  return alike(now, was) || (!alike(now, reached(at)) && real(at) === place);
+}
+
+// The way to the folder a run is to write in, kept from the moment the run
+// first looks at it: throughLink() judges a name and holds nothing, and a name
+// can lead to another folder a moment later. With the folder a run was started
+// in moved away and a link put at its name, a run that had looked at its --out
+// wrote behind that link, and took what an earlier run had left there for its
+// own (kit lessons 3.35). `wrong()` says why nothing is to be written there now,
+// as throughLink() does, or null: ask it as the run looks at its --out first,
+// and again before each step that makes, moves or removes something there.
+// What is kept, each by its disk and its number there: the folder the run was
+// started in, as the system holds it for the process, those the files it is
+// given are in, and the given folders, where `dir` is named by one of them;
+// and the folder `dir` itself, or the nearest one above it that is there.
+// `homeOf(file)` gives the look at a file's folder from when the kit opened the
+// file, as given.js keeps it, where that was before.
+function holdWay(dir, { kit, start = startFolder(), files = [], shown = (at) => at, homeOf = () => null }) {
+  const whole = (at) => path.resolve(start || "", at);
+  const target = whole(dir);
+  const known = [];
+  const knows = (at, look, as) => {
+    if (look && (target === at || target.startsWith(at.endsWith(path.sep) ? at : at + path.sep))) known.push({ at, look, place: real(at), as });
+  };
+  if (start !== null) knows(start, reached("."), `the folder ${kit} runs in`);
+  for (const file of files) {
+    if (start === null && !path.isAbsolute(file)) continue;
+    const look = reached(whole(file));
+    if (look && look.isDirectory()) knows(whole(file), look, `the folder ${shown(file)}`);
+    const home = path.dirname(whole(file));
+    knows(home, homeOf(file) || reached(home), `the folder ${shown(file)} is in`);
+  }
+  let at = target;
+  while (reached(at) === null && path.dirname(at) !== at) at = path.dirname(at);
+  const near = { at, look: reached(at), place: real(at) };
+  const name = at === target ? "it" : shown(path.isAbsolute(dir) ? at : path.relative(start || "", at) || at);
+  return {
+    wrong() {
+      const link = throughLink(dir, { kit, start, files, shown });
+      if (link) return link;
+      const gone = known.find((one) => !stays(one.at, one.look, one.place));
+      if (gone) return `${gone.as} was moved or removed, or another came in its place, while the run worked`;
+      if (!near.look || stays(near.at, near.look, near.place)) return null;
+      if (reached(near.at) === null) return `${name} was moved or removed while the run worked`;
+      return `another folder came in ${name === "it" ? "its place" : `the place of ${name}`} while the run worked`;
+    },
+  };
+}
+
+module.exports = { throughLink, linkOnWay, holdWay };

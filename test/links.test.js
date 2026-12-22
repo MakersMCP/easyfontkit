@@ -1,7 +1,7 @@
 "use strict";
 
-// lib/links.js on real folders and links. The file is the same in every kit
-// that has lib/links.js: a change to one is a change to all.
+// The kit's links.js on real folders and links. The file is the same in every
+// kit, as links.js is: a change to one is a change to all.
 
 const { test, after } = require("node:test");
 const assert = require("node:assert/strict");
@@ -10,8 +10,8 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
-const LIB = path.join(__dirname, "..", "skills", require("../package.json").name, "scripts", "lib", "links.js");
-const { throughLink } = require(LIB);
+const LIB = [["skills", require("../package.json").name, "scripts", "lib"], ["src"]].map((at) => path.join(__dirname, "..", ...at, "links.js")).find((file) => fs.existsSync(file));
+const { throughLink, linkOnWay, holdWay } = require(LIB);
 
 const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "links-test-")));
 after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -783,4 +783,175 @@ test("the walk looks once at each name on the way, those in the texts of links a
   }
   // 8 links, 101 names in the text of each, and the names of the folder.
   assert.ok(looks < 8 * 102 + project.split(path.sep).length + 10, `${looks} looks`);
+});
+
+test("the reason and what helps can be had apart, for a kit that says them of something else than --out", posix, () => {
+  const { root, project, elsewhere } = place();
+  fs.symlinkSync(elsewhere, path.join(project, "media"));
+  const apart = (at, start = project) => linkOnWay(at, { kit: "the kit", start });
+  assert.equal(apart("new/fit"), null);
+  assert.deepEqual(apart("media"), { why: "it is a link, and the kit writes to no folder that is one", give: "itself" });
+  assert.deepEqual(apart("media/params.json"), { why: "media, on its way, is a link that leads out of the folder the kit runs in", give: "real" });
+  assert.deepEqual(apart("fit", null), { why: "it is named from the folder the kit runs in, which is gone or has a name that is not UTF-8", give: "whole" });
+  fs.symlinkSync("real", path.join(project, "shut"));
+  fs.mkdirSync(path.join(project, "real"));
+  withFs({ readlinkSync: () => refusing("EACCES") }, () => assert.deepEqual(apart("shut/fit"), { why: "shut, on its way, is a link the kit cannot follow to its end", give: "other" }));
+  assert.ok(fs.existsSync(root));
+});
+
+// Runs `body` with `dir` as the folder the process runs in, as a kit's is.
+function runIn(dir, body) {
+  const from = process.cwd();
+  process.chdir(dir);
+  try {
+    return body();
+  } finally {
+    process.chdir(from);
+  }
+}
+const held = (start, at, more = {}) => holdWay(at, { kit: "the kit", start, ...more });
+
+test("nothing is wrong with a way that is kept while its folders stay the ones they were, whatever the run makes, moves and removes in them", () => {
+  const { root, project } = place();
+  fs.mkdirSync(path.join(project, "own"));
+  fs.writeFileSync(path.join(project, "clip.mp4"), "");
+  runIn(project, () => {
+    const ways = ["own", "own/new/fit", "new", path.join(project, "own"), path.join(root, "beside", "fit"), "."].map((at) => held(project, at, { files: ["clip.mp4", "own"] }));
+    const right = () => ways.forEach((way, n) => assert.equal(way.wrong(), null, `${n}`));
+    right();
+    fs.mkdirSync(path.join(project, "own", "new", "fit"), { recursive: true });
+    fs.mkdirSync(path.join(project, "new"));
+    fs.mkdirSync(path.join(root, "beside"));
+    right();
+    fs.renameSync(path.join(project, "own", "new"), path.join(project, "own", "old"));
+    fs.rmSync(path.join(project, "new"), { recursive: true });
+    fs.writeFileSync(path.join(project, "own", "made.wav"), "");
+    fs.rmSync(path.join(project, "clip.mp4"));
+    right();
+  });
+});
+
+test("the folder a run was started in, moved away with a link or another folder put at its name, is told of before a file goes there", posix, () => {
+  const { root, project, elsewhere } = place();
+  const IN = "the folder the kit runs in was moved or removed, or another came in its place, while the run worked";
+  fs.mkdirSync(path.join(project, "fit"));
+  fs.mkdirSync(path.join(elsewhere, "fit"));
+  runIn(project, () => {
+    const [near, far, whole, beside] = ["fit", "new/fit", path.join(project, "fit"), path.join(root, "other", "fit")].map((at) => held(project, at));
+    const away = path.join(root, "away");
+    fs.renameSync(project, away);
+    for (const way of [near, far, whole]) assert.equal(way.wrong(), IN);
+    // By its name the run would now write behind that link, and no link on
+    // that way leads out of a folder it knows.
+    fs.symlinkSync(elsewhere, project);
+    assert.equal(judged(project, "fit"), null);
+    for (const way of [near, far, whole]) assert.equal(way.wrong(), IN);
+    // One it was not told of when it looked first is told of all the same.
+    assert.equal(held(project, "fit").wrong(), IN);
+    fs.rmSync(project);
+    fs.mkdirSync(path.join(project, "fit"), { recursive: true });
+    for (const way of [near, far, whole]) assert.equal(way.wrong(), IN);
+    // A folder elsewhere is none of its.
+    assert.equal(beside.wrong(), null);
+    fs.rmSync(project, { recursive: true });
+    fs.renameSync(away, project);
+    for (const way of [near, far, whole]) assert.equal(way.wrong(), null);
+  });
+});
+
+test("the folder a run is to write in, or the nearest one there on its way, is told of once it is moved, removed or another", () => {
+  const { root, project } = place();
+  const own = path.join(project, "own");
+  runIn(root, () => {
+    for (const [at, name, gone, other] of [
+      ["project/own", null, "it was moved or removed while the run worked", "another folder came in its place while the run worked"],
+      ["project/own/new/fit", path.join("project", "own"), null, null],
+      [path.join(own, "new"), own, null, null],
+    ]) {
+      fs.mkdirSync(own);
+      const way = held(root, at);
+      const shown = held(root, at, { shown: (one) => `<${one}>` });
+      assert.equal(way.wrong(), null);
+      fs.renameSync(own, `${own}-away`);
+      assert.equal(way.wrong(), gone || `${name} was moved or removed while the run worked`);
+      assert.equal(shown.wrong(), gone || `<${name}> was moved or removed while the run worked`);
+      fs.mkdirSync(own);
+      assert.equal(way.wrong(), other || `another folder came in the place of ${name} while the run worked`);
+      fs.rmdirSync(own);
+      fs.writeFileSync(own, "");
+      assert.equal(way.wrong(), other || `another folder came in the place of ${name} while the run worked`);
+      fs.rmSync(own);
+      fs.renameSync(`${own}-away`, own);
+      assert.equal(way.wrong(), null);
+      fs.rmdirSync(own);
+    }
+  });
+});
+
+test("a link that comes on a way that is kept is told of in the words throughLink() has for it", posix, () => {
+  const { project, elsewhere } = place();
+  runIn(project, () => {
+    const way = held(project, "media/fit");
+    assert.equal(way.wrong(), null);
+    fs.symlinkSync(elsewhere, path.join(project, "media"));
+    assert.equal(way.wrong(), `media, on its way, is ${OUT}`);
+    fs.rmSync(path.join(project, "media"));
+    fs.mkdirSync(path.join(project, "media"));
+    assert.equal(way.wrong(), null);
+    fs.symlinkSync(elsewhere, path.join(project, "media", "fit"));
+    assert.equal(way.wrong(), ITSELF);
+  });
+});
+
+test("the folder of a file the run was given, and a folder it was given, are kept too, the first from when the kit opened the file where it says so", posix, () => {
+  const { root, project, elsewhere } = place();
+  const clip = path.join(project, "clip.mp4");
+  fs.writeFileSync(clip, "");
+  const IN = `the folder ${clip} is in was moved or removed, or another came in its place, while the run worked`;
+  runIn(root, () => {
+    const opened = fs.statSync(project, { bigint: true });
+    const files = [clip];
+    const before = held(root, path.join(project, "fit"), { files });
+    fs.renameSync(project, path.join(root, "away"));
+    fs.symlinkSync(elsewhere, project);
+    assert.equal(before.wrong(), IN);
+    // Looked at first once the link is there, it is known only by the kit.
+    assert.equal(held(root, path.join(project, "fit"), { files }).wrong(), null);
+    assert.equal(held(root, path.join(project, "fit"), { files, homeOf: (file) => (file === clip ? opened : null) }).wrong(), IN);
+    // A folder that is not named by it, and one the run was given itself.
+    assert.equal(held(root, path.join(elsewhere, "fit"), { files, homeOf: () => opened }).wrong(), null);
+    fs.rmSync(project);
+    fs.renameSync(path.join(root, "away"), project);
+    const given = held(root, path.join(project, "fit"), { files: ["project"] });
+    assert.equal(given.wrong(), null);
+    fs.renameSync(project, path.join(root, "away"));
+    fs.mkdirSync(project);
+    assert.equal(given.wrong(), "the folder project was moved or removed, or another came in its place, while the run worked");
+  });
+});
+
+test("a folder on a disk that numbers it anew at each look, or not at all, is told by its real path, and one that gives no look is let be", posix, () => {
+  const { root, project, elsewhere } = place();
+  fs.mkdirSync(path.join(project, "own"));
+  let n = 1000n;
+  for (const ino of [() => n++, () => 0n]) {
+    runIn(project, () => withFs({ statSync: (go) => Object.assign(go(), { ino: ino() }) }, () => {
+      const ways = ["own", "own/new", path.join(root, "new")].map((at) => held(project, at));
+      for (const way of ways) assert.equal(way.wrong(), null);
+      fs.renameSync(path.join(project, "own"), path.join(project, "away"));
+      fs.symlinkSync(elsewhere, path.join(project, "own"));
+      for (const way of ways.slice(0, 2)) assert.notEqual(way.wrong(), null);
+      assert.equal(ways[2].wrong(), null);
+      fs.rmSync(path.join(project, "own"));
+      fs.renameSync(path.join(project, "away"), path.join(project, "own"));
+    }));
+  }
+  runIn(project, () => {
+    const way = held(project, "own/new");
+    withFs({ statSync: (go, at) => (at === path.join(project, "own") ? refusing("EACCES") : go()) }, () => {
+      assert.equal(way.wrong(), null);
+      assert.equal(held(project, "own/new").wrong(), null);
+    });
+    assert.equal(way.wrong(), null);
+  });
 });

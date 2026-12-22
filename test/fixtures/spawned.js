@@ -13,7 +13,14 @@ const cp = require("node:child_process");
 
 const watch = process.env.SPAWNED_WATCH;
 const log = process.env.SPAWNED_LOG;
-const note = (name, what) => fs.appendFileSync(log, `${fs.existsSync(watch) ? "there" : "gone"} ${name} ${JSON.stringify(String(what))}\n`);
+// The folders the file of parameters is in are looked at before it is taken, as
+// --params-once takes none through a link that leads elsewhere (lib/params.js
+// ledAway()): while the file is there, a look at one of them is not among these.
+const onWay = (what) => watch.startsWith(what.endsWith(path.sep) ? what : what + path.sep);
+const note = (name, what) => {
+  const there = fs.existsSync(watch);
+  if (!there || !onWay(String(what))) fs.appendFileSync(log, `${there ? "there" : "gone"} ${name} ${JSON.stringify(String(what))}\n`);
+};
 for (const name of ["spawn", "spawnSync", "execFile", "execFileSync", "exec", "execSync", "fork"]) {
   const original = cp[name];
   cp[name] = function (...args) {

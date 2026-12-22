@@ -2387,6 +2387,17 @@ test("a run started in a folder whose path the system does not give, one past 40
         assert.equal(params.stderr, `${said}, and ${job} was left as it was.\n`);
         assert.equal(params.status, 1);
         assert.equal(fs.readFileSync(job, "utf8"), text);
+        // A file named from that folder is not taken, as no link on the way to
+        // it can be told: said of the folder as it is, for an --out that is a
+        // full path too, as the file is not read.
+        if (/is gone$/.test(why)) continue;
+        const near = "near.json";
+        fs.writeFileSync(near, JSON.stringify({ url: "http://127.0.0.1:9/", out: path.join(parent, "never") }));
+        const named = spawnSync(program, [...args, "--params-once", near], options);
+        assert.equal(named.stderr, `easyfontkit: ${why}, so no kit was made. Run it from ${from}, or give ${tmp === temp ? "--params-once and --out" : "--params-once, --out and TMPDIR"} as full paths, and near.json was left as it was.\n`);
+        assert.equal(named.status, 1);
+        assert.ok(fs.existsSync(near));
+        fs.rmSync(near);
       }
       assert.equal(fs.existsSync(started), false, "the browser was not started");
       assert.deepEqual(fs.readdirSync(temp), [], "nothing was made in the temp folder");
@@ -2413,7 +2424,7 @@ test("a run started in a folder whose path the system does not give, one past 40
     refused(...long);
     into(250);
     refused(...long);
-    process.chdir(here);
+    process.chdir(parent);
     // A system that keeps the folder's path from the run, stood in for here.
     const kept = path.join(parent, "kept.js");
     fs.writeFileSync(kept, `process.cwd = () => {
