@@ -80,6 +80,79 @@ test("a given file that stays as it was is the same at every look, by whichever 
   fs.chmodSync(file, 0o600);
 });
 
+test("a given file that was only touched, saved again as it was or replaced by one that holds the same is no other, and a film past 64 MiB is where its size and time are", () => {
+  for (const again of [
+    (file) => fs.utimesSync(file, 1700000000, 1700000099),
+    (file) => fs.writeFileSync(file, "the take"),
+    (file) => {
+      fs.writeFileSync(`${file}.new`, "the take");
+      fs.renameSync(`${file}.new`, file);
+    },
+  ]) {
+    forgetGiven();
+    const { file } = place();
+    assert.equal(keepGiven(file), null);
+    again(file);
+    assert.equal(keepGiven(file), null);
+    assert.equal(changedGiven(), null);
+    // What is written there next is told of all the same.
+    fs.writeFileSync(file, "the talk");
+    assert.equal(keepGiven(file), WRITTEN);
+  }
+  // Holes alone, so nothing of it is on the disk, and nothing of it is read.
+  const { at, file } = place();
+  const film = (name, time) => {
+    const to = path.join(at, name);
+    fs.closeSync(fs.openSync(to, "w"));
+    fs.truncateSync(to, 64 * 1024 * 1024 + 1);
+    fs.utimesSync(to, time, time);
+    return to;
+  };
+  const long = film("film.mp4", 1700000000);
+  assert.equal(keepGiven(long), null);
+  fs.renameSync(film("other.mp4", 1700000000), long);
+  assert.equal(keepGiven(long), null);
+  fs.renameSync(film("other.mp4", 1700000099), long);
+  assert.equal(keepGiven(long), OTHER);
+  assert.equal(keepGiven(file), null);
+});
+
+test("a document read whole in one go is asked about as it is opened, and what is saved there later is the next run's, unless something else reads it too", () => {
+  const { file } = place();
+  assert.equal(keepGiven(file, { once: true }), null);
+  assert.equal(keepGiven(file, { once: true }), null);
+  fs.writeFileSync(file, "another take");
+  assert.equal(changedGiven(), null);
+  assert.equal(keepGiven(file, { once: true }), WRITTEN);
+  assert.equal(changedGiven(), null);
+  assert.equal(keepGiven(file), WRITTEN);
+  assert.deepEqual(changedGiven(), { file, why: WRITTEN });
+});
+
+test("a given file is the one the system opens by its name, also by one with a .. after a link, and by whichever name it is asked about it is held from the first look on", posix, () => {
+  const [here, there] = [place("here"), place("there")];
+  fs.mkdirSync(path.join(there.at, "media"));
+  fs.symlinkSync(path.join(there.at, "media"), path.join(here.at, "media"));
+  const name = `${path.relative(process.cwd(), here.at)}/media/../take.wav`;
+  assert.equal(fs.readFileSync(name, "utf8"), "there");
+  assert.equal(keepGiven(name), null);
+  // What path.resolve() makes of the name is another file.
+  fs.writeFileSync(here.file, "another take");
+  assert.equal(keepGiven(name), null);
+  assert.equal(changedGiven(), null);
+  assert.equal(keepGiven(here.file), null);
+  fs.writeFileSync(there.file, "another take");
+  assert.equal(keepGiven(name), WRITTEN);
+  assert.deepEqual(changedGiven(), { file: name, why: WRITTEN });
+  assert.equal(keepGiven(here.file), null);
+  assert.equal(homeOf(name).ino, fs.statSync(here.at, { bigint: true }).ino);
+  // One file by two ways to write its name.
+  forgetGiven();
+  assert.equal(keepGiven(here.file), null);
+  fs.writeFileSync(here.file, "one more take");
+  assert.equal(keepGiven(`${here.at}/../${path.basename(here.at)}/take.wav`), WRITTEN);
+});
+
 test("a given file written over in place is told of at the next look and at the last, as given and as what happened, at the same size and with its time put back to the second too", () => {
   for (const write of [
     (file) => fs.writeFileSync(file, "another take"),
@@ -124,9 +197,8 @@ test("another file at a given file's name is told of, of the same size and time 
 });
 
 test("a link a file was given by is held to the file it led to", posix, () => {
-  const { at, file } = place();
-  const other = path.join(at, "other.wav");
-  fs.copyFileSync(file, other);
+  const { at } = place();
+  fs.writeFileSync(path.join(at, "other.wav"), "the talk");
   const link = path.join(at, "link.wav");
   fs.symlinkSync("take.wav", link);
   assert.equal(keepGiven(link), null);
@@ -147,6 +219,33 @@ test("on a disk that numbers a file anew at each look, or not at all, its size a
       assert.equal(keepGiven(file), null);
       fs.writeFileSync(file, "another take");
       assert.equal(keepGiven(file), WRITTEN);
+    }
+  } finally {
+    fs.statSync = statSync;
+  }
+});
+
+test("on a disk that gives a file another number once the system has let it go, as FAT does, the same file is no other one, and a longer one neither", () => {
+  const { statSync } = fs;
+  let moved = 0n;
+  try {
+    fs.statSync = (...asked) => {
+      const stat = statSync(...asked);
+      if (stat) stat.ino += asked[1] && asked[1].bigint ? moved : Number(moved);
+      return stat;
+    };
+    for (const size of [8, 64 * 1024 * 1024 + 1]) {
+      forgetGiven();
+      const { file } = place();
+      fs.truncateSync(file, size);
+      assert.equal(keepGiven(file), null);
+      moved += 10n;
+      assert.equal(keepGiven(file), null);
+      moved += 10n;
+      assert.equal(changedGiven(), null);
+      fs.appendFileSync(file, ".");
+      moved += 10n;
+      assert.equal(keepGiven(file), OTHER);
     }
   } finally {
     fs.statSync = statSync;

@@ -57,7 +57,7 @@ test("in a temp folder that leaves each user their own names, a run's folder is 
   assert.deepEqual([fs.readdirSync(temp), isMade(made)], [[path.basename(made)], false]);
 });
 
-test("where others may change names, it is one in that folder with a name nobody else can read, so its path leads into it or nowhere", posix, () => {
+test("where others may change names, it is a folder in one that only this user may list, under a name made by chance, so its path leads into it or nowhere", posix, () => {
   const temp = place(0o777);
   const made = makeTemp(temp, "kit-run-");
   const outer = path.dirname(made);

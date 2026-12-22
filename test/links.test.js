@@ -908,6 +908,63 @@ test("the folder a run is to write in, or the nearest one there on its way, is t
   });
 });
 
+test("the nearest folder on the way, gone before the run has made anything there, is made anew by the run, and the way is kept from the one above it", () => {
+  const { root, project } = place();
+  runIn(project, () => {
+    fs.mkdirSync("launch");
+    const [way, own] = ["launch/kit", "launch"].map((at) => held(project, at));
+    // As another run does with a folder it made for itself, once it has failed.
+    fs.rmdirSync("launch");
+    assert.equal(way.wrong(), "launch was moved or removed while the run worked");
+    assert.equal(way.wrong({ made: false }), null);
+    assert.equal(way.wrong(), null);
+    fs.mkdirSync(path.join("launch", "kit"), { recursive: true });
+    assert.equal(way.wrong(), null);
+    // Another one in its place is told of all the same.
+    const next = held(project, "launch/kit/fit");
+    fs.rmSync("launch", { recursive: true });
+    fs.mkdirSync(path.join("launch", "kit"), { recursive: true });
+    assert.equal(next.wrong({ made: false }), `another folder came in the place of ${path.join("launch", "kit")} while the run worked`);
+    // The folder the run writes in itself is the one it looked at, or none.
+    fs.rmSync("launch", { recursive: true });
+    assert.equal(own.wrong({ made: false }), "it was moved or removed while the run worked");
+    // What is kept is told of with `made` false too.
+    fs.renameSync(project, path.join(root, "away"));
+    assert.notEqual(way.wrong({ made: false }), null);
+    fs.mkdirSync(project);
+    assert.notEqual(way.wrong({ made: false }), null);
+    fs.rmdirSync(project);
+    fs.renameSync(path.join(root, "away"), project);
+    assert.equal(way.wrong({ made: false }), null);
+  });
+});
+
+test("on a disk that gives a folder another number once the system has let it go, as FAT does, the way stays the same one, as its folders are held open", linux, () => {
+  const { project } = place();
+  for (const at of ["own", "new/kit"]) fs.mkdirSync(path.join(project, at), { recursive: true });
+  fs.writeFileSync(path.join(project, "own", "clip.mp4"), "");
+  runIn(project, () => {
+    const before = fs.readdirSync("/proc/self/fd").length;
+    const ways = ["own/fit", path.join(project, "own"), "own", "new/kit/fit"].map((at) => held(project, at, { files: ["own/clip.mp4"] }));
+    const openNow = fs.readdirSync("/proc/self/fd").map((fd) => {
+      try {
+        return fs.readlinkSync(`/proc/self/fd/${fd}`);
+      } catch {
+        return null;
+      }
+    });
+    // Each of the two once, however many ways go by it.
+    const folders = [project, path.join(project, "own"), path.join(project, "new", "kit")];
+    for (const at of folders) assert.equal(openNow.filter((one) => one === at).length, 1, at);
+    assert.equal(fs.readdirSync("/proc/self/fd").length, before + folders.length);
+    for (const way of ways) assert.equal(way.wrong(), null);
+    // Another at its name has a number of its own, as the one held keeps its.
+    for (const at of ["own", "new"]) fs.rmSync(at, { recursive: true });
+    for (const at of ["own", "new/kit"]) fs.mkdirSync(at, { recursive: true });
+    for (const way of ways) assert.notEqual(way.wrong(), null);
+  });
+});
+
 test("a link that comes on a way that is kept is told of in the words throughLink() has for it", posix, () => {
   const { project, elsewhere } = place();
   runIn(project, () => {

@@ -6,6 +6,7 @@
 // the same in every kit that has it, and so is its test, test/given.test.js: a
 // change to one is a change to all.
 
+const { createHash } = require("crypto");
 const fs = require("fs");
 const path = require("path");
 
@@ -42,24 +43,64 @@ const alike = (x, y) => Boolean(x && y && x.ino) && x.dev === y.dev && x.ino ===
 const OTHER = "another file came in its place while the run worked";
 const WRITTEN = "it changed while the run worked. Run it again once nothing writes to it";
 
-// By whole path, each file the run was given as it was when the run first
-// asked about it: `file`, the name it was given by, `was`, the look at it, and
-// `home`, the look at the folder it was in, for links.js holdWay().
-const kept = new Map();
+// The longest file that is known by what it holds too: a document, a picture, a
+// voice or a track, read whole in a tenth of a second. A longer one, as most
+// films are, is known by its size and the time it was written.
+const HELD_MOST = 64 * 1024 * 1024;
 
-// Why the file at a whole path is no longer the one that was kept, or null.
-// Its size and the time it was written tell that something wrote into it, as
-// `cp new.wav take.wav` does or a program that renders to the same name; its
-// number on the disk, that another file took the name. Another name for the
-// file, other rights or a read change none of these. A disk that numbers a file
-// anew at every look, as some reached over a network do, or not at all, has its
-// size and time compared alone. One that is gone, or gives no look, is left to
-// the read that follows, which has the words for that.
-function changed(at, { was }) {
+// What the file at a path holds, told by its digest, or null for a longer one
+// and for one that is not to be read. No more is read than its size says, as
+// one that something writes to can grow without end.
+function holds(at) {
+  try {
+    return ofFile(at, (fd, { size }) => {
+      if (size > HELD_MOST) return null;
+      const sum = createHash("sha256");
+      const bytes = Buffer.allocUnsafe(1024 * 1024);
+      for (let left = size, n; left > 0 && (n = fs.readSync(fd, bytes, 0, Math.min(left, bytes.length), null)); left -= n) sum.update(bytes.subarray(0, n));
+      return sum.digest("hex");
+    });
+  } catch {
+    return null;
+  }
+}
+
+// Each file the run was given as it was when the run first asked about it:
+// `file`, the name it was given by, `at`, the path the system opened, `was`, the
+// look at it, `sum`, what it held, `once`, see keepGiven(), and `home`, the look
+// at the folder it was in, for links.js holdWay(). By every path the run has
+// asked by, and by the one path.resolve() makes of the first of them.
+const kept = new Map();
+const known = new Map();
+
+// The whole path the system opens by a name. A `..` in it goes up from where
+// the name before it leads, where path.resolve() takes that name back: behind a
+// link the two are two files. Windows takes the name back too.
+const opened = (file) => (path.sep === "\\" ? path.resolve(file) : path.isAbsolute(file) ? file : `${process.cwd()}/${file}`);
+
+// Why the file at a path is no longer the one that was kept, or null. Its size
+// and the time it was written tell that something wrote into it, as `cp new.wav
+// take.wav` does or a program that renders to the same name; its number on the
+// disk, that another file took the name. Another name for the file, other rights
+// or a read change none of these. One that holds what it held is the same file
+// all the same, as one that was only touched, or saved again with nothing in it
+// changed. A disk can number a file anew: at every look, as some reached over a
+// network do, or once the system has let the file go from its memory, as FAT and
+// exFAT do, so on a memory card a run that read a film of gigabytes was told
+// that another file had come in its place. A longer file is the same where its
+// size and time are. One that is gone, or gives no look, is left to the read
+// that follows, which has the words for that.
+function changed(at, one) {
   const now = look(at);
   if (!now) return null;
-  if (!alike(now, was) && alike(now, look(at))) return OTHER;
-  return now.size !== was.size || now.mtimeNs !== was.mtimeNs ? WRITTEN : null;
+  const [size, time] = [now.size === one.was.size, now.mtimeNs === one.was.mtimeNs];
+  const own = alike(now, one.was) || !alike(now, look(at));
+  if (size && time && own) return null;
+  if (size && (one.sum ? holds(at) === one.sum : time)) {
+    one.was = now;
+    return null;
+  }
+  return own ? WRITTEN : OTHER;
 }
 
 // Asked before each time the kit, or a program of its, opens a file the run was
@@ -67,13 +108,29 @@ function changed(at, { was }) {
 // "Cannot read <file>: ", or null. The first time it is asked it keeps the file
 // as it is then. A run reads such a file more than once, as to tell what it is,
 // to measure it and to draw it, and one written over in between gave a result
-// that was neither file's, with exit code 0 (kit lessons 2.10).
-function keepGiven(file) {
-  const at = path.resolve(file);
-  if (kept.has(at)) return changed(at, kept.get(at));
-  const was = look(at);
-  if (was && was.isFile()) kept.set(at, { file, was, home: look(path.dirname(at)) });
-  return null;
+// that was neither file's, with exit code 0 (kit lessons 2.10). A document that
+// the kit reads whole in one go, `once`, is asked about as it is opened alone,
+// and not by changedGiven(): what is saved there later is the next run's.
+function keepGiven(file, { once = false } = {}) {
+  const at = opened(file);
+  if (!kept.has(at)) {
+    const was = look(at);
+    const resolved = path.resolve(file);
+    // The same file by another name of its path is known from its first look on.
+    const other = known.get(resolved);
+    if (other && alike(was, look(other.at))) kept.set(at, other);
+    else {
+      if (was && was.isFile()) {
+        const one = { file, at, was, sum: holds(at), once, home: look(path.dirname(resolved)) };
+        kept.set(at, one);
+        if (!other) known.set(resolved, one);
+      }
+      return null;
+    }
+  }
+  const one = kept.get(at);
+  one.once = one.once && once;
+  return changed(at, one);
 }
 
 // Asked once the last of them is read, before the run's own files go to their
@@ -81,16 +138,19 @@ function keepGiven(file) {
 // { file, why }, or null.
 function changedGiven() {
   for (const [at, one] of kept) {
-    const why = changed(at, one);
+    const why = one.once ? null : changed(at, one);
     if (why) return { file: one.file, why };
   }
   return null;
 }
 
 // The look at the folder a given file was in as it was kept, or null.
-const homeOf = (file) => (kept.get(path.resolve(file)) || { home: null }).home;
+const homeOf = (file) => (known.get(path.resolve(file)) || { home: null }).home;
 
 // Nothing kept any more, as where one process does another run after this one.
-const forgetGiven = () => kept.clear();
+const forgetGiven = () => {
+  kept.clear();
+  known.clear();
+};
 
 module.exports = { ofFile, keepGiven, changedGiven, homeOf, forgetGiven };

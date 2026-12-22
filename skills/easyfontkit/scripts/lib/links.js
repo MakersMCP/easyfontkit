@@ -284,6 +284,24 @@ function stays(at, was, place) {
   return alike(now, was) || (!alike(now, reached(at)) && real(at) === place);
 }
 
+// The folders a way is known by, each held open to the end of the process. FAT
+// and exFAT, as a memory card has, and some disks reached over a network keep no
+// number of a folder: Linux gives it one as it comes upon it and another once it
+// has let the folder go from its memory, as it does while a film of gigabytes is
+// read, and a run told such a folder as another. It lets go of none that is open.
+// Windows has a number of its own for each, and no folder can be renamed there
+// with one open in it. One this user may not list is not held so.
+const open = new Map();
+function keepOpen(at, look) {
+  if (!look || !look.isDirectory() || process.platform === "win32" || open.has(`${look.dev}:${look.ino}`)) return;
+  const { O_RDONLY, O_DIRECTORY = 0, O_NONBLOCK = 0 } = fs.constants;
+  try {
+    open.set(`${look.dev}:${look.ino}`, fs.openSync(at, O_RDONLY | O_DIRECTORY | O_NONBLOCK));
+  } catch {
+    // Its number has to do as it is.
+  }
+}
+
 // The way to the folder a run is to write in, kept from the moment the run
 // first looks at it: throughLink() judges a name and holds nothing, and a name
 // can lead to another folder a moment later. With the folder a run was started
@@ -297,7 +315,11 @@ function stays(at, was, place) {
 // given are in, and the given folders, where `dir` is named by one of them;
 // and the folder `dir` itself, or the nearest one above it that is there.
 // `homeOf(file)` gives the look at a file's folder from when the kit opened the
-// file, as given.js keeps it, where that was before.
+// file, as given.js keeps it, where that was before. Asked with `made` false,
+// before the run has made anything there, that nearest folder may be gone: the
+// run makes it as it makes those below it, and the way is kept from the one
+// above it. It can be another run's, which made it for a folder of its own
+// beside this one, failed and took it away again.
 function holdWay(dir, { kit, start = startFolder(), files = [], shown = (at) => at, homeOf = () => null }) {
   // A name with no folder to read it from leads nowhere, and throughLink() says so.
   if (start === null && !path.isAbsolute(dir)) return { wrong: () => throughLink(dir, { kit, start, files, shown }) };
@@ -305,7 +327,9 @@ function holdWay(dir, { kit, start = startFolder(), files = [], shown = (at) => 
   const target = whole(dir);
   const known = [];
   const knows = (at, look, as) => {
-    if (look && (target === at || target.startsWith(at.endsWith(path.sep) ? at : at + path.sep))) known.push({ at, look, place: real(at), as });
+    if (!look || (target !== at && !target.startsWith(at.endsWith(path.sep) ? at : at + path.sep))) return;
+    known.push({ at, look, place: real(at), as });
+    keepOpen(at, look);
   };
   if (start !== null) knows(start, reached("."), `the folder ${kit} runs in`);
   for (const file of files) {
@@ -315,19 +339,26 @@ function holdWay(dir, { kit, start = startFolder(), files = [], shown = (at) => 
     const home = path.dirname(whole(file));
     knows(home, homeOf(file) || reached(home), `the folder ${shown(file)} is in`);
   }
-  let at = target;
-  while (reached(at) === null && path.dirname(at) !== at) at = path.dirname(at);
-  const near = { at, look: reached(at), place: real(at) };
-  const name = at === target ? "it" : shown(path.isAbsolute(dir) ? at : path.relative(start, at) || at);
+  const nearest = () => {
+    let at = target;
+    while (reached(at) === null && path.dirname(at) !== at) at = path.dirname(at);
+    const look = reached(at);
+    keepOpen(at, look);
+    return { at, look, place: real(at), name: at === target ? "it" : shown(path.isAbsolute(dir) ? at : path.relative(start, at) || at) };
+  };
+  let near = nearest();
   return {
-    wrong() {
+    wrong({ made = true } = {}) {
       const link = throughLink(dir, { kit, start, files, shown });
       if (link) return link;
       const gone = known.find((one) => !stays(one.at, one.look, one.place));
       if (gone) return `${gone.as} was moved or removed, or another came in its place, while the run worked`;
       if (!near.look || stays(near.at, near.look, near.place)) return null;
-      if (reached(near.at) === null) return `${name} was moved or removed while the run worked`;
-      return `another folder came in ${name === "it" ? "its place" : `the place of ${name}`} while the run worked`;
+      const { name } = near;
+      if (reached(near.at) !== null) return `another folder came in ${name === "it" ? "its place" : `the place of ${name}`} while the run worked`;
+      if (made || near.at === target) return `${name} was moved or removed while the run worked`;
+      near = nearest();
+      return null;
     },
   };
 }
