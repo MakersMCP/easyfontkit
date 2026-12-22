@@ -9,7 +9,8 @@
 // 3.18), so none reaches the terminal, the JSON, FONTS.md or fonts.css as it
 // is: each is escaped by that format's own rules, or left out where the
 // format has no escape for it. withoutHidden, md, mdAddress and mdLine are
-// easybrandkit 0.4.5's lib/text.js as it is.
+// easybrandkit 0.4.5's lib/text.js, but for the character references md
+// keeps as text here.
 
 // C0 and C1 controls, but for the line break.
 const CONTROLS = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]+/g;
@@ -57,8 +58,9 @@ function withoutHidden(text) {
 const siteText = (text) => withoutHidden(noControls(text));
 
 // Text a site wrote, set into Markdown as plain text on one line: no link,
-// emphasis, HTML, heading or table cell of its own can come out of it.
-const escapeMarkdown = (text) => text.replace(/[\\`*_[\]<>|#~]/g, "\\$&");
+// emphasis, HTML, heading or table cell of its own can come out of it, nor
+// the character a named reference in it, as &shy;, would be shown as.
+const escapeMarkdown = (text) => text.replace(/[\\`*_[\]<>|#~]|&(?=[a-z][a-z0-9]*;)/gi, "\\$&");
 const md = (text) => escapeMarkdown(siteText(text).replace(/\s+/g, " ").trim());
 
 // An address set into Markdown: in angle brackets as the browser writes it,
@@ -126,23 +128,46 @@ function codeSpan(text) {
 }
 
 // Every character that acts on a terminal or hides in text: C0 and C1
-// controls, DEL, the zero width characters, the direction marks,
-// embeddings, overrides and isolates, the line and paragraph separators, the
-// byte order mark and Unicode's tags.
-const ACTS = /[\x00-\x1f\x7f-\x9f\u{61c}\u{200b}-\u{200f}\u{2028}-\u{202e}\u{2060}-\u{2069}\u{feff}\u{e0000}-\u{e007f}]/gu;
+// controls, DEL, the line and paragraph separators, and all that Unicode has
+// for characters no screen shows (Default_Ignorable_Code_Point: the zero
+// width characters, the direction marks, embeddings, overrides and isolates,
+// the soft hyphen, the Hangul fillers, the byte order mark, the variation
+// selectors and the tags among them), with the interlinear annotation
+// characters and the format controls of Egyptian hieroglyphs.
+const ACTS = /[\x00-\x1f\x7f-\x9f\u2028\u2029\ufff9-\ufffb\u{13430}-\u{1343f}\p{Default_Ignorable_Code_Point}]/gu;
 
 // Text for the terminal, on one line: each of those characters, a line
 // break among them, as ?, so a value a line repeats, a page's font name or
 // the user's folder, sets no title, writes to no clipboard and starts no
-// line of its own.
-const oneLine = (text) => String(text).replace(ACTS, "?");
+// line of its own. A variation selector or a joiner right after a character
+// it is made for stays, one of them, as withoutHidden keeps it: the user's
+// folder can be named with an emoji or an ideograph that has one, and a
+// page's font in Mongolian, Persian or a script of India.
+const MADE_FOR = [
+  String.raw`(?<=[\p{Extended_Pictographic}#*0-9])[\ufe0e\ufe0f]`,
+  String.raw`(?<=\p{Ideographic})[\ufe00-\ufe0f\u{e0100}-\u{e01ef}]`,
+  String.raw`(?<=(?=\p{L})\p{Script=Mongolian})(?:[\u180b-\u180d\u180f]|\u180e(?=(?=\p{L})\p{Script=Mongolian}))`,
+  String.raw`(?<=(?![\0-\x7f])[\p{L}\p{M}\p{Extended_Pictographic}\p{Emoji_Modifier}])[\u200c\u200d]`,
+].join("|");
+const UNSEEN = new RegExp(`(?!${MADE_FOR})${ACTS.source}`, "gu");
+const oneLine = (text) => String(text).replace(UNSEEN, "?");
+
+// A line of the summary: past LINE_MOST characters, as a font name of a
+// megabyte makes one, it keeps its start and its end, where the kit's own
+// words are. A refusal is printed whole, however long (test/params.test.js).
+const LINE_MOST = 20_000;
+const LINE_END = 4_000;
+function shortLine(text) {
+  const line = String(text);
+  return oneLine(line.length > LINE_MOST ? `${line.slice(0, LINE_MOST - LINE_END)} ... ${line.slice(-LINE_END)}`.replace(/\p{Surrogate}/gu, "") : line);
+}
 
 // JSON as the kit writes it, on stdout and in fonts.json: each of those
 // characters that JSON.stringify writes as it is, all but C0, which it
 // escapes itself in a string and which is otherwise the line breaks of its
 // own indent, written as a \u escape, as JSON's own rules allow, so every
 // value reads back the same.
-const HIDES = /[\x7f-\x9f\u{61c}\u{200b}-\u{200f}\u{2028}-\u{202e}\u{2060}-\u{2069}\u{feff}\u{e0000}-\u{e007f}]/gu;
+const HIDES = /[\x7f-\x9f\u2028\u2029\ufff9-\ufffb\u{13430}-\u{1343f}\p{Default_Ignorable_Code_Point}]/gu;
 const toJson = (value, space) => JSON.stringify(value, null, space).replace(HIDES, (c) => Array.from({ length: c.length }, (_, i) => `\\u${c.charCodeAt(i).toString(16).padStart(4, "0")}`).join(""));
 
 // A text as a CSS string in double quotes, as fonts.css names a family: a
@@ -153,4 +178,4 @@ const toJson = (value, space) => JSON.stringify(value, null, space).replace(HIDE
 // the string, a comment or a rule.
 const cssString = (text) => `"${String(text).replace(/["\\]/g, "\\$&").replace(ACTS, (c) => `\\${c.codePointAt(0).toString(16)} `)}"`;
 
-module.exports = { siteText, md, mdAddress, mdLine, codeSpan, oneLine, toJson, cssString };
+module.exports = { siteText, md, mdAddress, mdLine, codeSpan, oneLine, shortLine, toJson, cssString };

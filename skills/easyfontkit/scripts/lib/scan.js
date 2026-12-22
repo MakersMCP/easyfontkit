@@ -9,7 +9,7 @@
 // files when a file hides its own names.
 
 const crypto = require("crypto");
-const { navigate, currentAddress, triedSoFar, handedOut, GUARD_WORLD, CLOSED_UNDER } = require("./chrome");
+const { navigate, currentAddress, triedSoFar, handedOut, proxyFailure, GUARD_WORLD, CLOSED_UNDER } = require("./chrome");
 const { describeFont } = require("./sfnt");
 const { timeLeft, sleep } = require("./time");
 const { FONT_BYTES, FILE_BYTES, CSS_BYTES, UNREAD, inMB } = require("./limits");
@@ -192,8 +192,11 @@ function record(cdp, most = FONT_BYTES, one = FILE_BYTES) {
   // included, also of one whose answer has not come: one that is not among
   // the files read did not load while the page was read.
   const asked = new Set();
-  cdp.on("Network.requestWillBeSent", ({ type, request }) => {
-    if (type === "Font" && request && !String(request.url).startsWith("data:")) asked.add(request.url);
+  const fontsAsked = new Map();
+  cdp.on("Network.requestWillBeSent", ({ requestId, type, request }) => {
+    if (type !== "Font" || !request || String(request.url).startsWith("data:")) return;
+    asked.add(request.url);
+    fontsAsked.set(requestId, [...(fontsAsked.get(requestId) || []), request.url]);
   });
   // The font files the browser refused to load, by the address the page
   // asked for, with why: one from another site whose server does not let
@@ -275,12 +278,14 @@ function record(cdp, most = FONT_BYTES, one = FILE_BYTES) {
   // of the page (blocking, its renderBlockingBehavior, "" where the browser
   // does not say).
   const due = new Map();
+  const sheetsAsked = new Map();
   const askedBy = new Map();
   const answered = new Map();
   const blocking = new Map();
   cdp.on("Network.requestWillBeSent", ({ requestId, frameId, loaderId, type, request, renderBlockingBehavior }) => {
     if (type !== "Stylesheet" || !request || !page.frame || frameId !== page.frame) return;
     due.set(requestId, request.url);
+    sheetsAsked.set(requestId, request.url);
     askedBy.set(requestId, String(loaderId || ""));
     if (!blocking.has(requestId)) blocking.set(requestId, String(renderBlockingBehavior || ""));
   });
@@ -410,12 +415,14 @@ function record(cdp, most = FONT_BYTES, one = FILE_BYTES) {
     fonts,
     inline,
     asked,
+    fontsAsked,
     refused,
     statuses,
     faces,
     sheets,
     page,
     due,
+    sheetsAsked,
     askedBy,
     answered,
     blocking,
@@ -456,16 +463,45 @@ function record(cdp, most = FONT_BYTES, one = FILE_BYTES) {
 // on from, as by a script or a refresh: the page read is the one the tab
 // shows. Nor one lost at an address the same document loaded later: a page
 // that loads it again has it.
+//
+// A sheet at an address the run's rule does not take, which the kit's proxy
+// kept from the browser (unreached, see notReached), is among them, with why
+// (outside), as only a run of the kit's does not get it, but for one the
+// page's own policy kept the browser from asking for at all (UNASKED).
 const POLICY = /^(?:csp|mixed-content|content-type|coep-.*|corp-.*)$/;
 const keptOut = (one) => POLICY.test(one.blocked) || Boolean(one.cors) || one.error === "net::ERR_BLOCKED_BY_ORB";
-function lostSheets(recorded) {
+const UNASKED = /^(?:csp|mixed-content)$/;
+function lostSheets(recorded, unreached = new Map()) {
   const { page, answered, statuses, askedBy = new Map(), loaded = new Map() } = recorded;
   const status = (requestId) => answered.get(requestId) || statuses.get(requestId) || 0;
   const coming = [...recorded.due].map(([requestId, sheet]) => ({ sheet, error: "", blocked: "", requestId, loader: askedBy.get(requestId) || "", at: Infinity }));
-  return [...recorded.lost, ...coming]
-    .filter((one) => /^https?:/i.test(one.sheet) && status(one.requestId) < 400 && !keptOut(one) && (!page.loader || one.loader === page.loader) && !((loaded.get(`${one.loader}\u0000${one.sheet}`) || 0) > one.at))
-    .map(({ sheet, error, blocked }) => (blocked ? { sheet, error, blocked } : { sheet, error }))
-    .sort((a, b) => byText(a.sheet, b.sheet) || byText(a.error, b.error) || byText(a.blocked || "", b.blocked || ""));
+  const unasked = new Set(recorded.lost.filter((one) => UNASKED.test(one.blocked)).map((one) => one.requestId));
+  const outside = [...(recorded.sheetsAsked || [])].filter(([requestId, sheet]) => unreached.has(sheet) && !unasked.has(requestId)).map(([requestId, sheet]) => ({ sheet, loader: askedBy.get(requestId) || "" }));
+  const shown = (one) => !page.loader || one.loader === page.loader;
+  return [
+    ...outside.filter(shown).map(({ sheet }) => ({ sheet, error: "", outside: unreached.get(sheet) })),
+    ...[...recorded.lost, ...coming]
+      .filter((one) => /^https?:/i.test(one.sheet) && !unreached.has(one.sheet) && status(one.requestId) < 400 && !keptOut(one) && shown(one) && !((loaded.get(`${one.loader}\u0000${one.sheet}`) || 0) > one.at))
+      .map(({ sheet, error, blocked }) => (blocked ? { sheet, error, blocked } : { sheet, error })),
+  ].sort((a, b) => byText(a.sheet, b.sheet) || byText(a.error, b.error) || byText(a.blocked || "", b.blocked || ""));
+}
+
+// The font files and the style sheets the page asked for at an address the
+// run's rule does not take (rule.js), by the address each was last asked
+// from, with why, as said after "it": the kit's proxy kept them from the
+// browser, which tells such a file as one its server refused (HTTP 403), or
+// as one whose tunnel failed. Each name was looked up as the proxy judged
+// it, so none is looked up again here.
+async function notReached(rule, { fontsAsked = new Map(), sheetsAsked = new Map() }) {
+  const kept = new Map();
+  if (!rule) return kept;
+  const last = new Set([...[...fontsAsked.values()].map((urls) => urls[urls.length - 1]), ...sheetsAsked.values()]);
+  const judged = [...last].filter((url) => /^https?:/i.test(url)).map(async (url) => {
+    const why = await rule.judge(url);
+    if (why) kept.set(url, why);
+  });
+  await Promise.all(judged);
+  return kept;
 }
 
 // The scripts of the page the tab shows, and the data its scripts asked
@@ -1189,7 +1225,7 @@ function decodeDataUrl(url) {
 // so each of those only makes that order total. refusedRead holds an
 // address once, in the order the refusals are walked in, which is by
 // address.
-async function readFiles(fonts, inline = new Map(), refused = new Map(), statuses = new Map()) {
+async function readFiles(fonts, inline = new Map(), refused = new Map(), statuses = new Map(), { fontsAsked = new Map(), unreached = new Map() } = {}) {
   const files = new Map();
   const skipped = [];
   const refusedRead = [];
@@ -1205,6 +1241,17 @@ async function readFiles(fonts, inline = new Map(), refused = new Map(), statuse
     }
   };
   const left = (url, label, why) => unread.push({ url, label, why, reason: UNREAD[why][0] });
+  // The font files the kit's proxy kept from the browser (unreached), by the
+  // address the page asked for, with why; one the page's own policy kept the
+  // browser from asking for at all (UNASKED) is told as that.
+  const outside = new Map();
+  for (const [requestId, urls] of fontsAsked) {
+    const [first] = urls;
+    const last = urls[urls.length - 1];
+    if (!unreached.has(last) || UNASKED.test(((refused.get(requestId) || {}).why || "").replace(/^blocked: /, ""))) continue;
+    outside.set(first, { reason: `it ${last === first ? "" : `led to ${last}, which `}${unreached.get(last)}`, outside: last });
+  }
+  const skip = (url, label, reason) => skipped.push({ url, label, reason, ...outside.get(url) });
   // What is said of a request with no body to read: why it was not read, the
   // server's error, or a whole answer with no bytes in it, as another run
   // gets too. One still on its way has nothing said of it.
@@ -1233,7 +1280,7 @@ async function readFiles(fonts, inline = new Map(), refused = new Map(), statuse
     const label = labels.get(url) || url;
     if (request.left) left(url, label, request.left);
     else if (request.body) add(request.body, request.urls, label, request.sha);
-    else if (request.said) skipped.push({ url, label, reason: request.said });
+    else if (request.said) skip(url, label, request.said);
     request.body = null;
   }
   for (const [key, font] of [...inline].sort(([a], [b]) => byText(a, b))) {
@@ -1249,9 +1296,10 @@ async function readFiles(fonts, inline = new Map(), refused = new Map(), statuse
       if (!refusedRead.some((known) => known.url === refusal.url)) refusedRead.push({ url: refusal.url, why: refusal.why });
       continue;
     }
-    if (skipped.some((skip) => skip.url === refusal.url)) continue;
-    skipped.push({ url: refusal.url, label: refusal.url, reason: refusal.status >= 400 ? `the server answered ${refusal.status}` : refusal.reason });
+    if (skipped.some((one) => one.url === refusal.url)) continue;
+    skip(refusal.url, refusal.url, refusal.status >= 400 ? `the server answered ${refusal.status}` : refusal.reason);
   }
+  for (const url of outside.keys()) if (!read(url) && !skipped.some((one) => one.url === url)) skip(url, url, "");
   skipped.sort((a, b) => byText(a.url, b.url) || byText(a.label, b.label) || byText(a.reason, b.reason));
   unread.sort((a, b) => byText(a.url, b.url) || byText(a.label, b.label) || byText(a.why, b.why) || byText(a.reason, b.reason));
   return { files: [...files.values()], skipped, refusedRead, unread, blobs };
@@ -1302,10 +1350,13 @@ async function scanPage(cdp, url, log = () => {}) {
     // A redirect that led to an address that could not be opened, or whose
     // server did not answer: that address failed, not the one asked, which
     // answered.
-    if ((err.errorText || err.noAnswer) && requested && first && bare(requested) !== bare(first)) {
-      return nothing(url, { failed: { url: requested, error: err.errorText || "", noAnswer: err.noAnswer || 0 } });
+    // A connection the kit's proxy could not make is told as Chrome tells
+    // one of its own.
+    const error = err.errorText ? proxyFailure(cdp.proxy, requested || url, err.errorText) : "";
+    if ((error || err.noAnswer) && requested && first && bare(requested) !== bare(first)) {
+      return nothing(url, { failed: { url: requested, error, noAnswer: err.noAnswer || 0 } });
     }
-    throw err;
+    throw error && error !== err.errorText ? Object.assign(new Error(`Could not open ${url}: ${error}`), { errorText: error }) : err;
   }
   await fontsReady(cdp);
   log("Reading the page");
@@ -1342,10 +1393,12 @@ async function scanPage(cdp, url, log = () => {}) {
   // The files first, so that a blob: address is known by the form they give
   // it wherever it stands: in a rule, in a face Chrome loaded, among those
   // the browser asked for, before anything is put in order by it.
-  const { files, skipped, refusedRead, unread, blobs } = await readFiles(recorded.fonts, recorded.inline, recorded.refused, recorded.statuses);
+  const unreached = await notReached(cdp.rule, recorded);
+  const { files, skipped, refusedRead, unread, blobs } = await readFiles(recorded.fonts, recorded.inline, recorded.refused, recorded.statuses, { fontsAsked: recorded.fontsAsked, unreached });
   const unblob = (url) => (String(url).startsWith("blob:") ? (blobs.get(url) || { key: blobKey(url) }).key : url);
   const rules = await readRules(cdp, recorded.sheets, pageUrl, recorded.inline, recorded.page.frame, unblob);
   const { failed } = recorded.page;
+  if (failed) failed.error = proxyFailure(cdp.proxy, failed.url, failed.error);
   // The browser's own error page is titled with the host it could not
   // reach, which is not the site's bot check.
   const challenge = !failed && !files.length && CHALLENGE_TITLE.test(title) ? title : "";
@@ -1353,7 +1406,7 @@ async function scanPage(cdp, url, log = () => {}) {
   // here, with one of the errors a connection closed under it gives, makes
   // no kit (closedSheet). One lost with another error, or still on its way,
   // leaves the kit as it is, with a note (lost).
-  const lost = lostSheets(recorded);
+  const lost = lostSheets(recorded, unreached).map((one) => ({ ...one, error: proxyFailure(cdp.proxy, one.sheet, one.error) }));
   const closed = closedSheet(lost, challenge);
   if (closed) return nothing(pageUrl, { stalled: closed });
   const faces = recorded.faces.map((face) => ({

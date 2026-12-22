@@ -15,12 +15,23 @@
 const fs = require("fs");
 const path = require("path");
 const { describeFont } = require("../skills/easyfontkit/scripts/lib/sfnt");
+const { openId } = require("../skills/easyfontkit/scripts/lib/license");
 
 const OUT = path.join(__dirname, "../skills/easyfontkit/scripts/data/fonts.json");
 const CATEGORY = { "sans-serif": "sans", serif: "serif", monospace: "mono", display: "display", handwriting: "handwriting", other: "other" };
 const MEASURED = new Set(["sans-serif", "serif", "monospace"]);
 const FIELDS = ["id", "family", "category", "license", "type", "weights", "xHeight", "capHeight", "lowercaseWidth", "monospace", "popularity", "script", "display", "slab"];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// The forms every family of the catalog keeps today, whose id, name and
+// license go into addresses, fonts.css and FONTS.md: an id of small letters
+// and digits with hyphens between them, a name of words of letters and
+// digits with one space between them, and a license the kit knows, or none.
+// A family the server names otherwise is left out and told of, so nothing
+// else it answers comes into a kit, nor into the address its file is
+// measured at.
+const wellFormed = ({ id, family, license }) =>
+  /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id) && /^[A-Za-z0-9]+(?: [A-Za-z0-9]+)*$/.test(family) && (!license || Boolean(openId(license)));
 
 async function measure(font) {
   if (!MEASURED.has(font.category) || !(font.subsets || []).includes("latin")) return null;
@@ -70,7 +81,9 @@ async function main() {
   const remeasure = process.argv.includes("--remeasure");
   const res = await fetch("https://api.fontsource.org/v1/fonts", { signal: AbortSignal.timeout(60_000) });
   if (!res.ok) throw new Error(`Fontsource answered ${res.status}`);
-  const list = (await res.json()).sort((a, b) => a.id.localeCompare(b.id));
+  const answered = await res.json();
+  const list = answered.filter(wellFormed).sort((a, b) => a.id.localeCompare(b.id));
+  for (const font of answered) if (!wellFormed(font)) console.error(`Left out, as its id, name or license is not in the form the kit takes: ${JSON.stringify([font.id, font.family, font.license]).slice(0, 300)}`);
   const google = await googleCatalog();
   const known = remeasure ? new Map() : earlier();
   const rows = new Array(list.length);

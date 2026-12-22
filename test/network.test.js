@@ -2,9 +2,10 @@
 
 // What the kit's browser asks of the network by itself, with a real Chrome
 // (skipped when none is installed) against servers of this process on
-// 127.0.0.1. Two of the tests read Chrome's own log of its network, which a
-// wrapper in the browser's place has it write; the third puts a proxy of
-// the test's own in the browser's environment. While the kit holds, nothing
+// 127.0.0.1, through the kit's own proxy (lib/proxy.js). Two of the tests
+// read Chrome's own log of its network, which a wrapper in the browser's
+// place has it write; the third puts a proxy of the test's own in the
+// environment, which the browser does not use. While the kit holds, nothing
 // here is sent beyond this machine: a test that fails can have had the
 // browser ask a server of Google's, as the browser of 0.1.6 did. Two
 // more tests, with no browser, hold that the certificate the second gives
@@ -19,7 +20,9 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const tls = require("node:tls");
-const { findChrome, launch, openPage, navigate } = require("../skills/easyfontkit/scripts/lib/chrome");
+const { findChrome, launch, openPage, navigate, proxyFailure } = require("../skills/easyfontkit/scripts/lib/chrome");
+const { OWN_NAME } = require("../skills/easyfontkit/scripts/lib/proxy");
+const { ruleFor } = require("../skills/easyfontkit/scripts/lib/rule");
 const { setTimeLimit } = require("../skills/easyfontkit/scripts/lib/time");
 const { shText, netLog, selfSigned } = require("./helpers");
 
@@ -31,10 +34,9 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // variables by which Chrome on Linux finds a desktop, whose proxy settings
 // it reads before the environment's, and every proxy variable, in both
 // cases, as Chrome reads one in the other case when it is not set, so that
-// the browser of a test takes no proxy but the one the test gives it,
-// whatever the machine has: with SOCKS_SERVER left in, the first test's
-// browser handed the page's name to that proxy. They are put back once the
-// test has ended.
+// a browser of a test that did not go through the kit's proxy would take no
+// proxy but the one the test gives it, whatever the machine has. They are
+// put back once the test has ended.
 function noProxy(t) {
   const names = ["XDG_CURRENT_DESKTOP", "DESKTOP_SESSION", "GNOME_DESKTOP_SESSION_ID", "KDE_FULL_SESSION", "KDE_SESSION_VERSION", "auto_proxy", "AUTO_PROXY", "all_proxy", "ALL_PROXY", "http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "ftp_proxy", "FTP_PROXY", "SOCKS_SERVER", "socks_server", "SOCKS_VERSION", "socks_version", "no_proxy", "NO_PROXY"];
   const saved = Object.fromEntries(names.map((name) => [name, process.env[name]]));
@@ -48,24 +50,24 @@ function noProxy(t) {
 }
 
 // Opens `page` in the kit's browser, started through a wrapper in its place
-// that has Chrome write its log of its network and gives it `after` after
-// the kit's own arguments, with no proxy, keeps the browser `keep` ms after
-// the browser answered, and closes it as a run does. Gives how the opening
-// ended and what the log holds.
-async function browse(t, page, { after = [], keep }) {
+// that has Chrome write its log of its network, keeps the browser `keep` ms
+// after the browser answered, and closes it as a run does. Gives how the
+// opening ended, what the kit's proxy keeps of it (its port, refused and
+// failed) and what the log holds.
+async function browse(t, page, { keep }) {
   noProxy(t);
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-network-"));
   t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
   const log = path.join(parent, "net.json");
   const wrapper = path.join(parent, "chrome");
-  fs.writeFileSync(wrapper, `#!/bin/sh\nexec ${shText(findChrome())} ${shText(`--log-net-log=${log}`)} "$@"${after.map((arg) => ` ${shText(arg)}`).join("")}\n`, { mode: 0o755 });
+  fs.writeFileSync(wrapper, `#!/bin/sh\nexec ${shText(findChrome())} ${shText(`--log-net-log=${log}`)} "$@"\n`, { mode: 0o755 });
   const saved = process.env.CHROME_PATH;
   process.env.CHROME_PATH = wrapper;
   let chrome;
   let ended = "opened";
   try {
     setTimeLimit(60_000);
-    chrome = await launch({ width: 800, height: 600 });
+    chrome = await launch({ width: 800, height: 600 }, { rule: ruleFor(page) });
     const cdp = await openPage(chrome, { width: 800, height: 600 });
     try {
       await navigate(cdp, page);
@@ -80,29 +82,32 @@ async function browse(t, page, { after = [], keep }) {
     else process.env.CHROME_PATH = saved;
     setTimeLimit(120_000);
   }
-  return { ended, seen: netLog(log) };
+  return { ended, proxy: chrome.proxy, seen: netLog(log) };
 }
 
 // What the browser did by itself beyond the page, as a list of what the log
 // holds that it may not: every request to the network but the page's own,
-// those to port 9 of this machine that end inside the browser as Chrome
-// refuses that port (Google's accounts and the check-in for its push
-// messages), and Chrome's report of use, whose name the kit's rule gives no
-// address and which Chrome 155 made as it closed in some runs only; every
-// name looked up; every connection but to `server`; any UDP sent and any
-// QUIC session. A report of use that the browser's close cut short
+// those of the kit's check that they go through its proxy (chrome.js
+// throughProxy) and for the icon of its addresses, which the proxy answers
+// itself, those to port 9 of this machine that end inside the browser
+// as Chrome refuses that port (Google's accounts and the check-in for its
+// push messages), and Chrome's report of use, whose name fails in the
+// browser's own lookup and which Chrome 155 made as it closed in some runs
+// only; every name looked up; every connection but to the kit's proxy; any
+// UDP sent and any QUIC session. A report of use that the browser's close cut short
 // (cancelled, see netLog in helpers.js) sent nothing either: a name it
 // looked up or a connection it made would be on the list.
-function ownTraffic(seen, page, server) {
+function ownTraffic(seen, page, proxy) {
   const found = [];
   for (const { url, how } of seen.requests) {
     if (url === page || !/^(https?|wss?):/i.test(url)) continue;
+    if (new RegExp(`^http://(${OWN_NAME.replace(/\./g, "\\.")}|(127\\.0\\.0\\.1|localhost|\\[::1\\]):${proxy.port})/(${proxy.token}/[1-4]|favicon\\.ico)$`).test(url)) continue;
     if (url.startsWith("http://127.0.0.1:9/") && how === "ERR_UNSAFE_PORT") continue;
     if (url.startsWith("https://update.googleapis.com/") && (how === "ERR_NAME_NOT_RESOLVED" || how === "cancelled")) continue;
     found.push(`asked for ${url} (${how})`);
   }
   for (const name of seen.lookups) found.push(`looked up ${name}`);
-  for (const address of seen.connections) if (address !== server) found.push(`connected to ${address}`);
+  for (const address of seen.connections) if (address !== `127.0.0.1:${proxy.port}`) found.push(`connected to ${address}`);
   if (seen.udpSent) found.push(`sent UDP (${seen.udpSent} events)`);
   if (seen.quic) found.push(`began ${seen.quic} QUIC sessions`);
   return [...new Set(found)];
@@ -112,16 +117,19 @@ function ownTraffic(seen, page, server) {
 // resolver (8.8.8.8) and the machine's resolver for google.com by itself,
 // as part of the help of a web service on its error pages, which the
 // throwaway profile's Preferences turn off (see preferencesIn in
-// chrome.js). The name here is failed by a rule the wrapper gives, which
-// carries the kit's own rule too, as Chrome reads the last
-// --host-resolver-rules it is given. The browser is kept four seconds on
-// its error page; Chrome 155 asked 14 ms after the error.
-test("a page whose name is not found leaves the browser on its error page asking the network for nothing of its own: it looks up no name, sends no UDP and asks for nothing but the page and what ends inside it", { skip: noBrowser || noShell, timeout: 60_000 }, async (t) => {
-  const page = "http://easyfontkit-gone.test/";
-  const { ended, seen } = await browse(t, page, { after: ["--host-resolver-rules=MAP update.googleapis.com ^NOTFOUND, MAP easyfontkit-gone.test ^NOTFOUND"], keep: 4_000 });
-  assert.equal(ended, `Could not open ${page}: net::ERR_NAME_NOT_RESOLVED`);
+// chrome.js). The name here, under .invalid, is found nowhere: the kit's
+// proxy looks it up, and the browser is told of it as of a connection that
+// ended unanswered, which the run says in Chrome's own word for it (see
+// chrome.js proxyFailure). The browser is kept four seconds on its error
+// page; Chrome 155 asked 14 ms after the error.
+test("a page whose name is not found leaves the browser on its error page asking the network for nothing of its own: it looks up no name, connects to the kit's proxy alone, sends no UDP and asks for nothing but the page and what ends inside it", { skip: noBrowser || noShell, timeout: 60_000 }, async (t) => {
+  const page = "http://easyfontkit-gone.invalid/";
+  const { ended, proxy, seen } = await browse(t, page, { keep: 4_000 });
+  assert.equal(ended, `Could not open ${page}: net::ERR_EMPTY_RESPONSE`);
+  assert.equal(proxyFailure(proxy, page, "net::ERR_EMPTY_RESPONSE"), "net::ERR_NAME_NOT_RESOLVED");
   assert.ok(seen.requests.some(({ url }) => url === page), "the log holds the page's request");
-  const found = ownTraffic(seen, page);
+  assert.deepEqual(proxy.refused, []);
+  const found = ownTraffic(seen, page, proxy);
   assert.deepEqual(found, [], `the browser (${seen.browser}) ${found.join(", ")}`);
 });
 
@@ -129,7 +137,7 @@ test("a page whose name is not found leaves the browser on its error page asking
 // http://connectivitycheck.gstatic.com/generate_204 by itself, with the
 // same help of a web service. The server here shows a certificate of its
 // own for 127.0.0.1 that signs itself (see selfSigned in helpers.js).
-test("a page whose certificate the browser does not trust leaves the browser asking the network for nothing of its own: it looks up no name, connects to the page's server alone, sends no UDP and asks for nothing but the page and what ends inside it", { skip: noBrowser || noShell, timeout: 60_000 }, async (t) => {
+test("a page whose certificate the browser does not trust leaves the browser asking the network for nothing of its own: it looks up no name, connects to the kit's proxy alone, sends no UDP and asks for nothing but the page and what ends inside it", { skip: noBrowser || noShell, timeout: 60_000 }, async (t) => {
   const { cert, key } = selfSigned();
   const server = https.createServer({ cert, key }, (req, res) => res.writeHead(200, { "content-type": "text/html" }).end("<!doctype html><title>Signed by itself</title><p>Not to be read.</p>"));
   server.on("tlsClientError", () => {});
@@ -139,10 +147,11 @@ test("a page whose certificate the browser does not trust leaves the browser ask
     server.close();
   });
   const page = `https://127.0.0.1:${server.address().port}/`;
-  const { ended, seen } = await browse(t, page, { keep: 4_000 });
+  const { ended, proxy, seen } = await browse(t, page, { keep: 4_000 });
   assert.equal(ended, `Could not open ${page}: net::ERR_CERT_AUTHORITY_INVALID`);
   assert.ok(seen.requests.some(({ url }) => url === page), "the log holds the page's request");
-  const found = ownTraffic(seen, page, `127.0.0.1:${server.address().port}`);
+  assert.deepEqual(proxy.refused, []);
+  const found = ownTraffic(seen, page, proxy);
   assert.deepEqual(found, [], `the browser (${seen.browser}) ${found.join(", ")}`);
 });
 
@@ -194,19 +203,17 @@ test("netLog tells a request that the browser's close cut short from one that wa
   }
 });
 
-// Behind a proxy that http_proxy and https_proxy name, as on a server or in
-// CI, the browser hands a name to the proxy and the kit's resolver rule
-// never sees it, so the kit puts the name its report of use goes to in the
-// browser's no_proxy (see launch in chrome.js, which also says what that
-// does not cover: a PAC file named in auto_proxy or AUTO_PROXY, and a proxy
-// found as wpad). The page here loads a picture and a font from that host,
-// and a picture from another name, which shows that the browser takes the
-// proxy. Chrome reads the desktop's proxy settings before the environment's
-// where it finds a desktop, so the desktop's variables are taken out of the
-// browser's environment here, and so are the machine's own proxy variables
-// (see noProxy). The report of use itself is not waited for: Chrome 155
-// made it as it closed in some runs only.
-test("behind a proxy that http_proxy and https_proxy name the browser asks that proxy for nothing on the host its report of use goes to: a picture and a font a page loads from there end inside the browser, while a picture from another name goes to the proxy", { skip: noBrowser || (["darwin", "win32"].includes(process.platform) && "Chrome takes its proxy from the system's settings on macOS and Windows"), timeout: 60_000 }, async (t) => {
+// A proxy that http_proxy and https_proxy name, as on a server or in CI, is
+// not the browser's: what it asks for goes through the kit's own proxy,
+// which connects to each site itself and holds each address to the run's
+// rule, and what a page loads from the host its report of use goes to ends
+// inside it. The page here loads a picture and a font from that host, and a
+// picture from another name, which is found nowhere, so the kit's proxy
+// refuses it. Chrome reads the desktop's proxy settings before the
+// environment's where it finds a desktop, so the desktop's variables are
+// taken out of the browser's environment here, and so are the machine's own
+// proxy variables (see noProxy).
+test("the browser takes no proxy that http_proxy and https_proxy name: it asks that proxy for nothing, what a page loads from another name goes to the kit's own, and a picture and a font from the host its report of use goes to end inside the browser", { skip: noBrowser, timeout: 60_000 }, async (t) => {
   const proxied = [];
   const proxy = http.createServer((req, res) => {
     proxied.push(`${req.method} ${req.url}`);
@@ -223,7 +230,7 @@ test("behind a proxy that http_proxy and https_proxy name the browser asks that 
     proxy.close();
   });
   const site = http.createServer((req, res) => {
-    res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html><html><head><title>Behind a proxy</title><style>@font-face { font-family: "Update Sans"; src: url("https://update.googleapis.com/font.woff2") format("woff2"); } p { font-family: "Update Sans", sans-serif; }</style></head><body><p>A page read behind a proxy.</p><img src="http://update.googleapis.com/picture.png" alt=""><img src="http://easyfontkit-proxied.test/picture.png" alt=""></body></html>`);
+    res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html><html><head><title>Behind a proxy</title><style>@font-face { font-family: "Update Sans"; src: url("https://update.googleapis.com/font.woff2") format("woff2"); } p { font-family: "Update Sans", sans-serif; }</style></head><body><p>A page read behind a proxy.</p><img src="http://update.googleapis.com/picture.png" alt=""><img src="http://easyfontkit-proxied.invalid/picture.png" alt=""></body></html>`);
   });
   await new Promise((resolve) => site.listen(0, "127.0.0.1", resolve));
   t.after(() => {
@@ -233,13 +240,14 @@ test("behind a proxy that http_proxy and https_proxy name the browser asks that 
   noProxy(t);
   const through = `http://127.0.0.1:${proxy.address().port}`;
   Object.assign(process.env, { http_proxy: through, https_proxy: through });
+  const page = `http://127.0.0.1:${site.address().port}/`;
   let chrome;
   let fonts;
   try {
     setTimeLimit(60_000);
-    chrome = await launch({ width: 800, height: 600 });
+    chrome = await launch({ width: 800, height: 600 }, { rule: ruleFor(page) });
     const cdp = await openPage(chrome, { width: 800, height: 600 });
-    await navigate(cdp, `http://127.0.0.1:${site.address().port}/`);
+    await navigate(cdp, page);
     // The font is asked for here, if the page's layout has not asked for it
     // yet, and the answer comes once it has loaded or failed.
     const { result } = await cdp.send("Runtime.evaluate", { expression: "document.fonts.load('16px \"Update Sans\"').catch(() => []).then(() => [...document.fonts].map((font) => font.status).join(' '))", awaitPromise: true, returnByValue: true });
@@ -249,7 +257,7 @@ test("behind a proxy that http_proxy and https_proxy name the browser asks that 
     if (chrome) await chrome.close();
     setTimeLimit(120_000);
   }
-  assert.ok(proxied.includes("GET http://easyfontkit-proxied.test/picture.png"), `the browser takes the proxy from the environment: ${proxied.join("; ") || "the proxy got nothing"}`);
+  assert.deepEqual(proxied, [], "the environment's proxy is asked for nothing");
   assert.equal(fonts, "error", "the page's font was asked for and did not load");
-  assert.deepEqual(proxied.filter((line) => line.includes("update.googleapis.com")), [], "the proxy got nothing for the host the report of use goes to");
+  assert.deepEqual(chrome.proxy.refused, [{ what: "http://easyfontkit-proxied.invalid/picture.png", why: "is on a host whose name could not be looked up", page }]);
 });

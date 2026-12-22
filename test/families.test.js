@@ -426,9 +426,9 @@ test("a web font whose file came and was not a usable font file, as a page a ser
     assert.deepEqual(notes, [unusable(", so its license is unknown")], reason);
   }
   // A file the server answered with an error, or the browser refused, did
-  // not load, as before.
-  for (const reason of ["the server answered 404", "the browser refused it (CORS error: MissingAllowOriginHeader)"]) {
-    const { families, notes } = read([{ url: junk, label: junk, reason }]);
+  // not load, as before, nor did one the kit's proxy kept from the browser.
+  for (const [reason, outside] of [["the server answered 404"], ["the browser refused it (CORS error: MissingAllowOriginHeader)"], ["it is on port 8080, not 80 or 443", junk]]) {
+    const { families, notes } = read([{ url: junk, label: junk, reason, ...(outside ? { outside } : {}) }]);
     assert.deepEqual(
       families.map((f) => [f.notLoaded, "notUsable" in f, f.license.basis]),
       [[[junk], false, "its file did not load while the page was read, so nothing in it could be read"]],
@@ -1744,7 +1744,7 @@ const chrome = require(${JSON.stringify(path.join(lib, "chrome.js"))});
 const scan = require(${JSON.stringify(path.join(lib, "scan.js"))});
 const { interAs } = require(${JSON.stringify(path.join(__dirname, "helpers"))});
 let made = null;
-chrome.launch = async () => ({ name: "chrome", sandboxed: false, close: async () => {} });
+chrome.launch = async () => ({ name: "chrome", sandboxed: false, proxy: { refused: [], refusedMore: 0 }, close: async () => {} });
 chrome.openPage = async () => ({ crashing: null, crashed: null, lost: null, close() {} });
 scan.scanPage = async () => made;
 const { makeFontKit } = require(${JSON.stringify(path.join(lib, "kit.js"))});

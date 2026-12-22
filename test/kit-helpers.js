@@ -12,6 +12,7 @@ const net = require("node:net");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { fixture } = require("./helpers");
+const { useWeb } = require("./web");
 
 const CLI = path.resolve(__dirname, "../skills/easyfontkit/scripts/easyfontkit.js");
 
@@ -29,7 +30,7 @@ function serve(routes) {
       server.closeAllConnections();
       server.close();
     };
-    server.listen(0, "127.0.0.1", () => resolve({ server: { close }, origin: `http://127.0.0.1:${server.address().port}` }));
+    server.listen(0, "127.0.0.1", () => resolve({ server: { close }, port: server.address().port, origin: `http://127.0.0.1:${server.address().port}` }));
   });
 }
 
@@ -78,20 +79,36 @@ function snapshot(dir, { folderTimes = true } = {}) {
 // folder.
 function earlierKitIn(dir) {
   fs.mkdirSync(path.join(dir, "files"), { recursive: true });
-  const kit = { version: 1, generator: "easyfontkit 0.1.1", url: "https://acme.example/", families: [{ files: [{ file: "files/acme-400.woff2" }] }] };
-  fs.writeFileSync(path.join(dir, "fonts.json"), JSON.stringify(kit));
-  fs.writeFileSync(path.join(dir, "FONTS.md"), "# Fonts of acme.example\n");
-  fs.writeFileSync(path.join(dir, "fonts.css"), ":root {}\n");
+  const kit = { version: 1, generator: "easyfontkit 0.1.1", url: "https://acme.example/", families: [{ files: [{ file: "files/acme-400.woff2", bytes: fixture("inter-latin-400.woff2").length }] }] };
+  // In the order every version writes them: fonts.json last.
   fs.writeFileSync(path.join(dir, "files", "acme-400.woff2"), fixture("inter-latin-400.woff2"));
+  fs.writeFileSync(path.join(dir, "fonts.css"), ":root {}\n");
+  fs.writeFileSync(path.join(dir, "FONTS.md"), "# Fonts of acme.example\n");
+  fs.writeFileSync(path.join(dir, "fonts.json"), JSON.stringify(kit));
   fs.writeFileSync(path.join(dir, "files", "notes.txt"), "mine");
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// A server that ends every connection as it begins, so a style sheet, a
-// script or data at an https address of it fails with
-// net::ERR_CONNECTION_CLOSED, one of the four errors a connection closed
-// under it gives, and how many connections it got.
+// Names that stand for sites on the web in the runs of a test (see web.js),
+// { "far.test:80": the port of the server that stands for it }, until the
+// test ends: for the runs made in this process, and as the variables that
+// give a CLI's run the same names (webEnv).
+const sites = {};
+function onTheWeb(t, ports) {
+  if (!onTheWeb.used) useWeb(sites);
+  onTheWeb.used = true;
+  Object.assign(sites, ports);
+  t.after(() => {
+    for (const name of Object.keys(ports)) delete sites[name];
+  });
+}
+const webEnv = (ports) => ({ NODE_OPTIONS: `--require ${JSON.stringify(path.join(__dirname, "web.js"))}`, WEB_PORTS: JSON.stringify(ports) });
+
+// A server that ends every connection as it begins, at the name closing.test
+// on the web, so a style sheet, a script or data at an https address of it
+// fails with net::ERR_CONNECTION_CLOSED, one of the four errors a connection
+// closed under it gives, and how many connections it got.
 async function closingServer(t) {
   const closing = net.createServer((socket) => {
     closing.got = (closing.got || 0) + 1;
@@ -101,11 +118,12 @@ async function closingServer(t) {
   });
   await new Promise((resolve) => closing.listen(0, "127.0.0.1", resolve));
   t.after(() => closing.close());
-  return { closing, at: (name) => `https://127.0.0.1:${closing.address().port}/${name}` };
+  onTheWeb(t, { "closing.test:443": closing.address().port });
+  return { closing, at: (name) => `https://closing.test/${name}` };
 }
 
 // The rules of a style element that put a page's headings in Arial and its
 // body text in Georgia.
 const PLAIN_RULES = "<style>body{font-family:Georgia,serif}h1{font-family:Arial,sans-serif}</style>";
 
-module.exports = { CLI, serve, run, snapshot, earlierKitIn, sleep, closingServer, PLAIN_RULES };
+module.exports = { CLI, serve, run, snapshot, earlierKitIn, sleep, onTheWeb, webEnv, closingServer, PLAIN_RULES };

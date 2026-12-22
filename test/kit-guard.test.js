@@ -23,7 +23,8 @@ const { makeFontKit, triedNotes, unreadNotes, skippedNotes, lostNotes, scriptNot
 const { findChrome, launch, openPage, navigate, triedSoFar, GUARD_WORLD } = require("../skills/easyfontkit/scripts/lib/chrome");
 const { setTimeLimit } = require("../skills/easyfontkit/scripts/lib/time");
 const { fixture, interAs, shText, busText, socketFolder } = require("./helpers");
-const { CLI, serve, run, snapshot, earlierKitIn, sleep, closingServer } = require("./kit-helpers");
+const { ruleFor } = require("../skills/easyfontkit/scripts/lib/rule");
+const { CLI, serve, run, snapshot, earlierKitIn, sleep, onTheWeb, closingServer } = require("./kit-helpers");
 
 const noBrowser = !findChrome() && "no Chrome, Chromium, Edge or Brave installed";
 
@@ -49,7 +50,8 @@ test("a script of the page, or data its script asked for, lost as its connection
   });
   await new Promise((resolve) => empty.listen(0, "127.0.0.1", resolve));
   t.after(() => empty.close());
-  const silent = `http://127.0.0.1:${empty.address().port}/silent.js`;
+  onTheWeb(t, { "empty.test:80": empty.address().port });
+  const silent = "http://empty.test/silent.js";
   const built = interAs({ names: { 1: "Built Sans", 2: "Regular", 4: "Built Sans Regular", 6: "BuiltSans-Regular" } });
   const heading = `const h = document.createElement("h1"); h.textContent = "Built by a script"; h.style.fontFamily = '"Built Sans", sans-serif'; document.body.prepend(h);`;
   const page = (body) => ({ body: `<!doctype html><html><head><meta charset="utf-8"><title>Built</title><style>@font-face { font-family: "Built Sans"; src: url("/built.ttf") format("truetype"); } body { font-family: Georgia, serif; }</style></head><body>${body}</body></html>` });
@@ -92,6 +94,18 @@ test("a page that stays blank as its style sheet never comes is named by that sh
   });
 });
 
+test("the title of a bot check is quoted by its first hundred characters, as a page can give one of any length", { skip: noBrowser }, async (t) => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-title-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const { server, origin } = await serve({ "/": { body: `<!doctype html><title>Just a moment... ${"title ".repeat(200_000)}</title><h1>Checking your browser</h1>` } });
+  t.after(() => server.close());
+  await assert.rejects(makeFontKit(origin, { dir: path.join(parent, "kit") }), (err) => {
+    assert.match(err.message, /answered with a bot check \("Just a moment\.\.\. (?:title )+(?:t|ti|tit|titl|title)?…"\) instead of its page, so no kit was made\./);
+    assert.ok(err.message.length < 400, String(err.message.length));
+    return true;
+  });
+});
+
 test("a bot check served instead of the page fails with a reason and leaves nothing behind", { skip: noBrowser }, async () => {
   const html = "<!doctype html><html><head><title>Just a moment...</title></head><body><p>Checking your browser.</p></body></html>";
   // Also with the error status a bot check often comes with: it is still
@@ -116,15 +130,17 @@ test("a bot check served instead of the page fails with a reason and leaves noth
   }
 });
 
-test("a page that moves itself on is read where it ends, and one that ends on an address that cannot be opened or on about:blank is refused, naming the address, and the earlier kit stays", { skip: noBrowser }, async () => {
-  // A port nothing listens on: one a server had, once it has closed.
+test("a page that moves itself on is read where it ends, and one that ends on an address that cannot be opened or on about:blank is refused, naming the address, and the earlier kit stays", { skip: noBrowser }, async (t) => {
+  // A site on the web that takes no connection: its name leads to a port of
+  // this machine nothing listens on, one a server had, once it has closed.
   const closed = await new Promise((resolve) => {
     const probe = http.createServer().listen(0, "127.0.0.1", () => {
       const { port } = probe.address();
       probe.close(() => resolve(port));
     });
   });
-  const dead = `http://127.0.0.1:${closed}/`;
+  onTheWeb(t, { "dead.test:80": closed });
+  const dead = "http://dead.test/";
   const page = (head, body) => `<!doctype html><html><head><title>Moves on</title>${head}</head><body><h1>Moves on</h1><p>This page sends the browser elsewhere.</p>${body}</body></html>`;
   const { server, origin } = await serve({
     "/meta": { body: page(`<meta http-equiv="refresh" content="0;url=${dead}">`, "") },
@@ -468,6 +484,63 @@ test("a download a page starts writes nothing in the Downloads folder of the hom
   }
 });
 
+test("a temp folder whose path has a line feed in it, or is longer than what the browser reads of a line of user-dirs.dirs, has no part of a page's download written in the folder that the path before that names", { skip: noDownloads }, async () => {
+  let asked = 0;
+  const { server, origin } = await serve({
+    "/": { body: startsDownload(`setTimeout(() => (location.href = "/file.bin"), 300)`) },
+    "/file.bin": attachment(() => asked++),
+  });
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "efk-dirs-"));
+  const home = path.join(parent, "home");
+  fs.mkdirSync(home);
+  // Chrome reads 511 bytes of a line, 493 of them the path after
+  // XDG_DOWNLOAD_DIR=": this folder's path is as long as that, so a line cut
+  // there names it, and the temp folder is one in it.
+  const names = [];
+  for (let left = 493 - Buffer.byteLength(parent); left > 0; ) {
+    const name = "a".repeat(Math.min(200, left - 1 > 200 && left - 1 < 203 ? 100 : left - 1));
+    names.push(name);
+    left -= name.length + 1;
+  }
+  const cut = path.join(parent, ...names);
+  assert.equal(Buffer.byteLength(cut), 493);
+  const cases = [
+    ["a line feed", path.join(parent, "before"), "\nafter"],
+    ["a forged line", path.join(parent, "forged"), '\nXDG_DOWNLOAD_DIR="'],
+    ["a long path", cut, "c".repeat(50)],
+  ];
+  const watchers = [];
+  try {
+    const runs = await Promise.all(
+      cases.map(async ([what, folder, name]) => {
+        const tmp = what === "a line feed" ? `${folder}${name}` : path.join(folder, name);
+        fs.mkdirSync(folder, { recursive: true });
+        fs.mkdirSync(tmp, { recursive: true });
+        // Every entry that shows up there, also one that goes at once.
+        const seen = [];
+        watchers.push(fs.watch(folder, (event, entry) => seen.push(`${event} ${entry}`)));
+        const env = { ...process.env, HOME: home, TMPDIR: tmp };
+        delete env.XDG_CONFIG_HOME;
+        delete env.XDG_DOWNLOAD_DIR;
+        const cli = await run([`${origin}/`, "--out", path.join(parent, `kit ${what}`)], env);
+        return { what, seen, cli, left: fs.readdirSync(tmp) };
+      }),
+    );
+    await sleep(100);
+    for (const { what, seen, cli, left } of runs) {
+      assert.equal(cli.status, 0, `${what}: ${cli.stderr}`);
+      assert.deepEqual(seen, [], what);
+      assert.deepEqual(left, [], what);
+    }
+    assert.equal(asked, cases.length, "each page sent the browser to the file");
+    assert.deepEqual(savedIn(home), []);
+  } finally {
+    for (const watcher of watchers) watcher.close();
+    server.close();
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
 test("the browser stays told to save nothing until it is closed, also once the session of its tab has been let go of", { skip: noDownloads }, async () => {
   let asked = 0;
   const { server, origin } = await serve({
@@ -483,7 +556,7 @@ test("the browser stays told to save nothing until it is closed, also once the s
   let chrome;
   try {
     setTimeLimit(60_000);
-    chrome = await launch(screen);
+    chrome = await launch(screen, { rule: ruleFor(`${origin}/`) });
     const cdp = await openPage(chrome, screen);
     await cdp.send("Page.navigate", { url: `${origin}/` });
     cdp.close();
@@ -933,7 +1006,7 @@ test("a page's own move to an address that is not a web address is cancelled in 
   let chrome;
   try {
     setTimeLimit(60_000);
-    chrome = await launch({ width: 800, height: 600 });
+    chrome = await launch({ width: 800, height: 600 }, { rule: ruleFor(`${origin}/`) });
     const cdp = await openPage(chrome, { width: 800, height: 600 });
     await navigate(cdp, `${origin}/`);
     await sleep(500);
@@ -969,7 +1042,7 @@ test("of more than 50 addresses that are not web addresses one document tries, t
   let chrome;
   try {
     setTimeLimit(60_000);
-    chrome = await launch({ width: 800, height: 600 });
+    chrome = await launch({ width: 800, height: 600 }, { rule: ruleFor(`${origin}/`) });
     const seen = {};
     for (const name of ["up", "down", "twice"]) {
       const cdp = await openPage(chrome, { width: 800, height: 600 });
@@ -1023,7 +1096,7 @@ test("the guard keeps only the addresses the run's own list of them keeps, and s
   let chrome;
   try {
     setTimeLimit(60_000);
-    chrome = await launch({ width: 800, height: 600 });
+    chrome = await launch({ width: 800, height: 600 }, { rule: ruleFor(`${origin}/`) });
     const cdp = await openPage(chrome, { width: 800, height: 600 });
     const recorded = record(cdp);
     await navigate(cdp, `${origin}/`);
@@ -1062,7 +1135,7 @@ test("a frame of another site, which runs apart from the page, gets the guard to
   let chrome;
   try {
     setTimeLimit(60_000);
-    chrome = await launch({ width: 800, height: 600 });
+    chrome = await launch({ width: 800, height: 600 }, { rule: ruleFor(`${origin}/`) });
     const cdp = await openPage(chrome, { width: 800, height: 600 });
     await navigate(cdp, `${origin}/far-frame`);
     let tried = [];

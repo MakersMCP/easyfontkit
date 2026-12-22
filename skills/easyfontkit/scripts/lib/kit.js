@@ -23,8 +23,10 @@ const fs = require("fs");
 const { STATUS_CODES } = require("http");
 const os = require("os");
 const path = require("path");
-const { launch, killBrowsers, openPage, stoppedAnswering, handedOut, STAND_INS } = require("./chrome");
+const { launch, killBrowsers, openPage, stoppedAnswering, handedOut, proxyNotes, STAND_INS } = require("./chrome");
 const { SHORT } = require("./programs");
+const { askedAs } = require("./proxy");
+const { interfacesUnread, notPublicByForm, refusedAddresses, ruleFor } = require("./rule");
 const { scanPage, SCREENS } = require("./scan");
 const { UNREAD } = require("./limits");
 const { buildFamilies, parseStack } = require("./families");
@@ -48,17 +50,6 @@ const ROLE_NAMES = { heading: "Headings", body: "Body text", button: "Buttons", 
 const ROLE_WORDS = { heading: "headings", body: "body text", button: "buttons", code: "code" };
 const GENERIC = { sans: "sans-serif", serif: "serif", mono: "monospace" };
 const STATUS = { open: "Open", commercial: "Commercial", unknown: "Unknown", system: "System font" };
-
-// The font files an earlier kit lists, by name only: a fonts.json someone
-// edited cannot point a run outside the kit's files folder.
-function kitFiles(kit) {
-  return []
-    .concat(kit.families || [])
-    .flatMap((family) => [].concat((family && family.files) || []).map((file) => file && file.file))
-    .filter((file) => typeof file === "string" && file)
-    .map((file) => path.basename(file))
-    .filter((name) => name && name !== "." && name !== "..");
-}
 
 function entry(file) {
   try {
@@ -98,16 +89,83 @@ const LOCK = ".easyfontkit-lock";
 // The lock and the marker a takeover makes both start with the lock's name.
 const isControl = (name) => PART.test(name) || name.startsWith(LOCK);
 
-// An earlier kit's fonts.json, or null when the file is not one. A process
-// short of file descriptors cannot tell, and says so.
-function readKit(file) {
+// A file in the kit's folder, { buffer, stat }, or null where there is no
+// regular file of at most `most` bytes: someone else can have put anything
+// under these names, so a link is not followed, and a named pipe, which
+// would hold the run until another program writes in it, and a device,
+// which can have no end, are not read (kit lessons 3.2).
+function readHere(file, most) {
+  const { O_RDONLY, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = fs.constants;
+  let fd;
   try {
-    const kit = JSON.parse(fs.readFileSync(file, "utf8"));
-    return kit && kit.version === 1 && String(kit.generator || "").startsWith("easyfontkit") ? kit : null;
+    if (!fs.lstatSync(file).isFile()) return null;
+    fd = fs.openSync(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
   } catch (err) {
     if (outOfFiles(err)) throw err;
     return null;
   }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > most) return null;
+    const chunks = [];
+    let got = 0;
+    for (let n = 1; n && got <= most; got += n) {
+      const chunk = Buffer.alloc(Math.min(1 << 20, most + 1 - got));
+      n = fs.readSync(fd, chunk, 0, chunk.length, null);
+      chunks.push(chunk.subarray(0, n));
+    }
+    return got > most ? null : { buffer: Buffer.concat(chunks), stat };
+  } catch {
+    return null;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// An earlier kit's fonts.json, { kit, stat }, or null when the file is not
+// one. A process short of file descriptors cannot tell, and says so.
+const KIT_MOST = 64 << 20;
+function readKit(file) {
+  const read = readHere(file, KIT_MOST);
+  if (!read) return null;
+  try {
+    const kit = JSON.parse(read.buffer.toString("utf8"));
+    return kit && kit.version === 1 && String(kit.generator || "").startsWith("easyfontkit") ? { kit, stat: read.stat } : null;
+  } catch {
+    return null;
+  }
+}
+
+const sha256 = (buffer) => crypto.createHash("sha256").update(buffer).digest("hex");
+
+// The files in the kit's files folder that the earlier kit there made, by
+// name, which the new kit's take the place of. fonts.json lists them, but
+// anyone can have written that list, as in a project taken from someone
+// else, or in a folder another user may write in, so a file is taken as the
+// kit's only when it is still the one the list records: a regular file of
+// the size and the sha256 it gives, that belongs to the user the list
+// belongs to. A file of another user's, or one the user changed or put
+// there, stays. A kit of 0.2.1 or older recorded no sha256: a file it lists
+// has to be a font file of that size, written no later than the list, which
+// such a kit wrote last.
+const FONT = /^(?:wOF2|wOFF|OTTO|ttcf|true|\0\x01\0\0)/;
+const FONT_MOST = 64 << 20;
+function kitFiles(dir, { kit, stat: { uid, mtimeMs } }) {
+  const listed = new Map();
+  for (const family of [].concat(kit.families || [])) {
+    for (const file of [].concat((family && family.files) || [])) {
+      const [, name] = /^files\/([^/\\]+)$/.exec(file && typeof file.file === "string" ? file.file : "") || [];
+      if (name && !listed.has(name)) listed.set(name, file);
+    }
+  }
+  return namesIn(path.join(dir, "files")).filter((name) => {
+    const { bytes, sha256: sha } = listed.get(name) || {};
+    const at = path.join(dir, "files", name);
+    const stat = Number.isInteger(bytes) && entry(at);
+    if (!stat || !stat.isFile() || stat.size !== bytes || stat.uid !== uid) return false;
+    const read = readHere(at, FONT_MOST);
+    return Boolean(read) && (sha === undefined ? stat.mtimeMs <= mtimeMs && FONT.test(read.buffer.toString("latin1", 0, 4)) : sha256(read.buffer) === sha);
+  });
 }
 
 function alive(pid) {
@@ -135,8 +193,8 @@ function swaps(dir) {
 }
 
 // The kit's folder as a run finds it: null when it is missing or empty, or
-// the earlier kit there, with the names of its font files that are in
-// files/ as files. A folder that holds anything else is refused, so a run
+// the earlier kit there, with the names of its font files that are still in
+// files/ as it made them (kitFiles). A folder that holds anything else is refused, so a run
 // never mixes into or replaces someone's files, and so is a kit that has
 // something other than a file where the new kit puts one. The lock and the
 // part folders of runs do not count. A folder a killed run left half
@@ -174,7 +232,7 @@ function earlierKit(dir) {
     if (!ok) throw new Error(`No kit can be saved in ${dir}: ${path.join(dir, name)} is ${what}. Move it away, or pick another folder with --out.`);
   }
   if (cut) return { files: [], cut: true };
-  return { files: [...new Set(kitFiles(old))].filter((name) => isFile(path.join(dir, "files", name))) };
+  return { files: kitFiles(dir, old) };
 }
 
 // The kit's folder before the page is read, without writing anything:
@@ -288,8 +346,8 @@ function prepareDir(dir) {
   }
 }
 
-// The names in the kit's files folder that the earlier kit does not list:
-// the user's own, which a new font file never takes. Compared without case,
+// The names in the kit's files folder that are not the earlier kit's: the
+// user's own, which a new font file never takes. Compared without case,
 // as macOS and Windows disks compare them.
 function ownFiles(dir, earlier) {
   const kit = new Set((earlier ? earlier.files : []).map((name) => name.toLowerCase()));
@@ -321,6 +379,10 @@ function rename(from, to) {
 // over. Gives the function that lets go of the lock.
 const LOCK_WAIT = 10_000;
 const LOCK_STALE = 120_000;
+const lockText = (file) => {
+  const read = readHere(file, 64);
+  return read ? read.buffer.toString("utf8") : "";
+};
 function lockOf(file) {
   let stat;
   try {
@@ -328,12 +390,9 @@ function lockOf(file) {
   } catch {
     return null;
   }
-  let text = "";
-  try {
-    text = fs.readFileSync(file, "utf8");
-  } catch {
-    // Not readable: told by its age alone.
-  }
+  // One that is not readable, or no file a run makes, as a link or a named
+  // pipe, is told by its age alone.
+  const text = lockText(file);
   const pid = /^\d+$/.test(text) ? Number(text) : 0;
   const age = Date.now() - stat.mtimeMs;
   // A lock with no pid yet has just been made, unless it is a few seconds old.
@@ -402,7 +461,7 @@ async function lock(dir, remake) {
   const mine = String(process.pid);
   const unlock = () => {
     try {
-      if (fs.readFileSync(file, "utf8") === mine) fs.unlinkSync(file);
+      if (lockText(file) === mine) fs.unlinkSync(file);
     } catch {
       // Gone already, or no longer ours.
     }
@@ -453,30 +512,67 @@ async function lock(dir, remake) {
 
 // Made with mkdir, not mkdtemp: under a default ACL, mkdtemp's mode 0700
 // would shut out the others that ACL lets into the folder, like a hosted
-// worker that removes what a killed run left.
+// worker that removes what a killed run left. A file in it that holds its
+// name marks it as a run's own (see isPart).
+const MARK = "part.txt";
 function makePart(dir) {
   for (;;) {
     const part = path.join(dir, `.easyfontkit-part-${process.pid}-${crypto.randomBytes(4).toString("hex")}`);
     try {
       fs.mkdirSync(part);
-      return part;
     } catch (err) {
       if (err.code !== "EEXIST") throw err;
+      continue;
     }
+    try {
+      fs.writeFileSync(path.join(part, MARK), path.basename(part));
+    } catch (err) {
+      remove(part);
+      throw err;
+    }
+    return part;
   }
 }
 
+// A part folder removed, its mark last: a run killed on the way leaves it
+// with its mark, or empty, and either is known as a run's own (see tidy).
+function removePart(part) {
+  for (const name of namesIn(part)) if (name !== MARK) remove(path.join(part, name));
+  remove(part);
+}
+
+// A part folder a run of this user's made: its own folder, with the mark in
+// it that such a run writes, this user's too. By its name alone it can be
+// any folder: someone who may write in the kit's folder can give that name
+// to another folder of this user's, as files, whose files they may not
+// remove themselves. Windows gives no owner to compare.
+const mine = (stat) => !process.getuid || stat.uid === process.getuid();
+function isPart(part) {
+  const stat = entry(part);
+  if (!stat || !stat.isDirectory() || !mine(stat)) return false;
+  const mark = readHere(path.join(part, MARK), 255);
+  return Boolean(mark) && mine(mark.stat) && mark.buffer.toString("utf8") === path.basename(part);
+}
+
 // What a move takes, to know it again where it went: a rename keeps a
-// file's size and time, and a folder's names.
+// file's size and time, and so those of each file in a folder. By its names
+// alone, a folder of fonts the user had changed since went with the part
+// folder.
 function idOf(file) {
-  const stat = fs.lstatSync(file);
-  return stat.isDirectory() ? { names: fs.readdirSync(file).sort(byText) } : { size: stat.size, mtimeMs: stat.mtimeMs };
+  const one = (at) => {
+    const { size, mtimeMs } = fs.lstatSync(at);
+    return { size, mtimeMs };
+  };
+  if (!fs.lstatSync(file).isDirectory()) return one(file);
+  return { files: fs.readdirSync(file).sort(byText).map((name) => ({ name, ...one(path.join(file, name)) })) };
 }
 function isSame(file, id) {
-  const stat = entry(file);
-  if (!stat || !id) return false;
-  if (id.names) return stat.isDirectory() && JSON.stringify(namesIn(file).sort(byText)) === JSON.stringify(id.names);
-  return !stat.isDirectory() && stat.size === id.size && stat.mtimeMs === id.mtimeMs;
+  try {
+    return JSON.stringify(idOf(file)) === JSON.stringify(id);
+  } catch {
+    // Not there any more.
+    return false;
+  }
 }
 
 // Moves back, last first, each move whose file is still where it went,
@@ -531,19 +627,17 @@ const partMove = (own) => {
 // own, as a run of this user's leaves them: someone else who may write in
 // the kit's folder, but not in its files folder, could put there a list
 // that names only moves a run makes, and have the run move the user's files
-// into that part folder and remove them with it. Windows gives no owner to
-// compare.
-const mine = (stat) => !process.getuid || stat.uid === process.getuid();
+// into that part folder and remove them with it.
 function readMoves(part) {
   const through = [part, path.join(part, "earlier"), path.join(part, "earlier", "files"), path.join(part, "files"), path.join(path.dirname(part), "files")];
   for (const folder of through) {
     const stat = entry(folder);
     if (folder === part ? !stat || !stat.isDirectory() || !mine(stat) : stat && !stat.isDirectory()) return null;
   }
-  const list = entry(path.join(part, MOVES));
-  if (!list || !list.isFile() || !mine(list)) return null;
+  const list = readHere(path.join(part, MOVES), KIT_MOST);
+  if (!list || !mine(list.stat)) return null;
   try {
-    const moves = JSON.parse(fs.readFileSync(path.join(part, MOVES), "utf8"));
+    const moves = JSON.parse(list.buffer.toString("utf8"));
     if (!Array.isArray(moves) || !moves.every((move) => Array.isArray(move))) return null;
     return moves.every(partMove(path.basename(part))) ? moves : null;
   } catch {
@@ -618,7 +712,7 @@ function putBack(dir) {
     if (left) {
       throw new Error(`A run killed while it put its kit in ${dir} left the earlier kit there half moved, and it could not be put back together (${left}), so no kit was made. The earlier kit's files that could not go back are in ${path.join(part, "earlier")}; move them back by hand, or pick another folder with --out.`);
     }
-    remove(part);
+    removePart(part);
   }
 }
 
@@ -649,13 +743,25 @@ function removeMade(dir, made) {
 
 // Once the new kit is in place: the part folder, which holds the earlier
 // kit by then, and the part folders of runs killed outright while they
-// wrote their kit, before they moved anything. Nothing here fails the run:
-// what cannot be removed is left for the next run.
+// wrote their kit, before they moved anything, each only where a run of this
+// user's made it (isPart) or where it is empty, as one of a run killed right
+// as it made it: one a run of 0.2.1 or older left with files in it, which
+// wrote no mark in it, stays. Nothing here fails the run: what cannot be
+// removed is left for the next run.
 function tidy(dir, part) {
-  remove(part);
+  removePart(part);
   for (const name of namesIn(dir)) {
+    const left = path.join(dir, name);
     const m = PART.exec(name);
-    if (m && ended(Number(m[1])) && !exists(path.join(dir, name, MOVES))) remove(path.join(dir, name));
+    if (!m || !ended(Number(m[1])) || exists(path.join(left, MOVES))) continue;
+    if (isPart(left)) removePart(left);
+    else {
+      try {
+        fs.rmdirSync(left);
+      } catch {
+        // Not empty, or no folder.
+      }
+    }
   }
 }
 
@@ -709,7 +815,7 @@ async function saveKit(dir, write) {
     putInPlace(dir, part, earlier);
     tidy(dir, part);
   } catch (err) {
-    if (part && !err.keepPart) remove(part);
+    if (part && !err.keepPart) removePart(part);
     if (unlock) unlock();
     if (made) removeMade(dir, made);
     // The new kit is written beside the earlier one before it takes its
@@ -794,6 +900,7 @@ function saveFiles(families, dir, own = []) {
       taken.add(name.toLowerCase());
       fs.writeFileSync(path.join(dir, "files", name), file.buffer);
       file.file = `files/${name}`;
+      file.sha256 = sha256(file.buffer);
     }
   }
 }
@@ -814,15 +921,18 @@ function freeWeights(free, used) {
   return [...new Set((used.length ? used : [400]).map(pick))].sort((a, b) => a - b);
 }
 
+// A family's name in an address of Google Fonts, its spaces as +.
+const plus = (name) => encodeURIComponent(name).replace(/%20/g, "+");
+
 function freeImports(picks) {
   const google = picks.filter(({ free }) => free.from === "Google Fonts");
   const lines = [];
   if (google.length) {
-    const families = google.map(({ free, weights }) => `family=${free.family.replace(/ /g, "+")}:wght@${weights.join(";")}`);
+    const families = google.map(({ free, weights }) => `family=${plus(free.family)}:wght@${weights.join(";")}`);
     lines.push(`@import url("https://fonts.googleapis.com/css2?${families.join("&")}&display=swap");`);
   }
   for (const { free, weights } of picks.filter(({ free }) => free.from !== "Google Fonts")) {
-    for (const w of weights) lines.push(`@import url("https://cdn.jsdelivr.net/npm/@fontsource/${free.id}/${w}.css");`);
+    for (const w of weights) lines.push(`@import url("https://cdn.jsdelivr.net/npm/@fontsource/${encodeURIComponent(free.id)}/${w}.css");`);
   }
   return lines;
 }
@@ -1028,10 +1138,10 @@ function writeMarkdown(kit, families, dir) {
     } else if (family.notRead) {
       lines.push(`- Files: not read: ${list(family.notRead.map(mdAddress))}`);
     }
-    if (family.listed && family.license.status === "open") lines.push(`- Also on ${family.listed.from}: ${family.listed.from === "Google Fonts" ? `https://fonts.google.com/specimen/${family.listed.family.replace(/ /g, "+")}` : `https://fontsource.org/fonts/${family.listed.id}`}`);
+    if (family.listed && family.license.status === "open") lines.push(`- Also on ${family.listed.from}: ${family.listed.from === "Google Fonts" ? `https://fonts.google.com/specimen/${plus(family.listed.family)}` : `https://fontsource.org/fonts/${encodeURIComponent(family.listed.id)}`}`);
     if (family.free.length) {
       lines.push("- Closest free fonts:");
-      for (const free of family.free) lines.push(`  - ${free.family} (${free.from}, ${free.license}): ${free.basis}`);
+      for (const free of family.free) lines.push(`  - ${md(free.family)} (${free.from}, ${md(free.license)}): ${md(free.basis)}`);
     }
   };
   const drawn = families.filter((family) => family.roles.length);
@@ -1082,6 +1192,7 @@ function publicFamily(family) {
       variable: file.variable,
       unicodeRange: file.unicodeRange,
       bytes: file.bytes,
+      ...(file.sha256 ? { sha256: file.sha256 } : {}),
     })),
   };
 }
@@ -1102,10 +1213,10 @@ function where(asked, to, first) {
 
 const httpStatus = (status) => `HTTP ${status}${STATUS_CODES[status] ? ` ${STATUS_CODES[status]}` : ""}`;
 
-// A bot check served instead of the page, with the error status it often
-// comes with.
+// A bot check served instead of the page, by its title, which can be of any
+// length, and the error status it often comes with.
 function botCheck(asked, { pageUrl, first, challenge, answer }) {
-  return `${where(asked, pageUrl, first)} answered with a bot check ("${challenge}")${answer.status >= 400 ? `, ${httpStatus(answer.status)},` : ""} instead of its page, so no kit was made. Open the site in a normal browser and try again later.`;
+  return `${where(asked, pageUrl, first)} answered with a bot check ("${short(challenge, 100)}")${answer.status >= 400 ? `, ${httpStatus(answer.status)},` : ""} instead of its page, so no kit was made. Open the site in a normal browser and try again later.`;
 }
 
 // A page that answers with an error status, after any redirects, is not the
@@ -1139,6 +1250,33 @@ function notOpened(asked, { failed: { url, error, noAnswer }, first }, { sandbox
     return `${where(asked, url, first)} is not a web address, so no kit was made${reached}. Give the address of a page of the site itself.`;
   }
   return `${where(asked, url, first)} could not be opened${error ? ` (${error})` : ""}, so no kit was made. Check the page in a normal browser.`;
+}
+
+// A page that led to an address the run's rule does not take (why, see
+// rule.js), by a redirect, a script or a refresh: the kit's proxy kept the
+// browser from it, which shows the proxy's empty answer or its own error
+// page in the page's place.
+const keptOut = (asked, to, why) => `${asked} led to ${to}, which ${why}, so no kit was made.`;
+
+// The settings that name a proxy for programs to reach the web through, as
+// a network that reaches the web only through one gives them, which the
+// kit does not use since 0.2.2: its browser goes through the kit's own
+// proxy, which connects to each site itself (see proxy.js).
+const PROXY_SETTINGS = ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"];
+
+// What the address given did that such a network makes it do: no name is
+// found, no connection is made, or no answer comes.
+const UNREACHED = /net::ERR_(NAME_NOT_RESOLVED|NAME_RESOLUTION_FAILED|CONNECTION_[A-Z_]+|ADDRESS_UNREACHABLE|INTERNET_DISCONNECTED|TIMED_OUT|EMPTY_RESPONSE)$|: no answer in \d+ s\. |whose name could not be looked up, so no kit was made\.$/;
+
+// A message that says the address given could not be reached, with the
+// word, when one of those settings is given, that the kit does not use the
+// proxy it names; the setting's value is not said, as it can hold a
+// password. An address of this machine or of a private network by its form,
+// as a server under development that is not running, gets no such word.
+function notThroughProxy(message, url) {
+  const name = PROXY_SETTINGS.find((one) => process.env[one]);
+  if (!name || !UNREACHED.test(message) || notPublicByForm(new URL(url))) return message;
+  return `${message}${/[.!?]$/.test(message) ? "" : "."} easyfontkit does not use the proxy ${name} names: its browser connects to each site itself, so on a network that reaches the web only through that proxy, no site can be read.`;
 }
 
 // The notes on the addresses that are not web addresses the page tried to
@@ -1208,7 +1346,7 @@ function unreadNotes(unread = []) {
 // total; an address can come with two reasons, as two answers of it can.
 function skippedNotes(skipped = []) {
   const ordered = [...skipped].sort((a, b) => byText(a.url, b.url) || byText(a.label, b.label) || byText(a.reason, b.reason));
-  return ordered.map((one) => `${opening(one.label || one.url)} was not a usable font file: ${one.reason}.`);
+  return ordered.map((one) => `${opening(one.label || one.url)} was not ${one.outside ? "reached" : "a usable font file"}: ${one.reason}.`);
 }
 
 // A page that moved itself on to about:blank shows nothing, and the font
@@ -1243,8 +1381,8 @@ function lostNotes(lost = []) {
   const ordered = [...lost].sort((a, b) => byText(a.sheet, b.sheet) || byText(a.error, b.error) || byText(a.blocked || "", b.blocked || ""));
   for (const one of ordered) if (!bySheet.has(one.sheet)) bySheet.set(one.sheet, one);
   const sheets = [...bySheet.values()];
-  const notes = sheets.slice(0, 3).map(({ sheet, error, blocked }) => {
-    const why = [error, blocked ? `blocked: ${blocked}` : ""].filter(Boolean).join(", ");
+  const notes = sheets.slice(0, 3).map(({ sheet, error, blocked, outside }) => {
+    const why = outside ? `it ${outside}` : [error, blocked ? `blocked: ${blocked}` : ""].filter(Boolean).join(", ");
     return `The style sheet ${sheet} did not load while the page was read${why ? ` (${why})` : ""}: fonts it asks for may be missing from the kit.`;
   });
   const others = sheets.length - 3;
@@ -1328,6 +1466,10 @@ let stopping = false;
 
 async function makeFontKit(rawUrl, { dir, files = true, timeLimit = 120_000, log = () => {} } = {}) {
   setTimeLimit(timeLimit);
+  // MAKERSMCP_REFUSE_ADDRESSES, a value of which that does not parse ends
+  // the run here, before any work, as it ends the command as it takes its
+  // parameters (easyfontkit.js main).
+  const refused = refusedAddresses();
   const url = normalizeUrl(rawUrl);
   // The folder by default is named from the host (lib/address.js
   // defaultFolder()), as build() counts its name. One given with .. in it is
@@ -1352,11 +1494,25 @@ async function makeFontKit(rawUrl, { dir, files = true, timeLimit = 120_000, log
   // Refused before the page is read: a folder of someone else's, or one
   // this user cannot write in.
   const earlier = checkFolder(target);
+  // This machine's network interfaces, whose addresses the rule refuses
+  // away from the address given (rule.js ownIp): where the system does not
+  // let them be read, no address could be told from one of this machine's.
+  const unread = interfacesUnread();
+  if (unread) {
+    throw new Error(`This machine's network interfaces could not be read: ${SHORT[unread.code] || unread.words}. Without them easyfontkit cannot tell this machine's own addresses from those on the public internet, so no kit was made.${SHORT[unread.code] ? "" : " Run it where the system lets a program read them: on Linux, a service needs AF_NETLINK among its RestrictAddressFamilies."}`);
+  }
   const run = { dir: target, earlier: Boolean(earlier && !earlier.cut) };
   runs.add(run);
   try {
+    // The rule for every address the browser may reach, and the address
+    // given held to it first: it is opened whatever its host and port, but
+    // where MAKERSMCP_REFUSE_ADDRESSES refuses it, its name answers with
+    // addresses that mix, or it is on the host of Chrome's own reports.
+    const rule = ruleFor(url, { refused });
+    const why = await rule.judge(url);
+    if (why) throw new Error(notThroughProxy(`${url} ${why}, so no kit was made.`, url));
     let scan;
-    const chrome = await launch(SCREEN);
+    const chrome = await launch(SCREEN, { rule });
     const sandboxed = Boolean(chrome.sandboxed);
     let cdp;
     let crashed = false;
@@ -1377,6 +1533,7 @@ async function makeFontKit(rawUrl, { dir, files = true, timeLimit = 120_000, log
     } catch (err) {
       const why = (cdp && (cdp.lost || cdp.crashed)) || err;
       crashed = Boolean(why.crashed);
+      if (why.errorText || why.noAnswer) throw new Error(notThroughProxy(why.message, url));
       throw why.crashed ? new Error(crashedPage(url)) : stoppedAnswering(chrome.name, why);
     } finally {
       if (cdp) cdp.close();
@@ -1388,6 +1545,12 @@ async function makeFontKit(rawUrl, { dir, files = true, timeLimit = 120_000, log
       else await chrome.close();
     }
     // Nothing waits from here to the end.
+    // Where the page ended, held to the rule: an address it was kept from is
+    // told by the rule's words, not as one that answered with an error (the
+    // proxy's own 403) or could not be opened.
+    const ended = scan.failed ? scan.failed.url : scan.answer.status >= 400 ? scan.answer.url : "";
+    const barred = ended ? await rule.judge(ended) : "";
+    if (barred) throw new Error(keptOut(url, ended, barred));
     if (scan.challenge) throw new Error(botCheck(url, scan));
     if (scan.answer.status >= 400) throw new Error(errorPage(url, scan));
     if (scan.failed) throw new Error(notOpened(url, scan, { sandboxed }));
@@ -1413,6 +1576,10 @@ async function makeFontKit(rawUrl, { dir, files = true, timeLimit = 120_000, log
       notes.push(...lostNotes(scan.lost));
       notes.push(...scriptNotes(scan.scripts));
       notes.push(...triedNotes(scan.tried, { sandboxed, more: scan.triedMore }));
+      // What else the page had the browser ask for and the kit's proxy
+      // refused: a font file or a style sheet has its own note above.
+      const told = new Set([...scan.skipped.flatMap((one) => [one.url, one.outside]), ...(scan.lost || []).map((one) => one.sheet)].filter((address) => /^https?:/i.test(address)).map((address) => askedAs(new URL(address))));
+      notes.push(...proxyNotes(chrome.proxy.refused.filter(({ what }) => !told.has(what)), chrome.proxy.refusedMore));
       notes.push(...walkNotes(scan.walked));
       if (scan.cut.length) notes.push(`The run's time ran out before the ${list(scan.cut.map((role) => ROLE_WORDS[role]))} could be read: give it more time with --timeout.`);
       if (!files) notes.push("Run with --no-files: the font files were read but not saved.");

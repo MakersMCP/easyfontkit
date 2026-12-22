@@ -6,7 +6,7 @@ const path = require("path");
 const version = require("./lib/version");
 const { spellingAt, paramsForm, takeParams, removedWords, writeAll, endInTime, cut, cutJson } = require("./lib/params");
 const { normalizeUrl, defaultFolder } = require("./lib/address");
-const { oneLine, toJson } = require("./lib/text");
+const { oneLine, shortLine, toJson } = require("./lib/text");
 
 const USAGE = `Usage: easyfontkit <url> [options]
        easyfontkit --params - | --params-once <file> | --params <file>
@@ -22,6 +22,24 @@ address that cannot be opened or on about:blank gets no kit. The folder
 has to be new, empty or hold an earlier kit, which a new run replaces once
 the new kit is whole. A run that fails or is stopped leaves the folder as
 it was.
+
+The address given is opened whatever its host and port, a site on this
+machine included, and so are the files on its scheme, host and port. Any
+other address the browser asks for, a redirect, a frame, a font, a style, a
+script or a page's data among them, is opened only on port 80 or 443, and
+only when every address the kit's own lookup finds for its name is on the
+public internet and none is this machine's own, as its system lists them,
+or on the IPv6 network of one. All of it goes through a proxy of the kit's
+own on 127.0.0.1, and a proxy the system or a setting such as HTTPS_PROXY
+names is not used. MAKERSMCP_REFUSE_ADDRESSES, a comma list of IP addresses
+and ranges such as 10.0.0.0/8, refuses those too, the address given
+included.
+A host whose name answers both with an address on the public internet and
+with one the kit does not open away from the address given is not opened,
+the address given included, with "on a host whose name answers with an
+address on the public internet, <address>, and with one ...": to read such
+a site, have the machine answer its name with the address you mean alone,
+as a line in its hosts file does.
 
 Options:
   --out <dir>      where to save (default: ./easyfontkit-<host>, named from
@@ -258,8 +276,8 @@ function summary({ dir, kit, unread = 0 }) {
   for (const note of kit.notes) lines.push(`  Note      ${note}`);
   lines.push("", `Read ${fromStart(dir)}/FONTS.md for the licenses and the free matches.`);
   // Each line on its own line, a page's font names and its notes too, with
-  // every character that acts on a terminal as ? (lib/text.js oneLine).
-  return lines.map(oneLine).join("\n");
+  // every character that acts on a terminal as ? (lib/text.js shortLine).
+  return lines.map(shortLine).join("\n");
 }
 
 // Ctrl-C, Ctrl-\ (Ctrl-Break on Windows), a kill or a closed terminal while
@@ -332,15 +350,20 @@ async function main() {
   // assistant writes: its refusals come without the usage of the flags.
   const params = spellingAt(argv, VALUED) >= 0;
   const { makeFontKit, stopRuns } = require("./lib/kit");
-  // The temp folder's path, the length of a path as the environment gives
-  // it, the kit's folder with the one the run starts in before it, and a
-  // CHROME_PATH that is a path but not a whole one, held with the values'
-  // checks, after them (lib/chrome.js, folderTooLong(), lib/programs.js).
+  // What the environment and the folder the run starts in give it, held
+  // with the values' checks, after them: the temp folder's path, by its
+  // length (lib/chrome.js), the kit's folder with the one the run starts in
+  // before it (folderTooLong()), a CHROME_PATH that is a path but not a whole
+  // one (lib/programs.js), and MAKERSMCP_REFUSE_ADDRESSES, a value of which
+  // that does not parse would refuse nothing (lib/rule.js).
   const { tempTooLong } = require("./lib/chrome");
   const { browserRefused } = require("./lib/programs");
-  const held = (taken) => {
-    const refused = taken.help || taken.version ? null : tempTooLong() || folderTooLong(taken) || browserRefused();
+  const { refusedAddresses } = require("./lib/rule");
+  const surroundings = (taken) => {
+    if (taken.help || taken.version) return taken;
+    const refused = tempTooLong() || folderTooLong(taken) || browserRefused();
     if (refused) throw refused;
+    refusedAddresses();
     return taken;
   };
   try {
@@ -353,10 +376,10 @@ async function main() {
       // refusal says (lib/params.js takeParams()).
       options = await takeParams(form, (object) => {
         json = object.json === true;
-        return held(build(readObject(object)));
+        return surroundings(build(readObject(object)));
       });
     } else {
-      options = held(parse(argv));
+      options = surroundings(parse(argv));
     }
   } catch (err) {
     // Asked for JSON, a caller reading stdout gets a wrong argument as JSON
@@ -416,6 +439,12 @@ async function main() {
 // (test/build.test.js). The process ends once main's last words are
 // written, or 10 s after a reader that takes none of them last took any
 // (lib/params.js endInTime()).
-if (require.main === module) main().finally(() => endInTime());
+if (require.main === module) {
+  // Node.js looks names up on its own threads, 4 unless this says otherwise,
+  // two names at a time: a page that names two hosts whose DNS gives no answer
+  // kept every other name waiting (lib/rule.js LOOKUP_WAIT).
+  if (!process.env.UV_THREADPOOL_SIZE) process.env.UV_THREADPOOL_SIZE = "32";
+  main().finally(() => endInTime());
+}
 
 module.exports = { readArgv, readObject, build, parse, summary, USAGE, MEMBERS, PATH_MOST, ADDRESS_MOST };

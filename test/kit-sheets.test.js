@@ -16,7 +16,7 @@ const { spawn, spawnSync } = require("node:child_process");
 const test = require("node:test");
 const { makeFontKit, normalizeUrl } = require("../skills/easyfontkit/scripts/lib/kit");
 const { findChrome } = require("../skills/easyfontkit/scripts/lib/chrome");
-const { CLI, serve, snapshot, earlierKitIn, sleep, closingServer, PLAIN_RULES } = require("./kit-helpers");
+const { CLI, serve, snapshot, earlierKitIn, sleep, onTheWeb, closingServer, PLAIN_RULES } = require("./kit-helpers");
 
 const noBrowser = !findChrome() && "no Chrome, Chromium, Edge or Brave installed";
 const noSignals = process.platform === "win32" && "no POSIX signals or shell scripts on Windows";
@@ -341,13 +341,7 @@ test("a page that waits for a style sheet that never comes is refused, and the e
 // net::ERR_EMPTY_RESPONSE, which is not one of them. Either way Chrome 155
 // drew the page in its default fonts, and 0.1.6 named those with no note.
 test("a page that lost a style sheet while it was read, its connection closed under it, gets no kit and the run names the least such sheet by address with its error, whatever order the page asked for them in, and one that lost a sheet with another error gets its kit with a note that names it, where both named the browser's default fonts and said nothing", { skip: noBrowser, timeout: 120_000 }, async (t) => {
-  const closing = net.createServer((socket) => {
-    socket.on("error", () => {});
-    socket.on("data", () => {});
-    socket.end();
-  });
-  await new Promise((resolve) => closing.listen(0, "127.0.0.1", resolve));
-  t.after(() => closing.close());
+  const { at } = await closingServer(t);
   const empty = net.createServer((socket) => {
     socket.on("error", () => {});
     let got = "";
@@ -359,8 +353,9 @@ test("a page that lost a style sheet while it was read, its connection closed un
   await new Promise((resolve) => empty.listen(0, "127.0.0.1", resolve));
   t.after(() => empty.close());
   const linking = (...sheets) => ({ body: `<!doctype html><html><head><meta charset="utf-8"><title>Sheets</title>${sheets.map((sheet) => `<link rel="stylesheet" href="${sheet}">`).join("")}</head><body><h1>Sheets</h1><p>A page whose style sheets do not come.</p></body></html>` });
-  const [a, b] = ["a.css", "b.css"].map((name) => `https://127.0.0.1:${closing.address().port}/${name}`);
-  const unanswered = `http://127.0.0.1:${empty.address().port}/site.css`;
+  const [a, b] = ["a.css", "b.css"].map(at);
+  onTheWeb(t, { "empty.test:80": empty.address().port });
+  const unanswered = "http://empty.test/site.css";
   const { server, origin } = await serve({ "/ab": linking(a, b), "/ba": linking(b, a), "/empty": linking(unanswered) });
   t.after(() => server.close());
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-lostsheet-"));
@@ -392,10 +387,11 @@ test("a style sheet of the page lost with its connection closed under it makes n
   const { at } = await closingServer(t);
   const link = (href, more = "") => `<link rel="stylesheet" href="${href}"${more}>`;
   const css = (body) => ({ type: "text/css", body });
-  // A sheet of another origin, as one of another port is, which the page
-  // links without leave to read its rules.
+  // A sheet of another origin, which the page links without leave to read
+  // its rules.
   const other = await serve({ "/far.css": css(`@import url("${at("far-child.css")}");`) });
   t.after(() => other.server.close());
+  onTheWeb(t, { "far.test:80": other.port });
   const { server, origin } = await serve({
     "/print": plainPage(link(at("print.css"), ' media="print"')),
     "/alternate": plainPage(`<link rel="alternate stylesheet" title="Other" href="${at("alternate.css")}">`),
@@ -404,7 +400,7 @@ test("a style sheet of the page lost with its connection closed under it makes n
     "/capture": plainPage(`<script>document.addEventListener("load", (event) => { const link = event.target; if (link.rel === "preload" && link.as === "style") link.rel = "stylesheet"; }, true);</script><link rel="preload" as="style" href="${at("capture.css")}">`),
     "/importprint": plainPage(link("/parent-print.css")),
     "/parent-print.css": css(`@import url("${at("child-print.css")}") print;`),
-    "/farprint": plainPage(link(`${other.origin}/far.css`, ' media="print"')),
+    "/farprint": plainPage(link("http://far.test/far.css", ' media="print"')),
     "/made": plainPage("", `<script>const made = document.createElement("link"); made.rel = "stylesheet"; made.href = ${JSON.stringify(at("made.css"))}; document.head.append(made);</script>`),
   });
   t.after(() => server.close());
@@ -453,13 +449,14 @@ test("a style sheet still on its way when the read ends is noted as one that did
     "/plain.css": { type: "text/plain", headers: { "x-content-type-options": "nosniff" }, body: "h1{font-family:Verdana,sans-serif}" },
   });
   t.after(() => other.server.close());
+  onTheWeb(t, { "far.test:80": other.port });
   const { server, origin } = await serve({
     "/plain": plainPage(),
     "/coming": plainPage("", '<script>addEventListener("load", () => { const link = document.createElement("link"); link.rel = "stylesheet"; link.media = "print"; link.href = "/held.css"; document.head.append(link); });</script>'),
     "/held.css": { hold: true },
-    "/policy": plainPage(`<meta http-equiv="Content-Security-Policy" content="style-src 'self' 'unsafe-inline'"><link rel="stylesheet" href="${other.origin}/kept-out.css">`),
-    "/cors": plainPage(`<link rel="stylesheet" crossorigin href="${other.origin}/no-cors.css">`),
-    "/orb": plainPage(`<link rel="stylesheet" href="${other.origin}/plain.css">`),
+    "/policy": plainPage(`<meta http-equiv="Content-Security-Policy" content="style-src 'self' 'unsafe-inline'"><link rel="stylesheet" href="http://far.test/kept-out.css">`),
+    "/cors": plainPage(`<link rel="stylesheet" crossorigin href="http://far.test/no-cors.css">`),
+    "/orb": plainPage(`<link rel="stylesheet" href="http://far.test/plain.css">`),
   });
   t.after(() => server.close());
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-coming-"));
@@ -568,7 +565,8 @@ test("a style sheet lost after the walk down the page, while the read still wait
   });
   await new Promise((resolve) => empty.listen(0, "127.0.0.1", resolve));
   t.after(() => empty.close());
-  const unanswered = `http://127.0.0.1:${empty.address().port}/late.css`;
+  onTheWeb(t, { "empty.test:80": empty.address().port });
+  const unanswered = "http://empty.test/late.css";
   const page = await lateSheetSite(t, unanswered, () => empty.got || 0);
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-latesheet-"));
   t.after(() => fs.rmSync(parent, { recursive: true, force: true }));

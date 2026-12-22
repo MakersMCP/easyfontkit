@@ -4,12 +4,13 @@
 // end of the DevTools pipe says what the real one would.
 
 const assert = require("node:assert/strict");
+const dns = require("node:dns");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const { spawn, spawnSync } = require("node:child_process");
-const { launch, killBrowsers, connect, openPage, navigate, HANDLERS, CLOSED_UNDER } = require("../skills/easyfontkit/scripts/lib/chrome");
+const { launch, killBrowsers, connect, openPage, navigate, HANDLERS, CLOSED_UNDER, downloadLine } = require("../skills/easyfontkit/scripts/lib/chrome");
 const { makeFontKit } = require("../skills/easyfontkit/scripts/lib/kit");
 const { setTimeLimit, timeLeft } = require("../skills/easyfontkit/scripts/lib/time");
 const { devtools, pipeTo } = require("./devtools");
@@ -75,6 +76,24 @@ exit 3
       assert.deepEqual(fs.readdirSync(whole), [], "the profile is removed");
     }
   }
+});
+
+test("the line of user-dirs.dirs that names the browser's download folder is written only for a path the file can hold: none with a line feed in it, and none that makes the line longer than the 511 bytes the browser reads of one, its escapes counted", () => {
+  // 511 bytes less XDG_DOWNLOAD_DIR=, the two quotes and the line feed.
+  const most = 511 - 17 - 3;
+  const folder = (bytes, name = "a") => `/${name.repeat(bytes)}`.slice(0, bytes);
+  const line = (file) => `XDG_DOWNLOAD_DIR="${file}"\n`;
+  assert.equal(downloadLine("/tmp/x/Downloads"), line("/tmp/x/Downloads"));
+  assert.equal(downloadLine('/a"b\\c$d`e\rf'), line('/a\\"b\\\\c\\$d\\`e\rf'));
+  assert.equal(downloadLine(folder(most)), line(folder(most)));
+  assert.equal(Buffer.byteLength(line(folder(most))), 511);
+  assert.equal(downloadLine(folder(most + 1)), null);
+  // Counted in bytes, an é as two, and a $ with the backslash before it.
+  assert.equal(downloadLine(`/${"é".repeat((most - 1) / 2)}`), line(`/${"é".repeat((most - 1) / 2)}`));
+  assert.equal(downloadLine(`/${"é".repeat((most - 1) / 2)}a`), null);
+  assert.equal(downloadLine(`${folder(most - 2)}$`), line(`${folder(most - 2)}\\$`));
+  assert.equal(downloadLine(`${folder(most - 1)}$`), null);
+  for (const file of ["/a\nb", "/a\n", '/tmp/x\nXDG_DOWNLOAD_DIR="/home/me/Documents"\n']) assert.equal(downloadLine(file), null, JSON.stringify(file));
 });
 
 test("on Linux, the browser's download folder is in its profile: its config folder there names that folder in user-dirs.dirs and links to every other entry of the user's own, which stays as it was when the profile goes", { skip: ["darwin", "win32"].includes(process.platform) && "Chrome reads its download folder from user-dirs.dirs on Linux and the like only" }, async () => {
@@ -387,11 +406,14 @@ test("on Linux, a temp folder on a disk that takes no links, as a FAT or exFAT d
 // seed, for the accounts signed in, to sign up for Google's push messages
 // and to report that it was used, and it tried the page's host over UDP.
 // Each has its switch, and the three that no switch stops end inside the
-// browser: two are given an address Chrome refuses to send to, and the name
-// of the third is given no address (see launch in chrome.js).
-test("the browser is started with its component updater off and sent to a port Chrome refuses to send to (net::ERR_UNSAFE_PORT) besides, with no background networking and no HTTP/3, with Google's accounts and its check-in for push messages at a port it sends nothing to, and with no address for the name its report of use goes to", { skip: process.platform === "win32" && "the stand-in browser is a shell script" }, async () => {
+// browser: two are given an address Chrome refuses to send to, and the third
+// goes past the kit's proxy, where the browser's own lookup fails its name
+// (see startBrowser in chrome.js). Everything else goes through that proxy,
+// whatever proxy the environment names.
+test("the browser is started with its component updater off and sent to a port Chrome refuses to send to (net::ERR_UNSAFE_PORT) besides, with no background networking and no HTTP/3, with Google's accounts and its check-in for push messages at a port it sends nothing to, and with the kit's own proxy for every address but the host its report of use goes to and every name failing in its own lookup, whatever proxy the environment names", { skip: process.platform === "win32" && "the stand-in browser is a shell script" }, async () => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-args-"));
-  const saved = process.env.CHROME_PATH;
+  const saved = Object.fromEntries(["CHROME_PATH", "http_proxy", "https_proxy", "all_proxy"].map((name) => [name, process.env[name]]));
+  Object.assign(process.env, { http_proxy: "http://127.0.0.1:9", https_proxy: "http://127.0.0.1:9", all_proxy: "socks5://127.0.0.1:9" });
   // A browser that writes down what it was started with, then quits.
   const seen = path.join(parent, "seen");
   process.env.CHROME_PATH = path.join(parent, "chrome");
@@ -406,11 +428,20 @@ test("the browser is started with its component updater off and sent to a port C
     assert.deepEqual(given("--disable-quic"), ["--disable-quic"]);
     assert.deepEqual(given("--gaia-url"), ["--gaia-url=http://127.0.0.1:9/"]);
     assert.deepEqual(given("--gcm-checkin-url"), ["--gcm-checkin-url=http://127.0.0.1:9/"]);
-    // Chrome reads one value of this switch as well, the last.
-    assert.deepEqual(given("--host-resolver-rules"), ["--host-resolver-rules=MAP update.googleapis.com ^NOTFOUND"]);
+    // Chrome reads one value of each of these switches as well, the last.
+    assert.deepEqual(given("--host-resolver-rules"), ["--host-resolver-rules=MAP * ^NOTFOUND, EXCLUDE 127.0.0.1"]);
+    assert.deepEqual(given("--proxy-bypass-list"), ["--proxy-bypass-list=<-loopback>;update.googleapis.com"]);
+    const proxies = given("--proxy-server");
+    assert.equal(proxies.length, 1, proxies.join(" "));
+    assert.match(proxies[0], /^--proxy-server=http:\/\/127\.0\.0\.1:\d+$/);
+    assert.notEqual(proxies[0], "--proxy-server=http://127.0.0.1:9");
+    // A browser that did not start leaves no proxy of the kit's behind.
+    await assert.rejects(fetch(proxies[0].slice("--proxy-server=".length)), (err) => err.cause && err.cause.code === "ECONNREFUSED");
   } finally {
-    if (saved === undefined) delete process.env.CHROME_PATH;
-    else process.env.CHROME_PATH = saved;
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
     fs.rmSync(parent, { recursive: true, force: true });
   }
 });
@@ -468,14 +499,14 @@ for fd in 3 4; do if { : >&$fd; } 2>/dev/null; then echo "open $fd" >> ${shText(
 // are in the one. A page's WebRTC sent STUN requests to any address and port
 // the page named: it sends UDP only through a proxy that carries UDP, by the
 // switch and by the Preferences of its throwaway profile, which also give no
-// site a handling of its own; with no proxy and behind an HTTP proxy the
+// site a handling of its own; behind an HTTP proxy, as the kit's is, the
 // browser was seen to send none. The Preferences also turn off the help of a
 // web service on Chrome's error pages, with which the browser asked Google's
 // resolver and Google's connectivity check by itself after a name that was
 // not found or a certificate error (see network.test.js), and the profile's
 // Local State turns DNS over HTTPS off, a second hold beside the feature, as
 // Chrome passes over a feature name it does not know without a word.
-test("the browser is started with HTTPS-First's own turn-on, the Media Router, WebRTC's names for its addresses, the certificate verifier's time from the network, DNS over HTTPS by itself, its own visit of the host with or without www. that a site's certificate names and Chrome's own questions to Google left off, in one --disable-features, with WebRTC sending UDP only through a proxy that carries UDP, by its switch and by the Preferences of its throwaway profile, which also turn off the help of a web service on its error pages, and with DNS over HTTPS off in the profile's Local State", { skip: process.platform === "win32" && "the stand-in browser is a shell script" }, async () => {
+test("the browser is started with its try of https for an http address, HTTPS-First's own turn-on, the Media Router, WebRTC's names for its addresses, the certificate verifier's time from the network, DNS over HTTPS by itself, its own visit of the host with or without www. that a site's certificate names and Chrome's own questions to Google left off, in one --disable-features, with WebRTC sending UDP only through a proxy that carries UDP, by its switch and by the Preferences of its throwaway profile, which also turn off the help of a web service on its error pages, and with DNS over HTTPS off in the profile's Local State", { skip: process.platform === "win32" && "the stand-in browser is a shell script" }, async () => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-features-"));
   const saved = process.env.CHROME_PATH;
   // A browser that writes down what it was started with and a copy of its
@@ -499,7 +530,7 @@ cp "$profile/Local State" ${shText(localState)}
     const lines = fs.readFileSync(seen, "utf8").split("\n");
     assert.deepEqual(
       lines.filter((line) => line.startsWith("--disable-features")),
-      ["--disable-features=HttpsFirstBalancedModeAutoEnable,MediaRouter,WebRtcHideLocalIpsWithMdns,CertVerificationNetworkTime,NetworkTimeServiceQuerying,UseDnsHttpsSvcb,AutofillServerCommunication,AimEnabled,SafeBrowsingHashPrefixRealTimeLookups,PreconnectToSearch,OptimizationHints,DnsOverHttpsUpgrade,SSLCommonNameMismatchHandling"],
+      ["--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MediaRouter,WebRtcHideLocalIpsWithMdns,CertVerificationNetworkTime,NetworkTimeServiceQuerying,UseDnsHttpsSvcb,AutofillServerCommunication,AimEnabled,SafeBrowsingHashPrefixRealTimeLookups,PreconnectToSearch,OptimizationHints,DnsOverHttpsUpgrade,SSLCommonNameMismatchHandling"],
     );
     assert.deepEqual(lines.filter((line) => /^--(force-)?webrtc-/i.test(line)), ["--webrtc-ip-handling-policy=disable_non_proxied_udp"]);
     assert.ok(fs.existsSync(preferences), "the profile has Preferences");
@@ -515,48 +546,6 @@ cp "$profile/Local State" ${shText(localState)}
   } finally {
     if (saved === undefined) delete process.env.CHROME_PATH;
     else process.env.CHROME_PATH = saved;
-    fs.rmSync(parent, { recursive: true, force: true });
-  }
-});
-
-// Behind a proxy that the environment names, the browser hands a name to
-// the proxy and the resolver rule that fails the name of its report of use
-// never sees it, so that name goes in the browser's no_proxy, after the
-// entries Chrome would have read: those of no_proxy, also when it is set
-// but empty, or else those of NO_PROXY; NO_PROXY itself always goes (see
-// launch in chrome.js). The browser behind such a proxy is in
-// network.test.js.
-test("the browser's no_proxy holds the name its report of use goes to after the entries Chrome would have read, from no_proxy, also when that is set but empty, or else from NO_PROXY, and the browser gets no NO_PROXY", { skip: process.platform === "win32" && "the stand-in browser is a shell script" }, async () => {
-  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-noproxy-"));
-  const saved = Object.fromEntries(["CHROME_PATH", "no_proxy", "NO_PROXY"].map((name) => [name, process.env[name]]));
-  // A browser that writes down its no_proxy and its NO_PROXY, each as
-  // "unset" when it is not set, then quits.
-  const seen = path.join(parent, "seen");
-  process.env.CHROME_PATH = path.join(parent, "chrome");
-  fs.writeFileSync(process.env.CHROME_PATH, `#!/bin/sh\nprintf '%s|%s\\n' "\${no_proxy-unset}" "\${NO_PROXY-unset}" > ${shText(seen)}\n`, { mode: 0o755 });
-  try {
-    for (const [lower, upper, given] of [
-      [undefined, undefined, "update.googleapis.com|unset"],
-      ["localhost,.corp.example", undefined, "localhost,.corp.example,update.googleapis.com|unset"],
-      [undefined, "10.0.0.0/8", "10.0.0.0/8,update.googleapis.com|unset"],
-      // Chrome keeps a no_proxy that is set but empty and does not read
-      // NO_PROXY then, nor when no_proxy has entries.
-      ["", "intranet.example", "update.googleapis.com|unset"],
-      ["a.example", "b.example", "a.example,update.googleapis.com|unset"],
-    ]) {
-      for (const [name, value] of [["no_proxy", lower], ["NO_PROXY", upper]]) {
-        if (value === undefined) delete process.env[name];
-        else process.env[name] = value;
-      }
-      fs.rmSync(seen, { force: true });
-      await assert.rejects(launch({ width: 800, height: 600 }), /did not start/);
-      assert.equal(fs.readFileSync(seen, "utf8").trim(), given, `no_proxy ${lower === undefined ? "unset" : JSON.stringify(lower)}, NO_PROXY ${upper === undefined ? "unset" : JSON.stringify(upper)}`);
-    }
-  } finally {
-    for (const [name, value] of Object.entries(saved)) {
-      if (value === undefined) delete process.env[name];
-      else process.env[name] = value;
-    }
     fs.rmSync(parent, { recursive: true, force: true });
   }
 });
@@ -826,7 +815,7 @@ for arg in "$@"; do
 done
 "$NODE_BIN" -e 'const fs = require("fs"); setInterval(() => { try { fs.mkdirSync(process.argv[1] + "/Default", { recursive: true }); fs.writeFileSync(process.argv[1] + "/Default/state", "x"); } catch {} }, 20)' "$profile" 3>&- 4>&- &
 echo $! > "$HELPER_PID"
-exec "$NODE_BIN" "$BROWSER_JS" answer
+exec "$NODE_BIN" "$BROWSER_JS" answer "$@"
 `;
 
 test("a browser that is closed or stopped takes its helpers with it, and its profile stays gone", { skip: process.platform !== "linux" && "a browser's processes are told on Linux only" }, async (t) => {
@@ -881,7 +870,7 @@ else
 fi
 "$NODE_BIN" -e 'process.title = process.argv.join(" "); require("fs").writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => {}, 30000)' -- "$profile/helper.pid" "--crashpad-handler-pid=$(cat "$HANDLER_PID")" "--user-data-dir=$profile" 3>&- 4>&- &
 while [ ! -s "$profile/helper.pid" ]; do sleep 0.01; done
-exec "$NODE_BIN" "$BROWSER_JS" answer
+exec "$NODE_BIN" "$BROWSER_JS" answer "$@"
 `;
 
 test("a browser's crash handler goes with it, also once its helpers have ended, and no other process it names does", { skip: process.platform !== "linux" && "a browser's processes are told on Linux only" }, async (t) => {
@@ -955,7 +944,7 @@ test("a browser's crash handler goes with it, also once its helpers have ended, 
 // until it is killed, as a browser that is slow to answer does.
 const STAND_IN = `#!/bin/sh
 echo $$ > "$STANDIN_PID"
-[ -z "$SILENT" ] && exec "$NODE_BIN" "$BROWSER_JS"
+[ -z "$SILENT" ] && exec "$NODE_BIN" "$BROWSER_JS" pass "$@"
 exec sleep 60
 `;
 
@@ -985,15 +974,26 @@ function standIn(t) {
     fs.rmSync(parent, { recursive: true, force: true });
   });
   fs.writeFileSync(path.join(parent, "chrome"), STAND_IN, { mode: 0o755 });
+  // The names a run is given are found here, on the public internet, and no
+  // DNS is asked: the browser of these tests opens nothing.
+  t.mock.method(dns.promises, "lookup", async () => [{ address: "93.184.216.34", family: 4 }]);
   Object.assign(process.env, { CHROME_PATH: path.join(parent, "chrome"), TMPDIR: temp, STANDIN_PID: pidFile, NODE_BIN: process.execPath, BROWSER_JS: BROWSER });
-  // A browser asked to quit quits.
+  // A browser asked to quit quits, unless it has already, as the kit closed
+  // its pipe.
+  const quit = (which = pid) => {
+    try {
+      process.kill(which(), "SIGKILL");
+    } catch {
+      // It has quit.
+    }
+  };
   const serve = async (options) => {
-    const endpoint = await devtools({ ...options, onClose: () => process.kill(pid(), "SIGKILL") });
+    const endpoint = await devtools({ ...options, onClose: () => quit() });
     endpoints.push(endpoint);
     process.env.DEVTOOLS_PORT = String(endpoint.port);
     return endpoint;
   };
-  return { parent, temp, pid, serve };
+  return { parent, temp, pid, quit, serve };
 }
 
 // What a run said to the stand-in, to the browser or to a tab, before it let
@@ -1337,7 +1337,7 @@ test("a browser held still for longer than a call waits, as a busy machine can h
       }
     }
   });
-  const { parent, temp } = standIn(t);
+  const { parent, temp, quit } = standIn(t);
   // A page whose headings are all h1, h2 or h3, so a heading not read
   // there is not read at all.
   const page = { ...PAGE, "DOM.querySelectorAll": (times, { selector }) => ({ nodeIds: selector.startsWith("h4") ? [] : [2] }) };
@@ -1346,11 +1346,13 @@ test("a browser held still for longer than a call waits, as a busy machine can h
     const pid = () => Number(fs.readFileSync(pidFile, "utf8"));
     const busy = heldStill();
     const answer = page[method] || {};
-    const endpoint = await devtools({ calls: { ...page, [method]: (times) => (times ? answer : busy.until(answer)), "Browser.getVersion": (times) => (times ? busy.asked() : {}) }, onClose: () => process.kill(pid(), "SIGKILL") });
-    // The browser is started at once, with these.
+    const endpoint = await devtools({ calls: { ...page, [method]: (times) => (times ? answer : busy.until(answer)), "Browser.getVersion": (times) => (times ? busy.asked() : {}) }, onClose: () => quit(pid) });
+    // The browser is started with these, a moment after the run begins,
+    // once the kit's proxy listens: the next run sets its own after that.
     Object.assign(process.env, { DEVTOOLS_PORT: String(endpoint.port), STANDIN_PID: pidFile });
     const made = makeFontKit("https://acme.example/", { dir: path.join(parent, method), timeLimit: 60_000 }).catch((err) => err);
     runs.push({ method, pid, endpoint, made });
+    for (const until = Date.now() + 30_000; Date.now() < until && !fs.existsSync(pidFile); ) await new Promise((resolve) => setTimeout(resolve, 5));
   }
   // Each run gives its kit or its error, so this does not throw.
   await Promise.all(runs.map(({ made }) => made));

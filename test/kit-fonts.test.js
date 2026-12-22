@@ -11,6 +11,7 @@
 // the CLI's own answers, which need no browser.
 
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const dgram = require("node:dgram");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -25,7 +26,9 @@ const { findChrome, launch, openPage, navigate } = require("../skills/easyfontki
 const { setTimeLimit } = require("../skills/easyfontkit/scripts/lib/time");
 const { fixture, interAs, shText } = require("./helpers");
 const { mdLine } = require("../skills/easyfontkit/scripts/lib/text");
-const { CLI, serve, run, snapshot, earlierKitIn, sleep } = require("./kit-helpers");
+const { ruleFor } = require("../skills/easyfontkit/scripts/lib/rule");
+const { OWN_NAME } = require("../skills/easyfontkit/scripts/lib/proxy");
+const { CLI, serve, run, snapshot, earlierKitIn, sleep, onTheWeb, webEnv } = require("./kit-helpers");
 
 const noBrowser = !findChrome() && "no Chrome, Chromium, Edge or Brave installed";
 const noSignals = process.platform === "win32" && "no POSIX signals or shell scripts on Windows";
@@ -45,9 +48,11 @@ test("on GitHub's runners a browser is found, so no test that starts one is skip
   t.diagnostic(`the tests' browser is ${found}, ${String(spawnSync(found, ["--version"], { encoding: "utf8", timeout: 30_000 }).stdout).trim()}`);
 });
 
+const sha256 = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
+
 // A new kit, written into its part folder as makeFontKit writes it.
 function newKitIn(part, names = []) {
-  fs.writeFileSync(path.join(part, "fonts.json"), JSON.stringify({ version: 1, generator: "easyfontkit test", families: [{ files: names.map((name) => ({ file: `files/${name}` })) }] }));
+  fs.writeFileSync(path.join(part, "fonts.json"), JSON.stringify({ version: 1, generator: "easyfontkit test", families: [{ files: names.map((name) => ({ file: `files/${name}`, bytes: 3, sha256: sha256("new") })) }] }));
   fs.writeFileSync(path.join(part, "FONTS.md"), "new\n");
   fs.writeFileSync(path.join(part, "fonts.css"), "new\n");
   fs.mkdirSync(path.join(part, "files"));
@@ -132,9 +137,9 @@ test("never writes into a folder that holds someone else's files, and reads an e
     fs.rmSync(path.join(dir, "notes.txt"));
     fs.mkdirSync(path.join(dir, "files", "keep"), { recursive: true });
     fs.writeFileSync(path.join(dir, "files", "keep", "mine.txt"), "mine");
-    fs.writeFileSync(path.join(dir, "files", "acme-400.woff2"), "old");
+    fs.writeFileSync(path.join(dir, "files", "acme-400.woff2"), "wOF2 old");
     fs.writeFileSync(path.join(dir, "FONTS.md"), "old");
-    const old = { version: 1, generator: "easyfontkit 0.1.0", families: [{ files: [{ file: "../../escape.woff2" }, { file: "files/acme-400.woff2" }, { file: "files/keep" }, { file: "files/gone.woff2" }] }] };
+    const old = { version: 1, generator: "easyfontkit 0.1.0", families: [{ files: [{ file: "../../escape.woff2", bytes: 8 }, { file: "files/acme-400.woff2", bytes: 8 }, { file: "files/keep", bytes: 8 }, { file: "files/gone.woff2", bytes: 8 }] }] };
     fs.writeFileSync(path.join(dir, "fonts.json"), JSON.stringify(old));
     const before = snapshot(dir);
     assert.deepEqual(earlierKit(dir), { files: ["acme-400.woff2"] });
@@ -194,6 +199,189 @@ test("a run that fails leaves the earlier kit exactly as it was, and a first run
     // A save that fails removes the folders made for it, too.
     await assert.rejects(saveKit(deep, () => assert.fail("no kit")), /no kit/);
     assert.deepEqual(fs.readdirSync(parent).sort(), ["kit"]);
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test("the files an earlier kit's fonts.json lists are its own only while they are the ones it recorded: a file it did not make, one changed since, a link, a folder or a path out of files/ stays, whatever the list says", async () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-list-"));
+  try {
+    const dir = path.join(parent, "kit");
+    const outside = path.join(parent, "outside.woff2");
+    fs.writeFileSync(outside, "wOF2 outside");
+    // A kit as this version writes it, with each file's size and sha256.
+    await saveKit(dir, (part) => newKitIn(part, ["made-400.woff2", "changed-400.woff2", "cut-400.woff2"]));
+    const files = path.join(dir, "files");
+    fs.writeFileSync(path.join(files, "changed-400.woff2"), "own");
+    fs.writeFileSync(path.join(files, "cut-400.woff2"), "ne");
+    // The list as someone else may have written it, over files of the
+    // user's: by a path that goes round, by a path elsewhere, by a sha256 or
+    // a size that is not the file's, by none, and by those of a kit of 0.2.1
+    // or older, which recorded no sha256: one of a font written after it, as
+    // a font of the same size the user put in the place of the kit's, stays.
+    fs.writeFileSync(path.join(files, "notes.txt"), "mine");
+    fs.writeFileSync(path.join(files, "passwd"), "mine");
+    fs.writeFileSync(path.join(files, "letter.txt"), "a letter of mine");
+    fs.writeFileSync(path.join(files, "old-400.woff2"), "wOF2 as an older kit left it");
+    fs.writeFileSync(path.join(files, "mine-400.woff2"), "wOF2 a font of mine");
+    fs.mkdirSync(path.join(files, "folder"));
+    if (process.platform !== "win32") fs.symlinkSync(outside, path.join(files, "link.woff2"));
+    const list = JSON.parse(fs.readFileSync(path.join(dir, "fonts.json"), "utf8"));
+    const right = { bytes: 4, sha256: sha256("mine") };
+    list.families[0].files.push(
+      { file: "files/../../../files/notes.txt", ...right },
+      { file: "files/./notes.txt", ...right },
+      { file: "/etc/passwd", ...right },
+      { file: "files\\passwd", ...right },
+      { file: "files/letter.txt", bytes: 16 },
+      { file: "files/letter.txt", bytes: 16, sha256: sha256("another letter") },
+      { file: "files/old-400.woff2", bytes: 28 },
+      { file: "files/later-400.woff2", bytes: 28 },
+      { file: "files/mine-400.woff2", bytes: 20 },
+      { file: "files/mine-400.woff2" },
+      { file: "files/folder", bytes: 4096 },
+      { file: "files/link.woff2", bytes: 12, sha256: sha256("wOF2 outside") },
+      { file: ["files/notes.txt"], ...right },
+      null,
+    );
+    fs.writeFileSync(path.join(dir, "fonts.json"), JSON.stringify(list));
+    fs.writeFileSync(path.join(files, "later-400.woff2"), "wOF2 a font of my own, later");
+    assert.equal(fs.statSync(path.join(files, "later-400.woff2")).size, 28);
+    const later = fs.statSync(path.join(dir, "fonts.json")).mtimeMs / 1_000 + 1;
+    fs.utimesSync(path.join(files, "later-400.woff2"), later, later);
+    assert.deepEqual(earlierKit(dir).files.sort(), ["made-400.woff2", "old-400.woff2"]);
+    const stay = () => snapshot(files, { folderTimes: false }).filter((line) => !/^(?:made|old|new)-400\.woff2 /.test(line));
+    const before = stay();
+    let kept;
+    await saveKit(dir, (part, own) => {
+      kept = own;
+      newKitIn(part, ["new-400.woff2"]);
+    });
+    assert.deepEqual(stay(), before);
+    assert.deepEqual(kept.sort(), ["changed-400.woff2", "cut-400.woff2", "folder", "later-400.woff2", "letter.txt", ...(process.platform === "win32" ? [] : ["link.woff2"]), "mine-400.woff2", "notes.txt", "passwd"]);
+    assert.deepEqual(fs.readdirSync(files).sort(), [...kept, "new-400.woff2"].sort());
+    assert.equal(fs.readFileSync(outside, "utf8"), "wOF2 outside");
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test("a fonts.json that belongs to another user than the files it lists, as one written anew in a shared folder does, takes none of them", { skip: !process.getuid && "no owners to compare on Windows" }, () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-owner-"));
+  const { openSync, fstatSync } = fs;
+  try {
+    earlierKitIn(parent);
+    assert.deepEqual(earlierKit(parent).files, ["acme-400.woff2"]);
+    const open = new Set();
+    fs.openSync = (file, ...rest) => {
+      const fd = openSync(file, ...rest);
+      if (String(file) === path.join(parent, "fonts.json")) open.add(fd);
+      else open.delete(fd);
+      return fd;
+    };
+    fs.fstatSync = (fd, ...rest) => {
+      const stat = fstatSync(fd, ...rest);
+      return open.has(fd) ? Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { uid: stat.uid + 1 }) : stat;
+    };
+    assert.deepEqual(earlierKit(parent).files, []);
+  } finally {
+    Object.assign(fs, { openSync, fstatSync });
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test("a folder under the name of a run's part folder goes once that run has ended only when a run made it: one without the mark a run writes in it, or with another's, stays with what it holds", async () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-marks-"));
+  try {
+    const dir = path.join(parent, "kit");
+    earlierKitIn(dir);
+    const ended = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" }).stdout;
+    const part = (n) => `.easyfontkit-part-${ended}-0000000${n}`;
+    const made = part(1);
+    // The user's own folder, moved to such a name; a copy of a run's folder
+    // under a name of its own; a mark that is a folder; and a mark that is a
+    // link to a file that holds the name.
+    const stay = [part(2), part(3), part(4), ...(process.platform === "win32" ? [] : [part(5)])];
+    for (const name of [made, ...stay]) {
+      fs.mkdirSync(path.join(dir, name));
+      fs.writeFileSync(path.join(dir, name, "letter.txt"), "mine");
+    }
+    fs.writeFileSync(path.join(dir, made, "part.txt"), made);
+    fs.writeFileSync(path.join(dir, part(3), "part.txt"), made);
+    fs.mkdirSync(path.join(dir, part(4), "part.txt"));
+    if (process.platform !== "win32") {
+      fs.writeFileSync(path.join(parent, "name"), part(5));
+      fs.symlinkSync(path.join(parent, "name"), path.join(dir, part(5), "part.txt"));
+    }
+    let marked;
+    await saveKit(dir, (own) => {
+      marked = [fs.readFileSync(path.join(own, "part.txt"), "utf8"), path.basename(own)];
+      newKitIn(own);
+    });
+    assert.equal(marked[0], marked[1], "a run marks its part folder with its name");
+    assert.deepEqual(fs.readdirSync(dir).sort(), [...stay, "FONTS.md", "files", "fonts.css", "fonts.json"].sort());
+    for (const name of stay) assert.equal(fs.readFileSync(path.join(dir, name, "letter.txt"), "utf8"), "mine");
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test("a named pipe or a link under the name of an earlier kit's fonts.json, of the folder's lock or of a run's list of moves is not read, so a run waits for no program to write in it and takes nothing from another file", { skip: process.platform === "win32" && "no named pipes in a folder on Windows" }, () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-pipes-"));
+  // A save into a folder, in a process of its own, as a read of the pipe
+  // would hold this one.
+  const lib = path.resolve(__dirname, "../skills/easyfontkit/scripts/lib/kit.js");
+  const script = `
+const fs = require("node:fs");
+const path = require("node:path");
+const { saveKit } = require(${JSON.stringify(lib)});
+const during = process.argv[2];
+saveKit(process.argv[1], (part, own) => {
+  if (during) {
+    fs.rmSync(path.join(process.argv[1], ".easyfontkit-lock"));
+    require("node:child_process").execFileSync("mkfifo", [path.join(process.argv[1], ".easyfontkit-lock")]);
+  }
+  for (const name of ["fonts.json", "FONTS.md", "fonts.css"]) fs.writeFileSync(path.join(part, name), "new");
+}).then(() => console.log("saved"), (err) => console.log(err.message));
+`;
+  const save = (dir, during = "") => {
+    const { status, signal, stdout, stderr } = spawnSync(process.execPath, ["-e", script, dir, during], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+    return { status, signal, said: `${stdout}${stderr}`.trim() };
+  };
+  const pipe = (file) => assert.equal(spawnSync("mkfifo", [file]).status, 0);
+  const folder = (name) => {
+    const dir = path.join(parent, name);
+    earlierKitIn(dir);
+    return dir;
+  };
+  try {
+    const kit = folder("kit");
+    fs.rmSync(path.join(kit, "fonts.json"));
+    pipe(path.join(kit, "fonts.json"));
+    const none = { status: 0, signal: null, said: `${kit} is not empty and holds no earlier font kit. Pick another folder with --out.` };
+    assert.deepEqual(save(kit), none);
+    // A link to another kit's fonts.json, which lists a file this folder
+    // has too.
+    fs.rmSync(path.join(kit, "fonts.json"));
+    fs.symlinkSync(path.join(folder("other"), "fonts.json"), path.join(kit, "fonts.json"));
+    assert.deepEqual(save(kit), none);
+    assert.deepEqual(fs.readdirSync(path.join(kit, "files")).sort(), ["acme-400.woff2", "notes.txt"]);
+    // The lock, as one a run killed long ago left, and as the run's own
+    // while it writes.
+    const locked = folder("locked");
+    pipe(path.join(locked, ".easyfontkit-lock"));
+    fs.utimesSync(path.join(locked, ".easyfontkit-lock"), new Date(1e12), new Date(1e12));
+    assert.deepEqual(save(locked), { status: 0, signal: null, said: "saved" });
+    assert.deepEqual(save(folder("swapped"), "during"), { status: 0, signal: null, said: "saved" });
+    // A link to a file that holds the number of a process that ended is no
+    // lock of that run's: it is told by its own age, as the pipe is.
+    const linked = folder("linked");
+    fs.writeFileSync(path.join(parent, "pid"), "999999999");
+    fs.symlinkSync(path.join(parent, "pid"), path.join(linked, ".easyfontkit-lock"));
+    fs.lutimesSync(path.join(linked, ".easyfontkit-lock"), new Date(1e12), new Date(1e12));
+    assert.deepEqual(save(linked), { status: 0, signal: null, said: "saved" });
+    assert.equal(fs.readFileSync(path.join(parent, "pid"), "utf8"), "999999999");
   } finally {
     fs.rmSync(parent, { recursive: true, force: true });
   }
@@ -419,7 +607,8 @@ const turn = (call) => {
 if (id === 1) Object.defineProperty(process, "pid", { value: 1 });
 const { lstatSync, renameSync, openSync } = fs;
 fs.openSync = (file, ...rest) => {
-  if (!String(file).endsWith(".easyfontkit-lock")) return openSync(file, ...rest);
+  // Opened to take it, not to read whose it is.
+  if (!String(file).endsWith(".easyfontkit-lock") || rest[0] !== "wx") return openSync(file, ...rest);
   try {
     const fd = openSync(file, ...rest);
     Atomics.store(shared, 4 + id, 0);
@@ -435,7 +624,8 @@ const { saveKit } = require(kitjs);
   let result = "ok";
   try {
     await saveKit(dir, (part) => {
-      fs.writeFileSync(path.join(part, "fonts.json"), JSON.stringify({ version: 1, generator: "easyfontkit " + tag, families: [{ files: names.map((name) => ({ file: "files/" + name })) }] }));
+      const sha256 = require("node:crypto").createHash("sha256").update(tag).digest("hex");
+      fs.writeFileSync(path.join(part, "fonts.json"), JSON.stringify({ version: 1, generator: "easyfontkit " + tag, families: [{ files: names.map((name) => ({ file: "files/" + name, bytes: tag.length, sha256 })) }] }));
       fs.writeFileSync(path.join(part, "FONTS.md"), tag);
       fs.writeFileSync(path.join(part, "fonts.css"), tag);
       fs.mkdirSync(path.join(part, "files"));
@@ -721,9 +911,85 @@ test("a planted list of moves, or a files that is a link, cannot send a run outs
   }
 });
 
+// A files folder as a run's list of moves knows it: each file in it by its
+// name, size and time.
+const folderId = (dir) => ({
+  files: fs.readdirSync(dir).sort().map((name) => {
+    const { size, mtimeMs } = fs.lstatSync(path.join(dir, name));
+    return { name, size, mtimeMs };
+  }),
+});
+
+// A run killed in the middle of its moves, or a list that came with a project
+// taken from someone else, whose files are this user's own: the list names the
+// files folder as the new kit's, to go back into the part folder, which then
+// goes.
+test("a leftover list of moves takes no files folder back that holds a font changed since, or that it knows by its names alone", async () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-changed-"));
+  try {
+    const own = ".easyfontkit-part-999999999-deadbeef";
+    const ids = { whole: folderId, names: (files) => ({ names: fs.readdirSync(files).sort() }) };
+    for (const [name, idOf] of Object.entries(ids)) {
+      const dir = path.join(parent, name);
+      const font = path.join(dir, "files", "acme-400.woff2");
+      earlierKitIn(dir);
+      fs.mkdirSync(path.join(dir, own));
+      fs.writeFileSync(path.join(dir, own, "part.txt"), own);
+      fs.writeFileSync(path.join(dir, own, "moves.json"), JSON.stringify([[`${own}/files`, "files", idOf(path.join(dir, "files"))]]));
+      const { size, mtimeMs } = fs.statSync(font);
+      fs.writeFileSync(font, "m".repeat(size));
+      fs.utimesSync(font, mtimeMs / 1_000 + 1, mtimeMs / 1_000 + 1);
+      const before = snapshot(path.join(dir, "files"), { folderTimes: false });
+      await saveKit(dir, (part) => newKitIn(part, ["inter-400.woff2"]));
+      assert.deepEqual(fs.readdirSync(dir).sort(), ["FONTS.md", "files", "fonts.css", "fonts.json"], name);
+      assert.deepEqual(snapshot(path.join(dir, "files"), { folderTimes: false }).filter((line) => !line.startsWith("inter-400.woff2 ")), before, name);
+    }
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+// A run killed right after it made its part folder left it empty, with no
+// mark, and one killed while it removed it could leave it without its mark
+// and with files in it: neither was ever removed.
+test("no kill leaves a part folder for good: it goes with its mark last, and one that is empty goes too", { skip: noSignals }, async () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-empty-"));
+  const { rmSync } = fs;
+  try {
+    const dir = path.join(parent, "kit");
+    earlierKitIn(dir);
+    const kit = require.resolve("../skills/easyfontkit/scripts/lib/kit");
+    const script = `const fs = require("fs"); const { mkdirSync } = fs; fs.mkdirSync = (dir, ...rest) => { mkdirSync(dir, ...rest); if (/part-/.test(dir)) process.kill(process.pid, "SIGKILL"); };
+      require(${JSON.stringify(kit)}).saveKit(${JSON.stringify(dir)}, () => {});`;
+    assert.equal(spawnSync(process.execPath, ["-e", script]).signal, "SIGKILL");
+    const [left] = fs.readdirSync(dir).filter((name) => name.startsWith(".easyfontkit-part-"));
+    assert.deepEqual(fs.readdirSync(path.join(dir, left)), []);
+    const without = [];
+    fs.rmSync = (file, ...rest) => {
+      const [, part, inside] = /^(.*\.easyfontkit-part-[^/]+)(\/.*)?$/.exec(String(file)) || [];
+      if (part && fs.existsSync(part)) {
+        const names = fs.readdirSync(part);
+        if (inside ? !names.includes("part.txt") : names.join() !== "part.txt") without.push(`${inside || "/"} of ${names.join()}`);
+      }
+      return rmSync(file, ...rest);
+    };
+    await saveKit(dir, (part) => newKitIn(part, ["inter-400.woff2"]));
+    await assert.rejects(saveKit(dir, (part) => {
+      newKitIn(part, ["inter-400.woff2"]);
+      throw new Error("no kit");
+    }), /no kit/);
+    assert.deepEqual(without, []);
+    assert.deepEqual(fs.readdirSync(dir).sort(), ["FONTS.md", "files", "fonts.css", "fonts.json"]);
+  } finally {
+    Object.assign(fs, { rmSync });
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
 test("a leftover list of moves is followed only when it and its part folder are this user's own", { skip: !process.getuid && "no owners to compare on Windows" }, async () => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-owner-"));
-  const lstatSync = fs.lstatSync;
+  const { lstatSync, openSync, fstatSync } = fs;
+  const other = (stat) => Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { uid: stat.uid + 1 });
   try {
     // A list that names only a move a run makes, put there by someone else
     // who may write in the kit's folder: it would move the user's files
@@ -733,21 +999,24 @@ test("a leftover list of moves is followed only when it and its part folder are 
       const dir = path.join(parent, planted.endsWith(".json") ? "list" : "part");
       earlierKitIn(dir);
       fs.mkdirSync(path.join(dir, own));
-      fs.writeFileSync(path.join(dir, own, "moves.json"), JSON.stringify([[`${own}/files`, "files", { names: fs.readdirSync(path.join(dir, "files")).sort() }]]));
+      fs.writeFileSync(path.join(dir, own, "moves.json"), JSON.stringify([[`${own}/files`, "files", folderId(path.join(dir, "files"))]]));
       const before = snapshot(dir);
-      fs.lstatSync = (file, ...rest) => {
-        const stat = lstatSync(file, ...rest);
-        return String(file) === path.join(dir, planted) ? Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { uid: stat.uid + 1 }) : stat;
+      let open = -1;
+      fs.lstatSync = (file, ...rest) => (String(file) === path.join(dir, planted) ? other(lstatSync(file, ...rest)) : lstatSync(file, ...rest));
+      fs.openSync = (file, ...rest) => {
+        const fd = openSync(file, ...rest);
+        if (String(file) === path.join(dir, planted)) open = fd;
+        return fd;
       };
+      fs.fstatSync = (fd, ...rest) => (fd === open ? other(fstatSync(fd, ...rest)) : fstatSync(fd, ...rest));
       try {
         await assert.rejects(saveKit(dir, () => assert.fail("no kit")), /could not be put back together \(its list of moves cannot be followed\)/, planted);
       } finally {
-        fs.lstatSync = lstatSync;
+        Object.assign(fs, { lstatSync, openSync, fstatSync });
       }
       assert.deepEqual(snapshot(dir), before, planted);
     }
   } finally {
-    fs.lstatSync = lstatSync;
     fs.rmSync(parent, { recursive: true, force: true });
   }
 });
@@ -890,6 +1159,7 @@ test("a lock and a part folder that name this process's own pid were left by an 
     for (const lock of [true, false]) {
       if (lock) fs.writeFileSync(path.join(dir, ".easyfontkit-lock"), String(process.pid));
       fs.mkdirSync(path.join(dir, left));
+      fs.writeFileSync(path.join(dir, left, "part.txt"), left);
       fs.writeFileSync(path.join(dir, left, "fonts.json"), "{}");
       const started = Date.now();
       await saveKit(dir, (part) => newKitIn(part, ["inter-400.woff2"]));
@@ -999,7 +1269,7 @@ test("at the bounds easyfontkit takes, a kit is saved whole: into an --out of 37
     const out = sized(path.join(parent, "o"), 3787);
     const earlier = `${"e".repeat(251)}.ttf`;
     fs.mkdirSync(path.join(out, "files"), { recursive: true });
-    fs.writeFileSync(path.join(out, "fonts.json"), JSON.stringify({ version: 1, generator: "easyfontkit 0.1.1", url: "https://acme.example/", families: [{ files: [{ file: `files/${earlier}` }] }] }));
+    fs.writeFileSync(path.join(out, "fonts.json"), JSON.stringify({ version: 1, generator: "easyfontkit 0.1.1", url: "https://acme.example/", families: [{ files: [{ file: `files/${earlier}`, bytes: fixture("inter-latin-400.woff2").length }] }] }));
     fs.writeFileSync(path.join(out, "FONTS.md"), "# Fonts of acme.example\n");
     fs.writeFileSync(path.join(out, "fonts.css"), ":root {}\n");
     fs.writeFileSync(path.join(out, "files", earlier), fixture("inter-latin-400.woff2"));
@@ -1023,21 +1293,21 @@ test("at the bounds easyfontkit takes, a kit is saved whole: into an --out of 37
 
 test("an earlier kit whose fonts.json another run is moving in as it is read is not refused", () => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-reread-"));
-  const readFileSync = fs.readFileSync;
+  const { openSync } = fs;
   try {
     const dir = path.join(parent, "kit");
     earlierKitIn(dir);
     // The first read finds no fonts.json, as between a run's last move and
     // the removal of its list of moves; the second finds it in place.
     let misses = 1;
-    fs.readFileSync = (file, ...rest) => {
+    fs.openSync = (file, ...rest) => {
       if (String(file) === path.join(dir, "fonts.json") && misses-- > 0) throw Object.assign(new Error("ENOENT: no such file or directory"), { code: "ENOENT" });
-      return readFileSync(file, ...rest);
+      return openSync(file, ...rest);
     };
     assert.deepEqual(earlierKit(dir), { files: ["acme-400.woff2"] });
     assert.equal(misses, -1, "fonts.json was read twice");
   } finally {
-    fs.readFileSync = readFileSync;
+    fs.openSync = openSync;
     fs.rmSync(parent, { recursive: true, force: true });
   }
 });
@@ -1158,9 +1428,11 @@ test("a run that ends well leaves its kit, the user's files, and the part folder
     const ended = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" }).stdout;
     const dead = `.easyfontkit-part-${ended}-0000000a`;
     const live = `.easyfontkit-part-${going.pid}-0000000b`;
-    fs.mkdirSync(path.join(dir, dead));
+    for (const name of [dead, live]) {
+      fs.mkdirSync(path.join(dir, name));
+      fs.writeFileSync(path.join(dir, name, "part.txt"), name);
+    }
     fs.writeFileSync(path.join(dir, dead, "fonts.json"), "{}");
-    fs.mkdirSync(path.join(dir, live));
     // A file of the user's under the name a new font file would take.
     fs.writeFileSync(path.join(dir, "files", "Inter-400.woff2"), "mine");
     await saveKit(dir, (part, own) => {
@@ -1461,11 +1733,13 @@ const scan = require(${JSON.stringify(path.join(lib, "scan.js"))});
 const { describeFont } = require(${JSON.stringify(path.join(lib, "sfnt.js"))});
 const { interAs } = require(${JSON.stringify(path.join(__dirname, "helpers"))});
 let made = null;
-chrome.launch = async () => ({ name: "chrome", sandboxed: false, close: async () => {} });
+chrome.launch = async () => ({ name: "chrome", sandboxed: false, proxy: { refused: [] }, close: async () => {} });
 chrome.openPage = async () => ({ crashing: null, crashed: null, lost: null, close() {} });
 scan.scanPage = async () => made;
 const { makeFontKit } = require(${JSON.stringify(path.join(lib, "kit.js"))});
 const PAGE = "https://www.acme.com/";
+// The name of the page is found with no DNS asked.
+require("node:dns").promises.lookup = async () => [{ address: "93.184.216.34", family: 4 }];
 // Inter under the names given, at the weight given (OS/2's usWeightClass).
 const fontOf = (names, weight) => {
   const font = Buffer.from(interAs({ names }));
@@ -1632,7 +1906,7 @@ test("a run whose folder it was started in is removed while the page is read, wi
       stub,
       `const chrome = require(${JSON.stringify(path.join(lib, "chrome.js"))});
 const scan = require(${JSON.stringify(path.join(lib, "scan.js"))});
-chrome.launch = async () => ({ name: "chrome", sandboxed: false, close: async () => {} });
+chrome.launch = async () => ({ name: "chrome", sandboxed: false, proxy: { refused: [] }, close: async () => {} });
 chrome.openPage = async () => ({ crashing: null, crashed: null, lost: null, close() {} });
 scan.scanPage = async () => {
   require("fs").rmdirSync(process.env.STARTED_IN);
@@ -1672,7 +1946,7 @@ test("a read of the page that lost a style sheet with one of the four errors a c
       stub,
       `const chrome = require(${JSON.stringify(path.join(lib, "chrome.js"))});
 const scan = require(${JSON.stringify(path.join(lib, "scan.js"))});
-chrome.launch = async () => ({ name: "chrome", sandboxed: false, close: async () => {} });
+chrome.launch = async () => ({ name: "chrome", sandboxed: false, proxy: { refused: [] }, close: async () => {} });
 chrome.openPage = async () => ({ crashing: null, crashed: null, lost: null, close() {} });
 scan.scanPage = async () => {
   const face = { familyName: "Liberation Sans", postScriptName: "", custom: false, glyphs: 40, italicGlyphs: 0, weights: { 400: 40 }, stacks: { "Arial, sans-serif": 40 }, nodes: [] };
@@ -1941,34 +2215,32 @@ async function plainSite(t, handle = () => false) {
   return { port: server.address().port, asked, tls: () => tls };
 }
 
-// Chrome tries an http address of a name under a public suffix over https
-// first, and Chrome 156 and 157 turn their HTTPS-First mode on by themselves,
-// which then shows its warning in place of a site that serves plain http
-// only: a run on such a site stopped with "http://... led to https://...,
-// which could not be opened (net::ERR_BLOCKED_BY_CLIENT)". The site here is
-// the test's own server, at a name the browser maps to it, on every port,
-// as the wrapper in the browser's place starts it with
-// --host-resolver-rules, so its tries of https reach a server that speaks
-// plain http alone. The run gives that switch a value of its own, and
-// Chrome reads the last one it is given, so the wrapper's comes after the
-// run's arguments and holds the run's rule as well. The wrapper turns
-// HTTPS-First's own turn-on on too, as Chrome 155 leaves it off, so the
-// test holds on each: the run's --disable-features still leaves it off, as
-// Chrome takes a feature that both switches name as off.
-test("a site that serves plain http only, at a name the browser tries over https first, is read at its http address, also with HTTPS-First's own turn-on on, as Chrome 156 and 157 have it", { skip: noBrowser || noSignals, timeout: 120_000 }, async (t) => {
+// Chrome by itself tries an http address of a name under a public suffix
+// over https first, and Chrome 156 and 157 turn their HTTPS-First mode on by
+// themselves, which then shows its warning in place of a site that serves
+// plain http only: a run on such a site stopped with "http://... led to
+// https://..., which could not be opened (net::ERR_BLOCKED_BY_CLIENT)". The
+// run turns both off, so the address is asked for over http as it is
+// written. The site here is the test's own server, which speaks plain http
+// alone, at a name that leads to it on port 80 and on port 443 (web.js), so
+// a try of https would reach it, and is counted. The wrapper in the
+// browser's place turns HTTPS-First's own turn-on on, as Chrome 155 leaves
+// it off, so the test holds on each: the run's --disable-features still
+// leaves it off, as Chrome takes a feature that both switches name as off.
+test("a site that serves plain http only, at a name Chrome by itself tries over https first, is read at its http address with no try of https, also with HTTPS-First's own turn-on on, as Chrome 156 and 157 have it", { skip: noBrowser || noSignals, timeout: 120_000 }, async (t) => {
   const site = await plainSite(t);
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-http-"));
   t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
   const wrapper = path.join(parent, "chrome");
-  fs.writeFileSync(wrapper, `#!/bin/sh\nexec ${shText(findChrome())} --enable-features=HttpsFirstBalancedModeAutoEnable "$@" ${shText(`--host-resolver-rules=MAP fonts.example.com 127.0.0.1:${site.port}, MAP update.googleapis.com ^NOTFOUND`)}\n`, { mode: 0o755 });
+  fs.writeFileSync(wrapper, `#!/bin/sh\nexec ${shText(findChrome())} --enable-features=HttpsFirstBalancedModeAutoEnable "$@"\n`, { mode: 0o755 });
   const dir = path.join(parent, "kit");
-  const cli = await run(["http://fonts.example.com/", "--out", dir, "--json"], { ...process.env, CHROME_PATH: wrapper });
+  const cli = await run(["http://fonts.example.com/", "--out", dir, "--json"], { ...process.env, CHROME_PATH: wrapper, ...webEnv({ "fonts.example.com:80": site.port, "fonts.example.com:443": site.port }) });
   assert.equal(cli.status, 0, cli.stderr);
   const kit = JSON.parse(cli.stdout);
   assert.equal(kit.url, "http://fonts.example.com/");
   assert.deepEqual([kit.roles.heading.family, kit.roles.body.family], ["Acme Display", "Inter"]);
   assert.deepEqual(fs.readdirSync(dir).sort(), ["FONTS.md", "files", "fonts.css", "fonts.json"]);
-  assert.ok(site.tls() > 0, "the browser tried the address over https first");
+  assert.equal(site.tls(), 0, "the browser tried no https");
   assert.ok(site.asked.includes("fonts.example.com/") && site.asked.includes("fonts.example.com/fonts/inter.woff2"), site.asked.join(" "));
 });
 
@@ -1998,7 +2270,7 @@ test("a page whose connection is closed under the first try is asked for once mo
   let first = true;
   const site = await plainSite(t, (req, res) => {
     if (req.url !== "/") return false;
-    if (first) res.writeHead(302, { location: `https://127.0.0.1:${closing.address().port}/` }).end();
+    if (first) res.writeHead(302, { location: "https://closing.test/" }).end();
     else res.writeHead(200, { "content-type": "text/html" }).end(PAGE["/"].body);
     first = false;
     return true;
@@ -2009,7 +2281,7 @@ test("a page whose connection is closed under the first try is asked for once mo
   const pages = () => site.asked.filter((one) => one === `127.0.0.1:${site.port}/`).length;
   const read = async (name) => {
     const dir = path.join(parent, name);
-    const cli = await run([address, "--out", dir, "--json"]);
+    const cli = await run([address, "--out", dir, "--json"], { ...process.env, ...webEnv({ "closing.test:443": closing.address().port }) });
     assert.equal(cli.status, 0, cli.stderr);
     const kit = JSON.parse(cli.stdout);
     const day = kit.capturedAt.slice(0, 10);
@@ -2142,12 +2414,15 @@ test("a page's WebRTC sends no UDP: a connection the page makes with a STUN serv
 // is kept for 13 seconds and then closed as a run closes it. A browser that
 // was killed leaves the log's list of events open, and it is closed here.
 // The log may hold no name looked up, by Chrome's own DNS client or by any
-// resolver, no connection but to the test's server, no UDP sent, no QUIC
-// session, and no request to another address that got further than the
-// browser itself, where it ends as a request to the port Chrome sends
-// nothing to (net::ERR_UNSAFE_PORT at http://127.0.0.1:9/, where the kit
-// sends Google's accounts and the like) or to update.googleapis.com, which
-// the kit gives no address (net::ERR_NAME_NOT_RESOLVED). UDP_CONNECT alone
+// resolver, no connection but to the kit's proxy, no UDP sent, no QUIC
+// session, and, but for the kit's check that the browser's requests go
+// through that proxy (chrome.js throughProxy) and the icon of the check's
+// addresses, which the proxy answers itself, no request to another address
+// that got further than the browser itself, where it ends as a request to
+// the port Chrome sends nothing to (net::ERR_UNSAFE_PORT at
+// http://127.0.0.1:9/, where the kit sends Google's accounts and the like)
+// or to update.googleapis.com, whose name fails in the browser's own lookup
+// (net::ERR_NAME_NOT_RESOLVED). UDP_CONNECT alone
 // is allowed: Chrome looks whether the machine has a route over IPv6 with a
 // UDP socket it sends nothing through. A Chrome that brings a new request
 // of its own fails this test, and the message names the address, the
@@ -2157,7 +2432,7 @@ test("a page's WebRTC sends no UDP: a connection the page makes with a STUN serv
 // answered.
 // A type of event the log does not know would be read as none at all, so
 // each one read must be in the log's list of types.
-test("the browser of a run asks the network for the page, what the page loads and the site's icon, and for nothing else of its own: it looks up no name, connects to the page's server alone, sends no UDP, starts no QUIC session, and its own requests end inside it", { skip: noBrowser || noSignals, timeout: 120_000 }, async (t) => {
+test("the browser of a run asks the network for the page, what the page loads and the site's icon, and for nothing else of its own: it looks up no name, connects to the kit's proxy alone, sends no UDP, starts no QUIC session, and its own requests end inside it", { skip: noBrowser || noSignals, timeout: 120_000 }, async (t) => {
   const form = `<form action="/sign-up" method="post"><label>Name <input name="name" autocomplete="name"></label><label>Email <input type="email" name="email" autocomplete="email"></label><label>Address <input name="address" autocomplete="street-address"></label><button>Sign up</button></form>`;
   const site = await plainSite(t, (req, res) => {
     if (req.url !== "/form") return false;
@@ -2175,7 +2450,7 @@ test("the browser of a run asks the network for the page, what the page loads an
   let chrome;
   try {
     setTimeLimit(60_000);
-    chrome = await launch({ width: 800, height: 600 });
+    chrome = await launch({ width: 800, height: 600 }, { rule: ruleFor(origin) });
     const cdp = await openPage(chrome, { width: 800, height: 600 });
     await navigate(cdp, `${origin}form`);
     await sleep(13_000);
@@ -2206,14 +2481,17 @@ test("the browser of a run asks the network for the page, what the page loads an
   const alive = of("REQUEST_ALIVE");
   const cancelled = new Set(of("CANCELLED").map((event) => event.source.id));
   assert.ok(begun("REQUEST_ALIVE").some((event) => event.params.url === `${origin}form`), "the log holds the page's own request");
-  assert.ok(begun("TCP_CONNECT_ATTEMPT").some((event) => event.params && event.params.address === `127.0.0.1:${site.port}`), "the log holds the connection to the page's server");
+  const { port, token, refused } = chrome.proxy;
+  assert.deepEqual(refused, [], "the kit's proxy refused nothing");
+  assert.ok(begun("TCP_CONNECT_ATTEMPT").some((event) => event.params && event.params.address === `127.0.0.1:${port}`), "the log holds the connection to the kit's proxy");
+  const own = new RegExp(`^http://(${OWN_NAME.replace(/\./g, "\\.")}|(127\\.0\\.0\\.1|localhost|\\[::1\\]):${port})/(${token}/[1-4]|favicon\\.ico)$`);
   // Everything the log holds that it may not, the requests first, as they
   // name the address that was asked for, each without its query, which can
   // hold a key of Chrome's.
   const found = [];
   for (const begin of begun("REQUEST_ALIVE")) {
     const url = String(begin.params && begin.params.url);
-    if (url.startsWith(origin)) continue;
+    if (url.startsWith(origin) || own.test(url)) continue;
     const end = alive.find((event) => event.phase === 2 && event.source.id === begin.source.id);
     // A log that was cut can hold the beginning of a request and not its
     // end. One to the port Chrome sends nothing to went nowhere either way.
@@ -2224,7 +2502,7 @@ test("the browser of a run asks the network for the page, what the page loads an
   }
   for (const event of begun("DNS_TRANSACTION")) if (event.params && event.params.hostname) found.push(`looked up ${event.params.hostname} (query type ${event.params.query_type})`);
   for (const event of begun("HOST_RESOLVER_MANAGER_JOB")) if (event.params && event.params.host) found.push(`had ${event.params.host} looked up`);
-  for (const event of begun("TCP_CONNECT_ATTEMPT")) if (!event.params || event.params.address !== `127.0.0.1:${site.port}`) found.push(`connected to ${event.params && event.params.address}`);
+  for (const event of begun("TCP_CONNECT_ATTEMPT")) if (!event.params || event.params.address !== `127.0.0.1:${port}`) found.push(`connected to ${event.params && event.params.address}`);
   // A connected socket's address is in its UDP_CONNECT event, an
   // unconnected one's in the send event itself.
   for (const name of ["UDP_BYTES_SENT", "UDP_SEND_ERROR"]) {
@@ -2424,14 +2702,16 @@ test("a web font whose file the browser asked for and did not get while the page
   }
 });
 
-test("a web font the browser refuses, one from another site whose server sends no CORS header or one the page's own Content-Security-Policy keeps out, is named with its file's address, and a note says the browser refused it, with no advice to try again later", { skip: noBrowser }, async () => {
-  // Another site: a server on another port is another origin. It sends the
-  // same font once without a CORS header and once with one.
+test("a web font the browser refuses, one from another site whose server sends no CORS header or one the page's own Content-Security-Policy keeps out, is named with its file's address, and a note says the browser refused it, with no advice to try again later", { skip: noBrowser }, async (t) => {
+  // Another site, which sends the same font once without a CORS header and
+  // once with one.
   const farFont = interAs({ names: { 1: "Far Font", 2: "Regular", 4: "Far Font", 6: "FarFont-Regular" } });
   const far = await serve({
     "/far.ttf": { type: "font/ttf", body: farFont },
     "/far-allowed.ttf": { type: "font/ttf", headers: { "access-control-allow-origin": "*" }, body: farFont },
   });
+  far.origin = "http://far.test";
+  onTheWeb(t, { "far.test:80": far.port });
   const page = (src, head = "") => `<!doctype html><html><head><title>Refused</title>${head}<style>
       @font-face { font-family: "Far Font"; src: url("${far.origin}/${src}") format("truetype"); }
       @font-face { font-family: "Kept Out"; src: url("/kept.ttf") format("truetype"); }
@@ -2484,13 +2764,15 @@ test("a web font the browser refuses, one from another site whose server sends n
   }
 });
 
-test("a web font from another site whose server answers with an error and sends no CORS header, as error pages often come, gets a note with that error, not one that says the browser refused it", { skip: noBrowser }, async () => {
+test("a web font from another site whose server answers with an error and sends no CORS header, as error pages often come, gets a note with that error, not one that says the browser refused it", { skip: noBrowser }, async (t) => {
   // Another site that is down for a while, as its error pages come without
   // the header CORS asks for, and one that sends that header with its error.
   const far = await serve({
     "/busy.ttf": { status: 503, body: "<h1>Service Unavailable</h1>" },
     "/gone.ttf": { status: 404, headers: { "access-control-allow-origin": "*" }, body: "<h1>Not Found</h1>" },
   });
+  far.origin = "http://far.test";
+  onTheWeb(t, { "far.test:80": far.port });
   const { server, origin } = await serve({
     "/": {
       body: `<!doctype html><html><head><title>Busy</title><style>
@@ -2527,11 +2809,13 @@ test("a web font from another site whose server answers with an error and sends 
   }
 });
 
-test("a font file from another site with no CORS header that the page also preloads without crossorigin is in the kit from that preload, with no note that it was not usable, and its family's note says the browser refused it to the page's @font-face rule, not that it came too late", { skip: noBrowser }, async () => {
+test("a font file from another site with no CORS header that the page also preloads without crossorigin is in the kit from that preload, with no note that it was not usable, and its family's note says the browser refused it to the page's @font-face rule, not that it came too late", { skip: noBrowser }, async (t) => {
   // The preload is not held to CORS, so the browser gets the file, while
   // the @font-face rule's own request for that address is refused.
   const farFont = interAs({ names: { 1: "Far Font", 2: "Regular", 4: "Far Font", 6: "FarFont-Regular" } });
   const far = await serve({ "/far.ttf": { type: "font/ttf", body: farFont } });
+  far.origin = "http://far.test";
+  onTheWeb(t, { "far.test:80": far.port });
   const { server, origin } = await serve({
     "/": {
       body: `<!doctype html><html><head><title>Preloaded</title>
@@ -2746,7 +3030,7 @@ test("a style sheet a script built and gave new text once the browser had told i
     },
   });
   setTimeLimit(60_000);
-  const chrome = await launch({ width: 1600, height: 900 });
+  const chrome = await launch({ width: 1600, height: 900 }, { rule: ruleFor(`${origin}/`) });
   let cdp;
   try {
     cdp = await openPage(chrome, { width: 1600, height: 900 });
@@ -2801,7 +3085,7 @@ test("a page that replaces String.prototype.replace and slice, Object.values and
     },
   });
   setTimeLimit(60_000);
-  const chrome = await launch({ width: 1600, height: 900 });
+  const chrome = await launch({ width: 1600, height: 900 }, { rule: ruleFor(`${origin}/`) });
   let cdp;
   try {
     cdp = await openPage(chrome, { width: 1600, height: 900 });
@@ -2847,7 +3131,7 @@ test("a page that gives its document a title by a getter of its own, or replaces
     "/inter.woff2": { type: "font/woff2", body: fixture("inter-latin-400.woff2") },
   });
   setTimeLimit(60_000);
-  const chrome = await launch({ width: 1600, height: 900 });
+  const chrome = await launch({ width: 1600, height: 900 }, { rule: ruleFor(`${origin}/`) });
   let cdp;
   try {
     cdp = await openPage(chrome, { width: 1600, height: 900 });

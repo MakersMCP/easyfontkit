@@ -129,4 +129,4 @@ function licenseOf(raw, { source = "", listed = null } = {}) {
   return { status: "unknown", name: "", url: "", maker, basis: "nothing in the file or where it came from says how it is licensed" };
 }
 
-module.exports = { licenseOf, sourceOf, hostOf, redact, redactUrl, SOURCE_NAMES, OPEN_LIBRARIES, PAID_SERVICES };
+module.exports = { licenseOf, sourceOf, hostOf, redact, redactUrl, openId, SOURCE_NAMES, OPEN_LIBRARIES, PAID_SERVICES };

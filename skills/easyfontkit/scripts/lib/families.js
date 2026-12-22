@@ -647,8 +647,9 @@ function buildFamilies(scan) {
   // The font files that came and were not usable font files (scan.skipped),
   // as a page a server sent in a font's place, an empty file or one cut
   // short, by address or key: they did load, and another run gets the same.
-  // One the server answered with an error, or the browser refused, did not.
-  const unusable = new Set(skipped.filter((skip) => !/^the (server answered|browser refused) /.test(skip.reason)).map((skip) => bare(skip.url)));
+  // One the server answered with an error, one the browser refused and one
+  // the kit's proxy kept from it did not.
+  const unusable = new Set(skipped.filter((skip) => !skip.outside && !/^the (server answered|browser refused) /.test(skip.reason)).map((skip) => bare(skip.url)));
   // A family named as the CSS names it, for one of its files that was not
   // read or did not load.
   const cssFamily = (name) => familyAs(name);

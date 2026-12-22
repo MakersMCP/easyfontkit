@@ -3,14 +3,20 @@
 // The browser: a Chrome, Chromium, Edge or Brave already on this machine,
 // started headless with a throwaway profile and driven over the DevTools
 // protocol on a pipe, its file descriptors 3 and 4. It opens no port, so no
-// other program on the machine can read or drive it. No browser is
+// other program on the machine can read or drive it. Everything it asks the
+// network for goes through the kit's own proxy (lib/proxy.js), which holds
+// each request to the run's rule for addresses (lib/rule.js). No browser is
 // downloaded, and the one started downloads none of its components.
 
+const crypto = require("crypto");
+const dgram = require("dgram");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { spawn } = require("child_process");
 const { timeLeft, sleep } = require("./time");
+const { startProxy, keyOf, OWN_NAME } = require("./proxy");
+const { REPORTS_HOST, UNRESOLVED } = require("./rule");
 const { NOTHING, SHORT, chromePlace, findChrome, cannotStart, couldNotStart, endedEarly, worded, ownSandbox, lowLimits } = require("./programs");
 const { wholePath } = require("./program");
 const { cut } = require("./params");
@@ -501,14 +507,15 @@ function stoppedAnswering(name, err) {
 // not fit. Chrome is given its profile as its temp folder when that leaves
 // room for the socket, so anything else it leaves there when it is closed
 // soon after it starts goes with the profile too. Else it is given the
-// run's temp folder, and when that leaves no room either, its profile as
-// ".", the folder it starts in, which leaves room however long the path is.
+// run's temp folder, and when that leaves no room either, or the first bytes
+// of a download would go there (downloadLine()), its profile as ".", the
+// folder it starts in, which leaves room however long the path is.
 const fits = (folder) => Buffer.byteLength(folder) + 1 + 32 + 16 <= 107;
 function tempOf(profile, temp) {
   const named = TEMP_NAMES.filter((name) => process.env[name] && !path.isAbsolute(process.env[name]));
   const env = Object.fromEntries(named.map((name) => [name, path.resolve(process.env[name])]));
   if (process.platform === "darwin" || process.platform === "win32") return env;
-  return { ...env, TMPDIR: fits(profile) ? profile : fits(temp) ? temp : "." };
+  return { ...env, TMPDIR: fits(profile) ? profile : fits(temp) && downloadLine(path.join(profile, "Downloads")) ? temp : "." };
 }
 
 // Chrome writes the first bytes of a file a page starts to download before
@@ -519,11 +526,15 @@ function tempOf(profile, temp) {
 // (XDG_CONFIG_HOME, ~/.config by default), the browser is given a config
 // folder in its profile, whose user-dirs.dirs names a Downloads folder in
 // the profile, which goes with it. That folder links to every other entry
-// of the user's own config folder, so the browser reads the user's font,
-// proxy and other settings as before. The links are removed with the
-// profile, and what they lead to stays. Gives what to add to the browser's
-// environment, and keeps the names it makes in `made`, by the folder's path
-// in the profile.
+// of the user's own config folder, so the browser reads the user's font and
+// other settings as before. The links are removed with the profile, and
+// what they lead to stays. Gives what to add to the browser's environment,
+// and keeps the names it makes in `made`, by the folder's path in the
+// profile.
+//
+// The Preferences do not name that folder for it: with
+// download.default_directory set to another folder, Chrome 155 still wrote
+// those bytes in the one user-dirs.dirs names.
 function downloadsIn(profile, made) {
   if (process.platform === "darwin" || process.platform === "win32") return {};
   const config = path.resolve(profile, "config");
@@ -549,19 +560,33 @@ function downloadsIn(profile, made) {
       // Left out.
     }
   }
-  // The path in quotes, with a backslash before a quote, a backslash, a $
-  // or a backquote, as the file is read.
-  fs.writeFileSync(path.join(config, "user-dirs.dirs"), `XDG_DOWNLOAD_DIR="${downloads.replace(/["\\$`]/g, (c) => `\\${c}`)}"\n`);
+  fs.writeFileSync(path.join(config, "user-dirs.dirs"), downloadLine(downloads) || NO_DOWNLOADS);
   return { XDG_CONFIG_HOME: config };
 }
 
-// The browser's WebRTC sends UDP only through a proxy that carries UDP;
-// with no proxy and behind an HTTP proxy the browser was seen to send none
-// (Chrome 155). With Chrome's default, a page that made an RTCPeerConnection
-// had it send STUN requests to any address and port the page named, this
-// machine's own too, from sockets bound to no address. The switch the
-// browser is started with keeps WebRTC's UDP to a proxy that carries UDP
-// (see launch), and so does the profile's Preferences
+// The line of user-dirs.dirs that names a download folder: its path in
+// quotes, with a backslash before a quote, a backslash, a $ or a backquote,
+// as the file is read. The browser reads the file by lines, 511 bytes at
+// most at a time, and has no form for a line feed in a path. A path that
+// has one, or that makes the line longer, was cut there, and the browser
+// wrote the first bytes of a download in the folder the part it kept names,
+// outside the profile: null for such a path. The file then names a folder
+// that no program can make (NO_DOWNLOADS), and the browser writes those
+// bytes in its temp folder, which is its profile then (tempOf()).
+const LINE_MOST = 511;
+function downloadLine(folder) {
+  const line = `XDG_DOWNLOAD_DIR="${folder.replace(/["\\$`]/g, (c) => `\\${c}`)}"\n`;
+  return folder.includes("\n") || Buffer.byteLength(line) > LINE_MOST ? null : line;
+}
+const NO_DOWNLOADS = 'XDG_DOWNLOAD_DIR="/dev/null/Downloads"\n';
+
+// The browser's WebRTC sends UDP only through a proxy that carries UDP,
+// which the kit's does not, so it sends none (Chrome 155). With Chrome's
+// default, a page that made an RTCPeerConnection had it send STUN requests
+// to any address and port the page named, this machine's own too, from
+// sockets bound to no address. The switch the browser is started with keeps
+// WebRTC's UDP to a proxy that carries UDP (see startBrowser), and so does
+// the profile's Preferences
 // (webrtc.ip_handling_policy), with no handling of its own for any site
 // (webrtc.ip_handling_url, an empty list), as easybrandkit writes them: a
 // Chrome policy that recommends WebRTC's handling for some sites alone
@@ -602,13 +627,18 @@ function preferencesIn(profile, made) {
 // did with it. Chrome reads one value of --disable-features, the last one
 // it is given, so all of them go in the one (see launch).
 const FEATURES_OFF = [
-  // Chrome tries an http address on port 80 of a name under a public suffix
-  // over https first, and Chrome 156 and 157 turn their HTTPS-First mode on
-  // by themselves, which then shows its warning in place of a site that
-  // serves no https: a run on a site that serves plain http only stopped
-  // with net::ERR_BLOCKED_BY_CLIENT. With that turn-on left off, as Chrome
-  // 155 has it, the browser reads such a site over http once its try of
-  // https fails.
+  // An http address is asked for over http, as it is written. Chrome tries
+  // one on port 80 of a name under a public suffix over https first, on port
+  // 443, an address the run was not given: at a name that leads to this
+  // machine or a private network the run's rule refuses it, and the kit's
+  // notes would name it as one the page asked for. A site that wants https
+  // sends its visitors there itself, and a name the browser takes only over
+  // https (HSTS) is still asked for over https.
+  "HttpsUpgrades",
+  // Chrome 156 and 157 turn their HTTPS-First mode on by themselves, which
+  // then shows its warning in place of a site that serves no https: a run on
+  // a site that serves plain http only stopped with
+  // net::ERR_BLOCKED_BY_CLIENT.
   "HttpsFirstBalancedModeAutoEnable",
   // A page that asked whether a screen to cast to was there had the browser
   // open sockets on every network of the machine to look for Cast and DIAL
@@ -683,18 +713,13 @@ const FEATURES_OFF = [
 // profile is a temp folder; the user's own home and browser are untouched.
 // The browser asks for the page and for what the page loads, for the icon
 // the page names, or of the page's own host for /favicon.ico where it names
-// none, and, for an http address on port 80 of a name under a public
-// suffix, for its https address first (see FEATURES_OFF); and, when a site's
-// server leaves a certificate of its
-// chain out, for that certificate at the address the site's certificate
-// names. What Chrome asks of Google's servers by itself is turned off or
-// ends inside the browser, each request by a switch below, by a feature
-// left off (FEATURES_OFF) or by the throwaway profile's settings
-// (preferencesIn), where it is said what the request was; behind a proxy
-// that the desktop's settings name, or that a PAC file named in auto_proxy
-// or AUTO_PROXY gives, or that the browser finds as wpad when that variable
-// is set but empty, the name its report of use goes to is handed to that
-// proxy (see --host-resolver-rules below).
+// none, and, when a site's server leaves a certificate of its chain out, for
+// that certificate at the address the site's certificate names, all of it
+// through the kit's proxy, which holds each request to the run's rule. What
+// Chrome asks of Google's servers by itself is turned off or ends inside the
+// browser, each request by a switch below, by a feature left off
+// (FEATURES_OFF) or by the throwaway profile's settings (preferencesIn),
+// where it is said what the request was.
 // Chrome's component updater is off, and sent to a port Chrome refuses to
 // send to (net::ERR_UNSAFE_PORT) besides, so it downloads nothing during a
 // run: a download it had begun when a run ends early, as on an error page,
@@ -717,11 +742,16 @@ const FEATURES_OFF = [
 // own reason; and one that ended before it answered, with what it printed
 // and how it ended. The system can also be short of what it takes to start
 // one, as file descriptors.
-async function launch({ width, height }) {
+//
+// rule is the run's rule for the addresses the browser may reach (see
+// rule.js ruleFor), which the kit's proxy holds each of its requests to; a
+// browser launched with none opens no web page. The proxy is started before
+// anything of the browser is made, and stops with it.
+async function launch(size, { rule = null } = {}) {
   const place = chromePlace();
   if (!place) throw new Error(NOTHING);
   if (place.what) throw new Error(cannotStart(place));
-  const { file: binary, name } = place;
+  const { name } = place;
   const variable = tempVariable();
   // The temp folder by its whole path: a relative TMPDIR names a folder in
   // the one easyfontkit was started in, and the browser starts in its
@@ -741,6 +771,24 @@ async function launch({ width, height }) {
   // it goes on PATH, so no other way to it can bring one in.
   const parted = (what, folder) => new Error(`${name} did not start: ${what}, ${folder}, has a ${path.delimiter} in it, which parts the folders of PATH, so the stand-ins that keep a site from starting a program of this machine could not come first on the browser's PATH. Set TMPDIR to a folder whose path has none.`);
   if (STAND_INS && temp.includes(path.delimiter)) throw parted("the temp folder's path", temp);
+  let proxy;
+  try {
+    proxy = await startProxy(rule);
+  } catch (err) {
+    throw new Error(`${name} did not start: easyfontkit could not start the proxy the browser's requests go through, on 127.0.0.1${SHORT[err.code] ? `, as ${SHORT[err.code]}` : `: ${worded(err)}`}.`);
+  }
+  try {
+    return { ...(await startBrowser(place, { ...size, temp, variable, parted, proxy })), rule };
+  } catch (err) {
+    proxy.close();
+    throw err;
+  }
+}
+
+// The browser of launch(), at place, started with a profile in the temp
+// folder temp and with proxy as its proxy.
+async function startBrowser(place, { width, height, temp, variable, parted, proxy }) {
+  const { file: binary, name } = place;
   // A profile that cannot be made, as in a temp folder that is not there, may
   // not be written in or is full, or for want of file descriptors, stops the
   // run before the browser is started, and so do stand-ins the temp folder's
@@ -756,7 +804,7 @@ async function launch({ width, height }) {
   } catch (err) {
     throw unmade(err);
   }
-  const started = { child: null, profile, singleton: "", crashHandler: null, made: { "": [] } };
+  const started = { child: null, profile, singleton: "", crashHandler: null, made: { "": [] }, proxy };
   // A site can send the browser to mailto:, news: or snews:, which Chrome on
   // Linux hands on without asking: over the session bus to the desktop's
   // portal, which opens it with the user's own mail program, and with no
@@ -802,27 +850,6 @@ async function launch({ width, height }) {
     throw parted("the path of the stand-ins' folder", standing);
   }
   const browserEnv = { ...wholePath({ ...process.env, ...tempOf(profile, temp) }, { first: standing ? [standing] : [] }), ...config, BREAKPAD_DUMP_LOCATION: path.join(profile, "Crash Reports") };
-  // Behind a proxy that the environment names, the browser hands a name to
-  // the proxy, and the resolver rule that fails the name of its report of
-  // use (see --host-resolver-rules below) never sees it: the report went to
-  // the proxy in the runs where Chrome made it, and a page on that host was
-  // read through the proxy. So that name goes in the browser's no_proxy,
-  // after the entries Chrome would have read. Chrome reads no_proxy for a
-  // proxy named in http_proxy, https_proxy, all_proxy or SOCKS_SERVER, each
-  // in either case, and with that name in it such a proxy was asked for
-  // nothing on that host. It reads no_proxy before NO_PROXY, and keeps a
-  // no_proxy that is set but empty and then ignores NO_PROXY, so NO_PROXY
-  // goes. It matches an entry as the end of a host's name, so a host whose
-  // name ends so, as xupdate.googleapis.com, is asked for without the proxy
-  // too. It reads no_proxy for no other proxy: not for one that a PAC file
-  // named in auto_proxy (Chrome reads it in either case, as the others)
-  // gives, which it takes before a proxy that http_proxy names beside it,
-  // nor for one looked for as wpad when auto_proxy or AUTO_PROXY is set but
-  // empty, where the browser asked the machine's resolver for wpad (all
-  // seen on Chrome 155).
-  const own = browserEnv.no_proxy !== undefined ? browserEnv.no_proxy : browserEnv.NO_PROXY;
-  browserEnv.no_proxy = [own, "update.googleapis.com"].filter(Boolean).join(",");
-  delete browserEnv.NO_PROXY;
   if (STAND_INS) {
     delete browserEnv.DISPLAY;
     delete browserEnv.WAYLAND_SOCKET;
@@ -859,9 +886,7 @@ async function launch({ width, height }) {
         // network that closed a run's connections (see FEATURES_OFF).
         "--disable-background-networking",
         // No HTTP/3: with it, the browser tried the page's host over UDP on
-        // port 443 beside its connection over TCP. A page's own WebTransport
-        // still opens a QUIC session with the host and port the page names
-        // (seen on Chrome 155, with this switch as without it).
+        // port 443 beside its connection over TCP.
         "--disable-quic",
         // Chrome asks Google which accounts are signed in
         // (https://accounts.google.com/ListAccounts), and no switch was
@@ -884,48 +909,47 @@ async function launch({ width, height }) {
         // 73 s and 179 s after the start in a browser kept that long, each
         // time ended so.
         "--gcm-checkin-url=http://127.0.0.1:9/",
-        // As it closes (seen on Chrome 155 and 158), and five minutes after
-        // it started (seen on Chrome 158), Chrome reports to Google that it
-        // was used (https://update.googleapis.com/service/update2/json), and
-        // no switch, feature or preference stops that. On Chrome 155 the
-        // report as it closed came in some runs only: in none of 10 runs of
-        // one series, in 6 of 16 of another. With this rule the browser finds
-        // no address for that name, so the request ends inside it with
-        // net::ERR_NAME_NOT_RESOLVED. A page that asks that host for
-        // something gets the same answer. A proxy that http_proxy,
-        // https_proxy, all_proxy or SOCKS_SERVER names is not asked for that
-        // name (see no_proxy above). Behind a proxy that the desktop's
-        // settings name (seen with GNOME's on Chrome 155), or that a PAC
-        // file named in auto_proxy or AUTO_PROXY gives, or that the browser
-        // finds as wpad when that variable is set but empty, the browser
-        // hands the name to that proxy, and a page on that host is read
-        // through the proxy. Behind the desktop's proxy, in the runs where
-        // Chrome makes its report, the report goes through that proxy to
-        // Google. Behind the proxy of a PAC file that one of those variables
-        // names, the report Chrome 155 began as it closed (in 4 of 12 runs of
-        // one series, 5 of 12 of another, 4 of 12 of a third) fetched the PAC
-        // file anew within 3 ms and was still waiting to put it to use when it
-        // was cancelled 9 to 16 ms after it began, as the browser closed, so
-        // only the browser's close kept it from that proxy. Behind a proxy
-        // found as wpad the report did the same: it began as the browser
-        // closed in 7 of 12 runs with auto_proxy set but empty and in 3 of 12
-        // with AUTO_PROXY, fetched wpad.dat anew within 15 ms and was
-        // cancelled 10 to 50 ms after it began, still waiting to put it to
-        // use. No switch was found that covers any of them
-        // (--proxy-bypass-list counts only beside --proxy-server), and the kit
-        // adds none: --no-proxy-server would take away the user's proxy, which
-        // the browser keeps on purpose (see downloadsIn). ^NOTFOUND is the
-        // word Chrome's rules fail a name with. Chrome reads one value of this
-        // switch as well, the last one it is given, so a program in the
-        // browser's place that gives its own after these arguments has to
-        // carry this rule in it.
-        "--host-resolver-rules=MAP update.googleapis.com ^NOTFOUND",
+        // Every request through the kit's proxy but those for one host (see
+        // below), this machine's own addresses' too, which the browser
+        // otherwise sends past a proxy (<-loopback> takes them off its list
+        // of addresses that go past it). These switches come before every
+        // proxy the environment or the desktop names, which the browser does
+        // not use.
+        //
+        // One host goes past the proxy, the one Chrome's own reports go to
+        // (REPORTS_HOST in rule.js). As it closes (seen on Chrome 155 and
+        // 158), and five minutes after it started (seen on Chrome 158),
+        // Chrome reports to Google that it was used
+        // (https://update.googleapis.com/service/update2/json), and no
+        // switch, feature or preference stops that. On Chrome 155 the report
+        // as it closed came in some runs only: in none of 10 runs of one
+        // series, in 6 of 16 of another. Past the proxy the browser looks the
+        // name up itself, and its lookup fails every name (see below), so the
+        // report ends inside the browser with net::ERR_NAME_NOT_RESOLVED and
+        // nothing is sent. The same holds for whatever a page asks that host
+        // for, and the run's rule takes no address on it.
+        `--proxy-server=http://127.0.0.1:${proxy.port}`,
+        `--proxy-bypass-list=<-loopback>;${REPORTS_HOST}`,
+        // The browser looks no name up itself: the kit's proxy looks each up
+        // with the run's own lookup (see rule.js), so every name fails in the
+        // browser but 127.0.0.1, the proxy's own address. With its own
+        // lookup, a page's WebRTC has it look up the names the page gives as
+        // the remote addresses of a connection, past the proxy: a name under
+        // .local by mDNS on each of this machine's networks, and any other
+        // by the system's resolver. ^NOTFOUND is the word Chrome's rules fail
+        // a name with. Chrome reads one value of this switch as well, the
+        // last one it is given, so a program in the browser's place that
+        // gives its own after these arguments has to carry this rule in it.
+        "--host-resolver-rules=MAP * ^NOTFOUND, EXCLUDE 127.0.0.1",
         // Chrome reads one value of this switch, the last one it is given,
         // so every feature left off is in the one (see FEATURES_OFF).
         `--disable-features=${FEATURES_OFF.join(",")}`,
-        // WebRTC sends UDP only through a proxy that carries UDP; with no
-        // proxy and behind an HTTP proxy the browser was seen to send none
-        // (see preferencesIn).
+        // WebRTC sends UDP around a proxy, so it may send none that does not
+        // go through one, and the kit's proxy takes none (see preferencesIn,
+        // and udpPastProxy, which checks it before any page is opened). Its
+        // TURN over TCP goes through the proxy, and so does a page's
+        // WebTransport, which has no way through an HTTP proxy and opens no
+        // connection.
         "--webrtc-ip-handling-policy=disable_non_proxied_udp",
         // Chrome refuses to start as root without it (a container, a CI box).
         ...(process.getuid && process.getuid() === 0 ? ["--no-sandbox"] : []),
@@ -1013,6 +1037,7 @@ async function launch({ width, height }) {
     open.delete(started);
     started.singleton = started.singleton || singletonOf(profile);
     removeProfile(started, 10, 100);
+    proxy.close();
   };
   // A page cannot make the browser save a file: a download it starts, by a
   // link, a script or a frame that goes to an attachment, is refused, and the
@@ -1027,14 +1052,22 @@ async function launch({ width, height }) {
   // time is told by the clock, as on a busy machine a wait takes longer than
   // it asks. A browser that answers that it does not take it is not used, as
   // a page could save files through it.
+  //
+  // Then, before any page is opened, the browser shows that everything it
+  // asks for comes to the kit's proxy, in what is left of that time (see
+  // throughProxy).
   const wait = beforeReading();
-  const how = await Promise.race([
-    pipe.send("Browser.setDownloadBehavior", { behavior: "deny" }, wait).then(
-      () => "started",
-      (err) => (err.timedOut ? "slow" : err.closed ? "quit" : { refused: err.message }),
-    ),
-    ended.then(() => "quit"),
-  ]);
+  const until = Date.now() + wait;
+  const answer = (asked, refused) =>
+    Promise.race([
+      asked.then(
+        (missed) => (missed ? { missed } : "started"),
+        (err) => (err.timedOut ? "slow" : err.closed ? "quit" : { [refused]: err.message }),
+      ),
+      ended.then(() => "quit"),
+    ]);
+  let how = await answer(pipe.send("Browser.setDownloadBehavior", { behavior: "deny" }, wait).then(() => null), "refused");
+  if (how === "started") how = await answer(throughProxy(pipe, proxy, () => Math.max(1_000, until - Date.now())), "unchecked");
   if (how !== "started") {
     // How it ended, and all it printed as it ended, a second at most: a
     // pipe can close a moment before the browser ends, and helpers it
@@ -1051,6 +1084,8 @@ async function launch({ width, height }) {
     // One that quit did not start; one still starting is slow.
     if (how === "quit") throw new Error(failure ? couldNotStart(place, failure) : endedEarly(place, { stderr: stderr(), stdout: stdout(), code, signal, closed: !byItself }));
     if (how === "slow") throw tooSlow(name, "start", wait);
+    if (how.missed) throw new Error(missedProxy(how.missed, proxy));
+    if (how.unchecked) throw new Error(`${name} refused easyfontkit's check that its requests go through easyfontkit's proxy (${how.unchecked}), so no kit was made: a page could have it reach an address easyfontkit does not open. Point CHROME_PATH at another browser.`);
     throw new Error(`${name} cannot be told to refuse the downloads a page starts (${how.refused}), so no kit was made: a site could save files on this machine through it. Point CHROME_PATH at another browser.`);
   }
   started.singleton = singletonOf(profile);
@@ -1062,7 +1097,194 @@ async function launch({ width, height }) {
   // installed as a snap or a Flatpak does, also when a launcher by another
   // name started it, which may not take the stand-ins or the bus it was
   // started with.
-  return { name, pipe, close, sandboxed: ownSandbox(binary, processes.map(({ pid }) => pid)) };
+  // proxy: the kit's proxy, with what it refused (see proxyNotes).
+  return { name, pipe, close, sandboxed: ownSandbox(binary, processes.map(({ pid }) => pid)), proxy };
+}
+
+// The browser sends its requests through the kit's proxy, as it is started
+// to (see startBrowser): asked before any page is opened, in a tab of its
+// own, with four addresses the proxy answers itself, by a word of its own in
+// their paths: a name under .invalid, which no DNS answers, and this
+// machine's 127.0.0.1, localhost and [::1] on the proxy's own port. Each
+// has to come to the proxy as a request for the whole address, as a
+// browser sends a proxy. One that comes to the proxy's port as an address
+// of its own came past the proxy, and one that does not come went
+// elsewhere: a Chrome policy (ProxyMode, ProxySettings, ProxyBypassList) or
+// a program that starts the browser with switches of its own can make it do
+// that. Then, in the same tab, the browser's WebRTC is to send no UDP (see
+// udpPastProxy). null when all of it holds, else the first that did not:
+// its number and what the browser said of it, { udp }, or { deaf } for a
+// check of the browser's WebRTC that could not be made. left gives the
+// milliseconds a call has.
+//
+// An address the proxy did not see, whose ask the browser answered with one
+// of CLOSED_UNDER, is asked once more in the same tab, at once: its
+// connection was closed before the request reached the proxy, as Chrome
+// closes its own connections, which Chrome 158 still did once as it
+// started, at about the time of this check, on the hosted service's
+// machine. Only a request the proxy saw passes. A request that came past
+// the proxy is answered otherwise (seen on Chrome 155: the proxy's empty
+// 400 as net::ERR_HTTP_RESPONSE_CODE_FAILURE, the rest as
+// net::ERR_NAME_NOT_RESOLVED), so it is not asked again.
+async function throughProxy(pipe, proxy, left) {
+  const addresses = [`http://${OWN_NAME}/${proxy.token}/1`, `http://127.0.0.1:${proxy.port}/${proxy.token}/2`, `http://localhost:${proxy.port}/${proxy.token}/3`, `http://[::1]:${proxy.port}/${proxy.token}/4`];
+  const { targetId } = await pipe.send("Target.createTarget", { url: "about:blank", background: true }, left());
+  let cdp = null;
+  try {
+    const { sessionId } = await pipe.send("Target.attachToTarget", { targetId, flatten: true }, left());
+    cdp = pipe.session(sessionId);
+    // A browser whose connection to the proxy gets no answer, as behind a
+    // firewall that drops it, waits for as long as the system tries, two
+    // minutes and more on Linux: once it has asked for the first address,
+    // a proxy that has taken no connection at all in 15 s is one it cannot
+    // reach.
+    let first;
+    const askedFirst = new Promise((resolve) => (first = resolve));
+    cdp.on("Network.requestWillBeSent", ({ request }) => request && request.url === addresses[0] && first());
+    await cdp.send("Network.enable", { maxTotalBufferSize: 0, maxResourceBufferSize: 0 }, left());
+    // One ask of the address numbered n: what the browser answers, or null
+    // for a proxy that took no connection in its time.
+    const ask = async (n, address) => {
+      const navigating = cdp.send("Page.navigate", { url: address }, left());
+      navigating.catch(() => {});
+      let timer;
+      const none = n > 1 ? new Promise(() => {}) : askedFirst.then(() => new Promise((resolve) => (timer = setTimeout(resolve, PROXY_CONNECT_WAIT)))).then(() => (proxy.accepted ? navigating : null));
+      return Promise.race([navigating, none]).finally(() => clearTimeout(timer));
+    };
+    for (const [at, address] of addresses.entries()) {
+      const n = at + 1;
+      let told = await ask(n, address);
+      if (told && !proxy.through.has(n) && CLOSED_UNDER.has(told.errorText)) told = await ask(n, address);
+      if (!told) return { n, errorText: "", unanswered: PROXY_CONNECT_WAIT };
+      if (!proxy.through.has(n)) return { n, errorText: told.errorText || "" };
+    }
+    return await udpPastProxy(cdp, left);
+  } finally {
+    if (cdp) cdp.close();
+    pipe.send("Target.closeTarget", { targetId }, 5_000).catch(() => {});
+  }
+}
+
+// How long the browser is given to make its first connection to the proxy,
+// once it has asked for the first address of the kit's check.
+const PROXY_CONNECT_WAIT = 15_000;
+
+// How long a datagram the kit sends its own STUN port is waited for: one on
+// this machine's loopback comes at once.
+const OWN_DATAGRAM_WAIT = 2_000;
+
+// Whether the browser's WebRTC sends UDP, which goes around a proxy: asked
+// in the tab of throughProxy, with a STUN server of this machine that the
+// kit listens for itself, until the browser has gathered its ways to reach
+// a peer, and a moment after, or its first datagram comes. Started as the
+// kit starts it, the browser sends none, and gathers in a fraction of a
+// second; a Chrome policy (WebRtcIPHandling) or a program that starts it with
+// switches of its own can turn that back, and then its first STUN packet
+// comes at once. It has the time the start has: a check that gave up after
+// 1.5 s passed such a browser where the machine held it still for longer. The
+// check hears only what reaches that port, so a datagram
+// of the kit's own is sent there first, from a socket of its own: one that
+// does not come, as behind a firewall that drops UDP to 127.0.0.1, would
+// leave it deaf to the browser's packets too. A managed Chrome policy that
+// sets WebRTC's handling for some sites alone (WebRtcIPHandlingUrl) holds
+// for a page of such a site, not for this page of the kit's own, so the
+// check does not tell it: the README's Limits name it. { udp } for a browser
+// that sends UDP, { deaf } for a check that could not be made, the error of
+// a socket that could not listen or true, { odd }, the browser's words, for
+// one it did not carry out, else null.
+async function udpPastProxy(cdp, left) {
+  const udp = dgram.createSocket("udp4");
+  const mark = crypto.randomBytes(16);
+  let packets = 0;
+  let own = false;
+  let came;
+  const ownCame = new Promise((resolve) => (came = resolve));
+  let sent;
+  const past = new Promise((resolve) => (sent = resolve));
+  udp.on("message", (message) => {
+    if (message.equals(mark)) {
+      own = true;
+      came();
+    } else {
+      packets++;
+      sent({});
+    }
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      udp.once("error", reject);
+      udp.bind(0, "127.0.0.1", resolve);
+    });
+  } catch (err) {
+    udp.close();
+    return { deaf: err };
+  }
+  udp.on("error", () => {});
+  try {
+    if (!(await ownDatagram(udp.address().port, mark, ownCame, () => own, Math.min(OWN_DATAGRAM_WAIT, left())))) return { deaf: true };
+    const expression = `(async () => {
+      if (typeof RTCPeerConnection === "undefined") return "none";
+      const peer = new RTCPeerConnection({ iceServers: [{ urls: "stun:127.0.0.1:${udp.address().port}" }] });
+      peer.createDataChannel("easyfontkit");
+      await peer.setLocalDescription(await peer.createOffer());
+      await new Promise((done) => {
+        if (peer.iceGatheringState === "complete") return done();
+        peer.onicegatheringstatechange = () => peer.iceGatheringState === "complete" && done();
+      });
+      peer.close();
+      return "asked";
+    })()`;
+    const { result, exceptionDetails } = await Promise.race([cdp.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, left()), past]);
+    if (!packets) await sleep(50);
+    if (packets) return { udp: true };
+    if (result && (result.value === "none" || result.value === "asked")) return null;
+    return { odd: String((exceptionDetails && ((exceptionDetails.exception || {}).description || exceptionDetails.text)) || "no answer").split("\n")[0].slice(0, 200) };
+  } finally {
+    udp.close();
+  }
+}
+
+// Whether mark, sent to port on 127.0.0.1 from a socket of its own, came
+// (came resolves then, and own() says so) within ms. A datagram that has
+// come by the time ms runs out is read before that is decided: on a busy
+// machine the timer and the datagram can be due at once, and the timer's
+// turn comes first.
+function ownDatagram(port, mark, came, own, ms) {
+  const sender = dgram.createSocket("udp4");
+  sender.on("error", () => {});
+  let timer;
+  const late = new Promise((resolve) => (timer = setTimeout(resolve, ms))).then(() => new Promise((resolve) => setImmediate(resolve)));
+  const sent = new Promise((resolve) => sender.send(mark, port, "127.0.0.1", (err) => (err ? resolve() : null)));
+  return Promise.race([came, late, sent]).then(() => {
+    clearTimeout(timer);
+    sender.close();
+    return own();
+  });
+}
+
+// The end of a run whose browser does not send a request of the kit's
+// check through the kit's proxy, or whose WebRTC the kit could not check
+// (see throughProxy).
+function missedProxy({ n, errorText, udp, deaf, odd, unanswered }, proxy) {
+  const helps = "Lift that policy, or point CHROME_PATH at the browser's own program or at another browser.";
+  if (deaf === true) return "easyfontkit could not check that the browser's WebRTC sends no UDP past its proxy, as a datagram it sent to a port of its own on 127.0.0.1 did not come there, as a firewall of this machine that drops UDP to 127.0.0.1 makes it do, so no kit was made: a browser whose WebRTC sends UDP, as a Chrome policy (WebRtcIPHandling) or a program that starts it with switches of its own can make it do, could have a page send UDP to an address easyfontkit does not open. Let this machine's programs send UDP to 127.0.0.1.";
+  if (deaf) return `No kit was made: easyfontkit could not check that the browser's WebRTC sends no UDP past its proxy, as it could not listen for UDP on 127.0.0.1: ${SHORT[deaf.code] ? `${SHORT[deaf.code]}.` : `${worded(deaf)}. Try again.`}`;
+  if (odd) return `easyfontkit could not check that the browser's WebRTC sends no UDP past its proxy, as the browser did not carry the check out (${odd}), so no kit was made: a page could have such a browser send UDP to an address easyfontkit does not open. Point CHROME_PATH at the browser's own program or at another browser.`;
+  if (udp) return `The browser's WebRTC sends UDP past easyfontkit's proxy, as a Chrome policy (WebRtcIPHandling) or a program that starts it with switches of its own makes it do, so no kit was made: a page could have it send UDP to an address easyfontkit does not open. ${helps}`;
+  // One that gave up on its connection to the proxy, as a browser can on
+  // one that gets no answer, before any reached the proxy, could not
+  // connect to it either.
+  if (errorText === "net::ERR_PROXY_CONNECTION_FAILED" || unanswered || (!proxy.accepted && (errorText === "net::ERR_TIMED_OUT" || errorText === "net::ERR_CONNECTION_TIMED_OUT"))) {
+    const why = unanswered ? `its connection to 127.0.0.1:${proxy.port} got no answer in ${Math.round(unanswered / 1_000)} s` : errorText;
+    return `The browser could not connect to the proxy its requests go through (${why}), so no kit was made. easyfontkit gives it a proxy of its own at 127.0.0.1:${proxy.port}: let the browser connect to 127.0.0.1, which a firewall of this machine can keep it from, and if a Chrome policy or a program that starts it gives it another proxy, lift that policy or point CHROME_PATH at the browser's own program.`;
+  }
+  // An address answered so is one the browser closed the connection of
+  // itself at both asks (see throughProxy), which no browser built to go
+  // past the proxy was seen to do. Not used all the same, as the proxy saw
+  // nothing, but not told as a policy's doing.
+  if (CLOSED_UNDER.has(errorText)) return `easyfontkit could not check that the browser sends its requests through easyfontkit's proxy: the browser closed the connection of the check's request twice before the proxy saw it (${errorText}), as Chrome does when it builds its certificate verifier anew or when an address of this machine changes, so no kit was made. Try again.`;
+  const past = n === 1 ? "The browser does not send its requests through easyfontkit's proxy" : "The browser sends its requests for this machine's own addresses past easyfontkit's proxy";
+  return `${past}, as a Chrome policy (ProxyMode, ProxySettings or ProxyBypassList) or a program that starts it with switches of its own makes it do, so no kit was made: a page could have it reach an address easyfontkit does not open. ${helps}`;
 }
 
 // Every browser still open, killed at once with its helpers and its crash
@@ -1071,6 +1293,7 @@ async function launch({ width, height }) {
 function killBrowsers() {
   const browsers = [...open];
   open.clear();
+  for (const browser of browsers) if (browser.proxy) browser.proxy.close();
   if (!browsers.length) return;
   for (const browser of browsers) {
     browser.singleton = browser.singleton || singletonOf(browser.profile);
@@ -1326,7 +1549,7 @@ function connect(input, output) {
 // shows. Headless Chrome says "HeadlessChrome" in its user agent, and some
 // sites answer that with a stripped page; the tab says "Chrome", as the
 // same browser with a window would.
-async function openPage({ pipe, name }, { width, height }) {
+async function openPage({ pipe, name, proxy = null, rule = null }, { width, height }) {
   const wait = beforeReading();
   const until = Date.now() + wait;
   const left = () => Math.max(1_000, until - Date.now());
@@ -1335,6 +1558,10 @@ async function openPage({ pipe, name }, { width, height }) {
     const { targetId } = await pipe.send("Target.createTarget", { url: "about:blank" }, wait);
     const { sessionId } = await pipe.send("Target.attachToTarget", { targetId, flatten: true }, left());
     cdp = pipe.session(sessionId);
+    // The proxy the tab's requests go through, which navigate tells the page
+    // the kit reads, and the run's rule it holds them to.
+    cdp.proxy = proxy;
+    cdp.rule = rule;
     await cdp.send("Page.enable", {}, left());
     // A page that crashes ends the run at once (crash), as no call to it
     // gets an answer. A browser that does not take the call goes on
@@ -1372,6 +1599,57 @@ async function openPage({ pipe, name }, { width, height }) {
     if (cdp) cdp.close();
     throw err.timedOut ? tooSlow(name, "open a page", wait) : err;
   }
+}
+
+// What Chrome says of a connection that cannot be made, by the system's
+// word for it, as it says it of one of its own: the kit's proxy makes the
+// browser's connections (see proxy.js), and the browser tells one the
+// proxy could not make only as an empty answer or a tunnel that failed.
+const NET_WORDS = {
+  ECONNREFUSED: "net::ERR_CONNECTION_REFUSED",
+  ECONNRESET: "net::ERR_CONNECTION_RESET",
+  ECONNABORTED: "net::ERR_CONNECTION_ABORTED",
+  ETIMEDOUT: "net::ERR_CONNECTION_TIMED_OUT",
+  EHOSTUNREACH: "net::ERR_ADDRESS_UNREACHABLE",
+  ENETUNREACH: "net::ERR_ADDRESS_UNREACHABLE",
+  EHOSTDOWN: "net::ERR_ADDRESS_UNREACHABLE",
+  EADDRNOTAVAIL: "net::ERR_ADDRESS_INVALID",
+  ENOTFOUND: "net::ERR_NAME_NOT_RESOLVED",
+};
+const PROXY_SAID = new Set(["net::ERR_EMPTY_RESPONSE", "net::ERR_TUNNEL_CONNECTION_FAILED"]);
+
+// errorText, what Chrome said of the request for address, or Chrome's word
+// for the connection the kit's proxy could not make for it since it had
+// failed made ones, where Chrome said only that the proxy failed it. An
+// answer that is not HTTP as the proxy reads one (an error of Node's parser,
+// HPE_...), which the browser was told nothing of, is told as Chrome tells
+// such an answer of its own.
+function proxyFailure(proxy, address, errorText, made = 0) {
+  if (!proxy || !PROXY_SAID.has(errorText)) return errorText;
+  let key;
+  try {
+    key = keyOf(new URL(address));
+  } catch {
+    return errorText;
+  }
+  const one = proxy.failed.filter((failed) => failed.n > made && failed.key === key).pop();
+  if (!one) return errorText;
+  return NET_WORDS[one.code] || (/^HPE_/.test(one.code) ? "net::ERR_INVALID_HTTP_RESPONSE" : "net::ERR_CONNECTION_FAILED");
+}
+
+// The notes on the requests the kit's proxy refused while the kit read the
+// page (proxy.refused, see proxy.js): each address once, the first three of
+// them, and how many more there were, at least that many when the proxy did
+// not keep them all (past). One refused because its name was not found is
+// left out: the page's visitors do not reach it either. So are those made
+// before the kit had opened a page, which are the browser's own.
+function proxyNotes(refused = [], past = false) {
+  const named = new Set();
+  const list = refused.filter(({ what, why, page }) => page && why !== UNRESOLVED && !named.has(what) && named.add(what));
+  const notes = list.slice(0, 3).map(({ page, what, why }) => `While easyfontkit read ${page}, the browser asked for ${what}, which ${why}: it was not reached.`);
+  const more = Math.max(0, list.length - 3) + (past ? 1 : 0);
+  if (more > 0) notes.push(`${past ? "At least " : ""}${more} more ${more === 1 ? "address the browser asked for was" : "addresses the browser asked for were"} not reached either.`);
+  return notes;
 }
 
 // The answers of Page.navigate after which the address is asked for once
@@ -1423,6 +1701,7 @@ async function ask(cdp, url) {
 // the first try: the page that comes is read as if it had come at once. A
 // second failure is the run's, as a first one of any other kind is.
 async function navigate(cdp, url) {
+  if (cdp.proxy) cdp.proxy.reading = url;
   let loaded = new Promise((resolve) => cdp.on("Page.loadEventFired", resolve));
   let errorText = await ask(cdp, url);
   if (CLOSED_UNDER.has(errorText)) {
@@ -1463,4 +1742,4 @@ async function currentAddress(cdp) {
   }
 }
 
-module.exports = { findChrome, launch, killBrowsers, connect, openPage, stoppedAnswering, navigate, currentAddress, triedSoFar, handedOut, tempTooLong, GUARD_WORLD, STAND_INS, HANDLERS, CLOSED_UNDER, TEMP_MOST };
+module.exports = { findChrome, launch, killBrowsers, connect, openPage, stoppedAnswering, navigate, currentAddress, triedSoFar, handedOut, tempTooLong, proxyFailure, proxyNotes, downloadLine, GUARD_WORLD, STAND_INS, HANDLERS, CLOSED_UNDER, TEMP_MOST };

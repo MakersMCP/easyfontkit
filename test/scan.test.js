@@ -1070,6 +1070,22 @@ test("the style sheets of the tab's own page that did not load while it was read
   }
 });
 
+test("a style sheet at an address the run does not take is in that list once, with why, whether its tunnel failed, the proxy answered for it or it is still on its way", () => {
+  const { record, lostSheets } = require("../skills/easyfontkit/scripts/lib/scan");
+  const cdp = tab({});
+  const recorded = record(cdp);
+  recorded.page.frame = "main";
+  cdp.tell("Page.frameNavigated", { frame: { id: "main", loaderId: "shown", url: "https://acme.example/" } });
+  const at = (id) => `https://cdn.example:8443/${id}.css`;
+  const ids = ["answered", "coming", "tunnel"];
+  for (const id of ids) cdp.tell("Network.requestWillBeSent", { requestId: id, frameId: "main", loaderId: "shown", type: "Stylesheet", request: { url: at(id) } });
+  cdp.tell("Network.responseReceived", { requestId: "answered", frameId: "main", type: "Stylesheet", response: { status: 403, url: at("answered") } });
+  cdp.tell("Network.loadingFinished", { requestId: "answered" });
+  cdp.tell("Network.loadingFailed", { requestId: "tunnel", type: "Stylesheet", canceled: false, errorText: "net::ERR_TUNNEL_CONNECTION_FAILED" });
+  const outside = "is on port 8443, not 80 or 443";
+  assert.deepEqual(lostSheets(recorded, new Map(ids.map((id) => [at(id), outside]))), ids.map((id) => ({ sheet: at(id), error: "", outside })));
+});
+
 // A browser test can make only net::ERR_CONNECTION_CLOSED, as Chrome 155
 // told a sheet whose server ended its connection; net::ERR_NETWORK_CHANGED
 // came when an address of the machine changed in two steps. So the choice
