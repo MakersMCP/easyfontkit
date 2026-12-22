@@ -730,7 +730,9 @@ function started(before, at, ...asked) {
   assert.equal(run.status, 0, run.stderr);
   return run.stdout.trimEnd().split("\n");
 }
-const NAMELESS = "it is named from the folder the kit runs in, which is gone or has a name that is not UTF-8: give a whole path as --out";
+const unread = (why) => `it is named from the folder the kit runs in, which ${why}: give a whole path as --out`;
+const NAMELESS = unread("has a name that is not UTF-8");
+const GONE = unread("is gone");
 
 test("the start folder is the one the process runs in where none is given", posix, () => {
   const { project } = place();
@@ -742,7 +744,7 @@ test("a name from a start folder that is gone, or whose own name is not UTF-8, i
   const { root, project } = place();
   const way = path.join(root, "way");
   fs.symlinkSync("elsewhere", way);
-  assert.deepEqual(started('cd "$1" && rmdir "$1"', project, "fit", path.join(way, "fit"), way), [NAMELESS, "null", ITSELF]);
+  assert.deepEqual(started('cd "$1" && rmdir "$1"', project, "fit", path.join(way, "fit"), way), [GONE, "null", ITSELF]);
   // A name with the sign such a one is read with is a name as any other.
   const sign = path.join(root, "p\ufffd");
   fs.mkdirSync(sign);
@@ -762,6 +764,18 @@ test("a start folder whose name is not UTF-8 is not taken for the one its name r
   assert.deepEqual(started(`cd "$(printf '%s/p\\377' "$1")"`, root, "fit", path.join(root, "fit")), [NAMELESS, "null"]);
   // The same where the kit names the folder itself.
   assert.equal(judged(bytes.toString("utf8"), "fit"), NAMELESS);
+});
+
+test("a name from a start folder whose path the system does not give, as one longer than it takes, is refused in words of its own", linux, () => {
+  const { root } = place();
+  const deep = `at=$1; cd "$at"; n=$(printf 'd%.0s' $(seq 200)); for i in $(seq 22); do mkdir "$n" && cd -P "$n" || exit 1; done`;
+  try {
+    assert.deepEqual(started(`{ ${deep}; }`, root, "fit", path.join(root, "fit")), [unread("has a path the system does not give"), "null"]);
+  } finally {
+    // Node 22's own removal goes by whole paths, which the system does not take
+    // here.
+    spawnSync("rm", ["-rf", "--", path.join(root, "d".repeat(200))]);
+  }
 });
 
 test("the walk looks once at each name on the way, those in the texts of links among them", posix, () => {
@@ -792,7 +806,7 @@ test("the reason and what helps can be had apart, for a kit that says them of so
   assert.equal(apart("new/fit"), null);
   assert.deepEqual(apart("media"), { why: "it is a link, and the kit writes to no folder that is one", give: "itself" });
   assert.deepEqual(apart("media/params.json"), { why: "media, on its way, is a link that leads out of the folder the kit runs in", give: "real" });
-  assert.deepEqual(apart("fit", null), { why: "it is named from the folder the kit runs in, which is gone or has a name that is not UTF-8", give: "whole" });
+  assert.deepEqual(apart("fit", null), { why: "it is named from the folder the kit runs in, which is gone", give: "whole" });
   fs.symlinkSync("real", path.join(project, "shut"));
   fs.mkdirSync(path.join(project, "real"));
   withFs({ readlinkSync: () => refusing("EACCES") }, () => assert.deepEqual(apart("shut/fit"), { why: "shut, on its way, is a link the kit cannot follow to its end", give: "other" }));
@@ -810,6 +824,12 @@ function runIn(dir, body) {
   }
 }
 const held = (start, at, more = {}) => holdWay(at, { kit: "the kit", start, ...more });
+
+test("the way to a name with no start folder to read it from is refused as the name is", posix, () => {
+  const { project } = place();
+  assert.equal(held(null, "fit").wrong(), GONE);
+  assert.equal(held(null, path.join(project, "fit")).wrong(), null);
+});
 
 test("nothing is wrong with a way that is kept while its folders stay the ones they were, whatever the run makes, moves and removes in them", () => {
   const { root, project } = place();

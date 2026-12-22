@@ -20,6 +20,20 @@ function startFolder() {
   }
 }
 
+// Why a name cannot be read from the folder the run was started in, `start`, in
+// the words that follow it, or null where it can: a name that is not UTF-8 is
+// read as another one, which can be there too, and the system gives no path of a
+// folder that is gone, nor of one with a path longer than it takes.
+function nameless(start) {
+  if (start !== null) return start.includes("\ufffd") && !same(start, ".") ? "has a name that is not UTF-8" : null;
+  try {
+    process.cwd();
+  } catch (err) {
+    if (err.code !== "ENOENT") return "has a path the system does not give";
+  }
+  return "is gone";
+}
+
 // A path as the system names it, every link in it followed, or as it is where
 // the system gives no other: that of a folder below one this user may not
 // look in, or one longer than the system takes.
@@ -210,9 +224,8 @@ function throughLink(dir, given) {
 // folders the run reads, as they were given, and `shown` gives a path of the
 // user's as the kit's messages show one.
 function linkOnWay(dir, { kit, start = startFolder(), files = [], shown = (at) => at }) {
-  // A name that is not UTF-8 is read as another one, which can be there too.
-  const nameless = start === null || (start.includes("\ufffd") && !same(start, "."));
-  if (nameless && !path.isAbsolute(dir)) return { why: `it is named from the folder ${kit} runs in, which is gone or has a name that is not UTF-8`, give: "whole" };
+  const unread = path.isAbsolute(dir) ? null : nameless(start);
+  if (unread) return { why: `it is named from the folder ${kit} runs in, which ${unread}`, give: "whole" };
   const whole = (at) => path.resolve(start || "", at);
   const target = whole(dir);
   const own = there(target);
@@ -286,6 +299,8 @@ function stays(at, was, place) {
 // `homeOf(file)` gives the look at a file's folder from when the kit opened the
 // file, as given.js keeps it, where that was before.
 function holdWay(dir, { kit, start = startFolder(), files = [], shown = (at) => at, homeOf = () => null }) {
+  // A name with no folder to read it from leads nowhere, and throughLink() says so.
+  if (start === null && !path.isAbsolute(dir)) return { wrong: () => throughLink(dir, { kit, start, files, shown }) };
   const whole = (at) => path.resolve(start || "", at);
   const target = whole(dir);
   const known = [];
@@ -303,7 +318,7 @@ function holdWay(dir, { kit, start = startFolder(), files = [], shown = (at) => 
   let at = target;
   while (reached(at) === null && path.dirname(at) !== at) at = path.dirname(at);
   const near = { at, look: reached(at), place: real(at) };
-  const name = at === target ? "it" : shown(path.isAbsolute(dir) ? at : path.relative(start || "", at) || at);
+  const name = at === target ? "it" : shown(path.isAbsolute(dir) ? at : path.relative(start, at) || at);
   return {
     wrong() {
       const link = throughLink(dir, { kit, start, files, shown });

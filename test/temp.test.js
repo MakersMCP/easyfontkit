@@ -125,3 +125,111 @@ test("a folder that comes in its place as it is made is refused, and nothing is 
     assert.deepEqual(fs.readdirSync(kind === "link" ? other : path.join(temp, fs.readdirSync(temp)[0])), [], kind);
   }
 });
+
+// lstat as `change` has it, for the folders below `at`.
+function withLooks(at, change, fn) {
+  const { lstatSync } = fs;
+  fs.lstatSync = (file, options) => {
+    const stat = lstatSync(file, options);
+    if (stat && String(file).startsWith(at + path.sep) && stat.isDirectory()) change(stat, String(file));
+    return stat;
+  };
+  try {
+    return fn();
+  } finally {
+    fs.lstatSync = lstatSync;
+  }
+}
+
+test("a disk that gives every folder one mode, and may give all one user, has a folder made there all the same", posix, () => {
+  // As ntfs-3g and vfat are mounted: 0777 and the user of the mount.
+  for (const uid of [BigInt(process.getuid()), 0n, 1234n]) {
+    const temp = place(0o777);
+    withLooks(temp, (stat) => {
+      stat.mode |= 0o777n;
+      stat.uid = uid;
+    }, () => {
+      const made = makeTemp(temp, "kit-run-");
+      assert.match(path.relative(temp, made), /^kit-run-[A-Za-z0-9]{6}\/[0-9a-f]{16}$/);
+      assert.equal(isMade(made), true);
+      fs.rmdirSync(made);
+      forgetTemp(made);
+      assert.deepEqual(fs.readdirSync(temp), []);
+    });
+  }
+});
+
+test("another user's folder that came in its place is refused, whether it takes one of this user's or not, and nothing is left in it", posix, () => {
+  const { mkdirSync } = fs;
+  // An access list may let this user into one that its mode shuts, on a Mac.
+  for (const [takes, mode] of [[true, 0o777n], [true, 0n], [false, 0o777n]]) {
+    const temp = place(0o777);
+    if (!takes) {
+      fs.mkdirSync = (at, options) => {
+        if (/[0-9a-f]{16}$/.test(at)) throw Object.assign(new Error("EACCES: permission denied, mkdir"), { code: "EACCES" });
+        return mkdirSync(at, options);
+      };
+    }
+    try {
+      withLooks(temp, (stat, at) => {
+        if (path.dirname(at) === temp) Object.assign(stat, { uid: stat.uid + 1n, mode: stat.mode | mode });
+      }, () => assert.throws(() => makeTemp(temp, "kit-run-"), /^Error: another folder came in the place of /));
+    } finally {
+      fs.mkdirSync = mkdirSync;
+    }
+    assert.deepEqual(fs.readdirSync(path.join(temp, fs.readdirSync(temp)[0])), [], `${takes} ${mode}`);
+  }
+});
+
+test("a folder of this user's that comes in its place right after the look at it is refused, and what it holds stays", posix, () => {
+  const temp = place(0o777);
+  const mine = place(0o700);
+  fs.writeFileSync(path.join(mine, "thesis"), "the person's");
+  const { mkdirSync } = fs;
+  fs.mkdirSync = (at, options) => {
+    fs.rmdirSync(path.dirname(at));
+    fs.renameSync(mine, path.dirname(at));
+    return mkdirSync(at, options);
+  };
+  try {
+    assert.throws(() => makeTemp(temp, "kit-run-"), /^Error: another folder came in the place of /);
+  } finally {
+    fs.mkdirSync = mkdirSync;
+  }
+  assert.deepEqual(fs.readdirSync(path.join(temp, fs.readdirSync(temp)[0])), ["thesis"]);
+});
+
+test("where the folder in it cannot be made, as on a full disk, the system's own error is given and nothing is left", posix, () => {
+  const temp = place(0o777);
+  const { mkdirSync } = fs;
+  fs.mkdirSync = () => {
+    throw Object.assign(new Error("ENOSPC: no space left on device, mkdir"), { code: "ENOSPC" });
+  };
+  try {
+    assert.throws(() => makeTemp(temp, "kit-run-"), { code: "ENOSPC" });
+  } finally {
+    fs.mkdirSync = mkdirSync;
+  }
+  assert.deepEqual(fs.readdirSync(temp), []);
+});
+
+test("on a disk that numbers a folder anew at every look, the one at the name is taken for it, but no other user's", posix, () => {
+  for (const mode of [0o1777, 0o777]) {
+    const temp = place(mode);
+    let looks = 0n;
+    let theirs = 0n;
+    withLooks(temp, (stat) => {
+      stat.ino = mode === 0o777 ? ++looks : 0n;
+      stat.uid += theirs;
+    }, () => {
+      const made = makeTemp(temp, "kit-run-");
+      assert.equal(isMade(made), true, mode.toString(8));
+      theirs = 1n;
+      assert.equal(isMade(made), false);
+      theirs = 0n;
+      fs.rmdirSync(made);
+      forgetTemp(made);
+      assert.deepEqual(fs.readdirSync(temp), []);
+    });
+  }
+});

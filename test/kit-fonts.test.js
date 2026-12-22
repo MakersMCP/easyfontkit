@@ -2593,14 +2593,13 @@ test("a run started in a folder whose path the system does not give, one past 40
         assert.equal(params.status, 1);
         assert.equal(fs.readFileSync(job, "utf8"), text);
         // A file named from that folder is not taken, as no link on the way to
-        // it can be told: said of the folder as it is, for an --out that is a
-        // full path too, as the file is not read.
+        // it can be told, whatever --out it gives.
         if (/is gone$/.test(why)) continue;
         const near = "near.json";
         fs.writeFileSync(near, JSON.stringify({ url: "http://127.0.0.1:9/", out: path.join(parent, "never") }));
         const named = spawnSync(program, [...args, "--params-once", near], options);
-        assert.equal(named.stderr, `easyfontkit: ${why}, so no kit was made. Run it from ${from}, or give ${tmp === temp ? "--params-once and --out" : "--params-once, --out and TMPDIR"} as full paths, and near.json was left as it was.\n`);
-        assert.equal(named.status, 1);
+        assert.equal(named.stderr, "easyfontkit: --params-once near.json is not read, as the flag removes the file it takes: it is named from the folder easyfontkit runs in, which has a path the system does not give, and near.json was left as it was: give the file by a whole path, or keep it with --params\n");
+        assert.equal(named.status, 2);
         assert.ok(fs.existsSync(near));
         fs.rmSync(near);
       }

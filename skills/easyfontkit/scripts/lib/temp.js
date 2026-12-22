@@ -35,7 +35,16 @@ const look = (at) => {
     return null;
   }
 };
-const alike = (a, b) => Boolean(a && b) && a.dev === b.dev && a.ino === b.ino;
+const alike = (a, b) => Boolean(a && b && a.ino) && a.dev === b.dev && a.ino === b.ino;
+
+// Whether the folder at `at` is the one that `was`, a look at one, is of. A disk
+// that numbers a folder anew at every look, as some reached over a network do, or
+// not at all, tells no two folders of one user apart, and the one at the name is
+// taken for it there.
+function still(at, was) {
+  const now = look(at);
+  return alike(now, was) || Boolean(now && was && now.uid === was.uid && !alike(now, look(at)));
+}
 
 // The folders made, each with a look at it, and at the one around it where it has
 // one.
@@ -45,7 +54,14 @@ const made = new Map();
 // characters more, as fs.mkdtemp() makes one. Where others may give that one
 // another name, what the run gets is a folder in it, whose name, 16 hex digits,
 // nobody else can read there: a path below it leads into the run's own folder,
-// or nowhere.
+// or nowhere. That is as much as a name can do: a program the run starts there,
+// as a browser is told its folder on its command line, shows the name to whoever
+// lists the machine's processes, so what the run removes there is asked about
+// first (isMade()).
+// On a disk that keeps no modes, as one with NTFS or FAT may be mounted, every
+// folder is open to all who reach the disk, and whose all are is what the disk was
+// mounted with. So the folder just made is held against the one made in it: that
+// one is this user's, and shut to all others, wherever a folder can be.
 function makeTemp(place, start) {
   const outer = fs.mkdtempSync(path.join(place, start));
   if (!othersRename(place)) {
@@ -55,30 +71,46 @@ function makeTemp(place, start) {
   const around = look(outer);
   const own = path.join(outer, crypto.randomBytes(8).toString("hex"));
   let inner = null;
-  if (around && around.uid === BigInt(process.getuid()) && !(around.mode & 0o077n)) {
-    fs.mkdirSync(own, { mode: 0o700 });
-    inner = look(own);
+  try {
+    if (around) {
+      fs.mkdirSync(own, { mode: 0o700 });
+      inner = look(own);
+    }
+  } catch (err) {
+    // Another user's folder may take none of this one's.
+    if (around.uid === BigInt(process.getuid())) {
+      drop(outer);
+      throw err;
+    }
   }
-  if (!inner || inner.uid !== around.uid || !alike(look(outer), around)) throw new Error(`another folder came in the place of ${outer} as it was made, in a temp folder where others may do that`);
+  const open = ({ mode }) => (mode & 0o077n) !== 0n;
+  if (!inner || inner.uid !== around.uid || (open(around) && !open(inner)) || !still(outer, around)) {
+    if (inner) drop(own);
+    throw new Error(`another folder came in the place of ${outer} as it was made, in a temp folder where others may do that`);
+  }
   made.set(own, { own: inner, outer, around });
   return own;
 }
 
+// Removes an empty folder. One with something in it stays.
+function drop(at) {
+  try {
+    fs.rmdirSync(at);
+  } catch {
+    // Not empty, or not there.
+  }
+}
+
 // Whether `dir`, a folder of makeTemp()'s, is there under its name still. Asked
 // before it is removed, and before anything there is moved or removed by name.
-const isMade = (dir) => Boolean(made.get(dir)) && alike(look(dir), made.get(dir).own);
+const isMade = (dir) => made.has(dir) && still(dir, made.get(dir).own);
 
 // Once `dir` is removed: the folder around it goes too, where it has one and that
 // is empty, and it is known no more.
 function forgetTemp(dir) {
   const { outer, around } = made.get(dir) || {};
   made.delete(dir);
-  if (!outer || !alike(look(outer), around)) return;
-  try {
-    fs.rmdirSync(outer);
-  } catch {
-    // Something is left in it.
-  }
+  if (outer && still(outer, around)) drop(outer);
 }
 
 module.exports = { othersRename, makeTemp, isMade, forgetTemp };

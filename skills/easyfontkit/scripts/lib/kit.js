@@ -483,13 +483,10 @@ function startGone() {
 }
 // The message for a run whose folder is gone, or has a path the system does
 // not give (chrome.js startSaid()): a relative --out, as the default is, names
-// nothing, and a relative TMPDIR neither. `given` is the flag of a file named
-// from there that the run does not take, whose own --out it has not read.
-function startMessage(code, given = "") {
+// nothing, and a relative TMPDIR neither.
+function startMessage(code) {
   const { why, from } = startSaid(code);
-  const whole = [given, "--out", path.isAbsolute(os.tmpdir()) ? "" : "TMPDIR"].filter(Boolean);
-  const last = whole.pop();
-  return `${why[0].toUpperCase()}${why.slice(1)}, so no kit was made. Run it from ${from}, or give ${whole.length ? `${whole.join(", ")} and ${last} as full paths` : `${last} as a full path`}.`;
+  return `${why[0].toUpperCase()}${why.slice(1)}, so no kit was made. Run it from ${from}, or give ${path.isAbsolute(os.tmpdir()) ? "--out as a full path" : "--out and TMPDIR as full paths"}.`;
 }
 const goneMessage = () => startMessage("ENOENT");
 

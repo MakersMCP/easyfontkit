@@ -250,21 +250,6 @@ function folderTooLong({ out, url }) {
   return Object.assign(new Error(`${what} is ${size} bytes ${as}, and easyfontkit takes a folder's path of up to ${PATH_MOST}, as it makes paths of up to ${OUT_ROOM} bytes more inside it and the system takes none longer than ${WHOLE_MOST}. Pick a folder with a shorter path with --out.`), { exitCode: 1 });
 }
 
-// The words for a --params-once file named from the folder the run was started
-// in, where the system does not give that folder's path, or "": no link on the
-// way to the file can be told there, so it is not taken (`told`), and
-// lib/params.js, whose words hold for every kit, would say that the folder is
-// gone or has a name that is not UTF-8.
-function startUnnamed(err, form) {
-  if (!err.told || path.isAbsolute(form.value)) return "";
-  try {
-    process.cwd();
-  } catch ({ code }) {
-    if (code !== "ENOENT") return `${require("./lib/kit").startMessage(code, form.flag).slice(0, -1)}, and ${cut(form.value)} was left as it was.`;
-  }
-  return "";
-}
-
 // The folder as the summary names it: whole when it is, else from the
 // folder the run was started in after ./, so no folder's name reads as an
 // option, as -x/FONTS.md would to cat or head (kit lessons 3.19).
@@ -397,9 +382,7 @@ async function main() {
     } else {
       options = surroundings(parse(argv));
     }
-  } catch (failed) {
-    const unnamed = startUnnamed(failed, form);
-    const err = unnamed ? Object.assign(new Error(unnamed), { exitCode: 1 }) : failed;
+  } catch (err) {
     // Asked for JSON, a caller reading stdout gets a wrong argument as JSON
     // too, as it gets any other failure. The usage of the flags follows a
     // wrong argument on stderr after a run made with flags, for the person

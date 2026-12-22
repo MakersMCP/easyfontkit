@@ -79,7 +79,7 @@ test("one named from a folder that is gone is asked for by a whole path, as no l
   process.chdir(project);
   try {
     await assert.rejects(takeParams({ flag: "--params-once", value: "p.json" }, () => assert.fail("taken")), {
-      message: `--params-once p.json is not read, as the flag removes the file it takes: it is named from the folder ${KIT} runs in, which is gone or has a name that is not UTF-8, ` +
+      message: `--params-once p.json is not read, as the flag removes the file it takes: it is named from the folder ${KIT} runs in, which is gone, ` +
         "and p.json was left as it was: give the file by a whole path, or keep it with --params",
     });
   } finally {

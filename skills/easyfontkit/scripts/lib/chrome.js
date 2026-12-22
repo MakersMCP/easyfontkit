@@ -578,8 +578,8 @@ function keepsMode(place) {
 // The browser's profile, a new folder in the run's temp folder. Where others
 // may write in that one and its disk gives every folder the same mode, as Linux
 // mounts an NTFS one, they may write in the profile too, where the programs the
-// browser finds first are, and makeTemp() makes none: it goes to /tmp or
-// /var/tmp then, whichever keeps the mode it is made with.
+// browser finds first are: it goes to /tmp or /var/tmp then, whichever keeps
+// the mode it is made with.
 function makeProfile(temp) {
   if (!othersRename(temp) || keepsMode(temp)) return makeTemp(temp, "easyfontkit-chrome-");
   for (const place of ["/tmp", "/var/tmp"]) {
