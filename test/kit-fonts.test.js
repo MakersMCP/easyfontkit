@@ -2370,6 +2370,19 @@ test("the Claude Code plugin manifest and the Gemini CLI extension name the pack
   for (const lines of [["claude plugin marketplace add MakersMCP/easyfontkit", "claude plugin install easyfontkit@easyfontkit"], ["codex plugin marketplace add MakersMCP/easyfontkit", "codex plugin add easyfontkit@easyfontkit"]]) assert.ok(readme.includes(`\n${lines.join("\n")}\n`), lines[0]);
 });
 
+test("SKILL.md quotes the refusals of a run whose folder, or one on its way, is another by the time the kit is saved, and the README says that the kit goes into the folder looked at alone, what the run leaves there, and where the browser's profile goes in a temp folder others may write in", () => {
+  const words = (...at) => fs.readFileSync(path.join(__dirname, "..", ...at), "utf8").replace(/\s+/g, " ");
+  const skill = words("skills", "easyfontkit", "SKILL.md");
+  assert.equal(CAME, "another folder came in its place while the run worked");
+  for (const quoted of ['"another folder came in its place", or "in the place of" a folder on its way, "while the run worked"', `"${RUNS_IN}"`]) assert.ok(skill.includes(quoted), quoted);
+  for (const said of [
+    "The kit goes only into the folder easyfontkit looked at before it opened the page.",
+    "An earlier kit in either folder stays as it was, and a hidden folder of the run's in the one it looked at goes with the next run that saves a kit there.",
+    "Nobody but you may write in the hidden folder where the new kit waits until it is whole, also where your umask lets others write in what you make.",
+    "so such a temp folder's path takes up to 4025 bytes; and where its disk gives every folder the same mode too, as Linux mounts an NTFS one, the profile is made in `/tmp` or `/var/tmp`.",
+  ]) assert.ok(words("README.md").includes(said), said);
+});
+
 // Kits made in a process of their own, with a stand-in for the browser, of
 // pages whose fonts are given as { css, names, weight, role }: the CSS
 // family the page declares the font under, its name table (1 its family, 2
