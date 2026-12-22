@@ -558,24 +558,25 @@ test("a browser that quits at once as its sandbox cannot start, as in a containe
   ]);
 });
 
-test("a run with no file descriptor left to start the browser, or to read its out folder, stops before any work, says what to do and leaves nothing in its temp folder, also with one, two or three descriptors left, one of which the browser's profile is removed with", { skip: process.platform === "win32" && "it takes sh to lower the limit" }, () => {
+test("a run with no file descriptor left to start the browser, or to read its out folder, stops before any work, says what to do and leaves nothing in its temp folder, also with one to four descriptors left, one of which the browser's profile is removed with", { skip: process.platform === "win32" && "it takes sh to lower the limit" }, () => {
   const root = path.join(dir, "no-descriptors");
   const browser = put(root, "bin", "#!/bin/sh\nexec google-chrome \"$@\"\n");
   const short = "this process has as many files open as it may (too many open files). Raise that limit, as ulimit -n does, and run it again.";
   // Loaded before the kit: makes node's own signal pipe, then holds every
-  // file descriptor it may but three: one for the kit's stderr, one for the
-  // files it reads one at a time, and one more, where starting the browser
-  // takes six for its pipes.
+  // file descriptor it may but five: two for the folder it runs in and the one its
+  // out folder goes in, which the kit holds open (lib/links.js), one for its stderr,
+  // one for the files it reads one at a time, and one more, where starting the
+  // browser takes six for its pipes.
   const hold = path.join(root, "hold.js");
-  fs.writeFileSync(hold, 'process.on("SIGWINCH", () => {});\nconst fs = require("node:fs");\nconst held = [];\ntry {\n  for (;;) held.push(fs.openSync(__filename, "r"));\n} catch {}\nfor (let i = 0; i < 3; i++) fs.closeSync(held.pop());\n');
+  fs.writeFileSync(hold, 'process.on("SIGWINCH", () => {});\nconst fs = require("node:fs");\nconst held = [];\ntry {\n  for (;;) held.push(fs.openSync(__filename, "r"));\n} catch {}\nfor (let i = 0; i < 5; i++) fs.closeSync(held.pop());\n');
   refused(root, [[{ PATH: process.env.PATH, CHROME_PATH: browser }, `chrome did not start: easyfontkit could not start ${browser}, as ${short}`]], { wrap: ["sh", "-c", 'ulimit -n 256 && exec "$@"', "sh"], node: ["-r", hold] });
   // The kit run in a process that holds every file descriptor it may but
   // the ones given, once the kit is loaded: with none, the out folder
-  // cannot be read; with one, the kit's proxy cannot listen; with two, the
-  // proxy takes the one that making the browser's profile would need; with
-  // three, the browser cannot be started, and its profile, which needs one
-  // descriptor for each of its folders to be removed in one call, is
-  // removed one folder at a time.
+  // cannot be read; with one, the folder on the way to it takes that; with two,
+  // the kit's proxy cannot listen; with three, the proxy takes the one that
+  // making the browser's profile would need; with four, the browser cannot be
+  // started, and its profile, which needs one descriptor for each of its folders
+  // to be removed in one call, is removed one folder at a time.
   const run = path.join(root, "run.js");
   fs.writeFileSync(
     run,
@@ -599,9 +600,10 @@ makeFontKit(${JSON.stringify(URL)}, { dir: process.argv[2], timeLimit: 30000 }).
   const { CHROME_PATH, TMPDIR, ...rest } = process.env;
   for (const [free, message] of [
     [0, (out) => `easyfontkit could not read ${out}, as ${short}`],
-    [1, () => `chrome did not start: easyfontkit could not start the proxy the browser's requests go through, on 127.0.0.1, as ${short}`],
-    [2, (out, tmp) => `chrome did not start: easyfontkit could not make the browser's profile in ${tmp}, as ${short}`],
-    [3, () => `chrome did not start: easyfontkit could not start ${browser}, as ${short}`],
+    [1, (out) => `easyfontkit could not read ${out}, as ${short}`],
+    [2, () => `chrome did not start: easyfontkit could not start the proxy the browser's requests go through, on 127.0.0.1, as ${short}`],
+    [3, (out, tmp) => `chrome did not start: easyfontkit could not make the browser's profile in ${tmp}, as ${short}`],
+    [4, () => `chrome did not start: easyfontkit could not start ${browser}, as ${short}`],
   ]) {
     const tmp = path.join(root, "tmp-run", String(free));
     const out = path.join(root, "runs-in", String(free), "out");

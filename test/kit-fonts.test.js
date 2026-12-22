@@ -1768,7 +1768,17 @@ test("a folder that comes to have the name of one a run works in, and a folder a
   const isDir = (at) => Boolean(fs.lstatSync(at, { throwIfNoEntry: false })?.isDirectory());
   // The kit in a folder, without the part folders of runs.
   const kitIn = (dir) => (snapshot(dir, { folderTimes: false }) || []).filter((line) => !line.startsWith(".easyfontkit-part-"));
-  const openNow = () => (linux ? fs.readdirSync("/proc/self/fd").length : 0);
+  // But for the folders on the way to a kit, which links.js holds open to the end
+  // of the process: a trial's own folder, the kit's where it was there, or the
+  // one a link there leads to.
+  const led = (fd) => {
+    try {
+      return fs.readlinkSync(`/proc/self/fd/${fd}`).replace(/ \(deleted\)$/, "");
+    } catch {
+      return "";
+    }
+  };
+  const openNow = (onWay = []) => (linux ? fs.readdirSync("/proc/self/fd").filter((fd) => !onWay.includes(led(fd))).length : 0);
   const before = openNow();
   let n = 0;
   const trials = Object.entries(runs).flatMap(([what, run]) =>
@@ -1883,7 +1893,8 @@ test("a folder that comes to have the name of one a run works in, and a folder a
       if (when === "each") break;
     }
   }
-  assert.equal(openNow(), before, "a run leaves no folder open");
+  const onWay = [parent, ...kinds.map(({ other }) => other), ...Array.from({ length: n }, (_, i) => path.join(parent, String(i + 1))).flatMap((at) => [at, path.join(at, "kit")])];
+  assert.equal(openNow(onWay), before, "a run leaves no folder open");
 });
 
 // The pause before a step is tried again is long enough for another folder to
@@ -2715,7 +2726,7 @@ test("a kit goes into the folder the run looked at before it read the page and n
   }
 });
 
-test("a save looks at the way to its folder before each step there: another folder that comes to its name, or to that of the folder the run was started in, while the run waits for a lock, right before it holds the folder, or while it writes the new kit beside the earlier one, stays as it was, and so does the folder looked at", { skip: process.platform === "win32" && "Windows moves no folder that is held open" }, async (t) => {
+test("a save looks at the way to its folder before each step there: another folder that comes to its name, or to that of the folder the run was started in, while the run waits for a lock, right before it holds the folder, once it has its lock, or while it writes the new kit beside the earlier one, stays as it was, and so does the folder looked at", { skip: process.platform === "win32" && "Windows moves no folder that is held open" }, async (t) => {
   const parent = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-another-")));
   const [project, other, away] = ["project", "other", "away"].map((name) => path.join(parent, name));
   const startedIn = process.cwd();
@@ -2732,7 +2743,7 @@ test("a save looks at the way to its folder before each step there: another fold
     [path.join(project, "kit"), path.join(project, "kit"), path.join(other, "kit"), CAME],
     ["kit", project, other, RUNS_IN],
   ]) {
-    for (const step of ["waits", "holds", "writes"]) {
+    for (const step of ["waits", "holds", "locks", "writes"]) {
       for (const folder of [project, other]) earlierKitIn(path.join(folder, "kit"));
       process.chdir(project);
       // In the other folder a lock whose run was killed, and that run's part
@@ -2750,15 +2761,18 @@ test("a save looks at the way to its folder before each step there: another fold
         fs.renameSync(from, away);
         fs.renameSync(to, from);
       };
-      // The folder is held by the first open of it that is no look for a file.
-      if (step === "holds") {
-        const at = path.resolve(project, out);
+      // The first open of the folder is links.js's, as the save begins, and the
+      // second holds it for the run's own steps, its lock first.
+      let opens = 0;
+      if (step === "holds" || step === "locks") {
         fs.openSync = (file, ...rest) => {
-          if (path.resolve(project, String(file)) !== path.join(at, ".easyfontkit-lock")) return openSync(file, ...rest);
+          const folder = path.resolve(project, String(file)) === path.resolve(project, out);
+          if (step === "holds" ? !folder || ++opens < 2 : path.basename(String(file)) !== ".easyfontkit-lock") return openSync(file, ...rest);
           fs.openSync = openSync;
-          const lock = openSync(file, ...rest);
-          swap();
-          return lock;
+          if (step === "holds") swap();
+          const fd = openSync(file, ...rest);
+          if (step === "locks") swap();
+          return fd;
         };
       }
       const saving = saveKit(out, (part) => {

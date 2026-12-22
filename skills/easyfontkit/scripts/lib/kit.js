@@ -514,21 +514,23 @@ async function lock(dir, remake, way) {
       // Gone already, or no longer ours.
     }
   };
+  // It is made in the folder held open (hold()), and the folder stays held once
+  // the run has its lock. Made by its name right after the look at the way, it
+  // went into another folder that came to have that name in between, stayed
+  // there, and the run went on with no lock in its own.
+  const home = path.dirname(file);
   const take = () => {
+    if (!isFolder(home)) remake();
+    hold(home);
+    way.check();
     try {
-      return fs.openSync(file, "wx");
+      if (held.get(home).id) return fs.openSync(wayTo(file), "wx");
     } catch (err) {
-      if (err.code === "EEXIST") return undefined;
-      if (err.code !== "ENOENT") throw err;
+      if (err.code !== "EEXIST" && err.code !== "ENOENT") throw err;
     }
-    remake();
-    try {
-      return fs.openSync(file, "wx");
-    } catch (err) {
-      // Taken, or gone again: tried again after the pause.
-      if (err.code === "EEXIST" || err.code === "ENOENT") return undefined;
-      throw err;
-    }
+    // Taken, or gone again: tried again after the pause.
+    letGo(home);
+    return undefined;
   };
   for (let waited = 0; ; waited += 50) {
     way.check();
@@ -541,7 +543,7 @@ async function lock(dir, remake, way) {
         // This run made it a moment ago and could not write its pid in it,
         // as on a full disk, so it is removed as it is.
         try {
-          fs.unlinkSync(file);
+          fs.unlinkSync(through(file));
         } catch {
           // Gone already.
         }
@@ -1015,11 +1017,10 @@ async function saveKit(dir, write, way = keepWay(dir)) {
     // The wait yields to the event loop; the rest runs without a pause, so a
     // stop signal is handled before the save starts or after it is done,
     // never halfway. The folder is read here, under the lock, as the one
-    // read before the page may be out of date now. The one held from here on
-    // is the one the way to it was kept for, so it is looked at after that.
+    // read before the page may be out of date now, and held since lock() made
+    // the lock in it.
     unlock = await lock(dir, makeFolder, way);
     const files = path.join(dir, "files");
-    hold(path.dirname(files));
     way.check();
     putBack(dir);
     if (isFolder(files)) hold(files);
