@@ -233,3 +233,52 @@ test("on a disk that numbers a folder anew at every look, the one at the name is
     });
   }
 });
+
+test("a name that leads to another folder at every look is not taken for one on such a disk, so nothing there is removed", posix, () => {
+  const { lstatSync } = fs;
+  for (const mode of [0o1777, 0o777]) {
+    const temp = place(mode);
+    const mine = [place(0o700), place(0o700)];
+    const made = makeTemp(temp, "kit-run-");
+    for (const at of new Set([made, path.dirname(made) === temp ? made : path.dirname(made)])) {
+      // This user's own folders, one after the other, and then one and none.
+      for (const finds of [mine, [mine[0], path.join(temp, "none")]]) {
+        let looks = 0;
+        fs.lstatSync = (file, options) => lstatSync(file === at ? finds[looks++ % 2] : file, options);
+        try {
+          if (at === made) assert.equal(isMade(made), false, `${mode.toString(8)} ${finds}`);
+          else {
+            fs.rmdirSync(made);
+            forgetTemp(made);
+          }
+        } finally {
+          fs.lstatSync = lstatSync;
+        }
+        if (at !== made) break;
+      }
+    }
+    // The folder around it was no longer known by its name, and stays.
+    if (mode === 0o777) assert.ok(fs.existsSync(path.dirname(made)));
+    else assert.equal(isMade(made), true);
+  }
+});
+
+test("a folder of this user's that comes in its place between the looks at the one made in it is refused as well", posix, () => {
+  const temp = place(0o777);
+  const mine = place(0o700);
+  const { lstatSync } = fs;
+  let looks = 0;
+  fs.lstatSync = (file, options) => {
+    if (/[0-9a-f]{16}$/.test(file) && ++looks === 2) {
+      fs.renameSync(path.dirname(file), path.join(temp, "away"));
+      fs.renameSync(mine, path.dirname(file));
+    }
+    return lstatSync(file, options);
+  };
+  try {
+    assert.throws(() => makeTemp(temp, "kit-run-"), /^Error: another folder came in the place of /);
+  } finally {
+    fs.lstatSync = lstatSync;
+  }
+  assert.equal(looks, 2);
+});

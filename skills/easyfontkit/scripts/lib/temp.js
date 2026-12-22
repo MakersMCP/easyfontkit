@@ -37,13 +37,22 @@ const look = (at) => {
 };
 const alike = (a, b) => Boolean(a && b && a.ino) && a.dev === b.dev && a.ino === b.ino;
 
-// Whether the folder at `at` is the one that `was`, a look at one, is of. A disk
-// that numbers a folder anew at every look, as some reached over a network do, or
-// not at all, tells no two folders of one user apart, and the one at the name is
-// taken for it there.
-function still(at, was) {
+// Whether the disk of the folder at `at`, by `was`, the look at it, and one more,
+// numbers a folder anew at every look, as some reached over a network do, or not
+// at all. Asked once, as a run's folder is made, by a name that nobody else can
+// give another folder there: a name that somebody changes all the while looks the
+// same, and a folder of the person's would pass for the run's.
+function numbersAnew(at, was) {
   const now = look(at);
-  return alike(now, was) || Boolean(now && was && now.uid === was.uid && !alike(now, look(at)));
+  return Boolean(now && was) && !alike(now, was);
+}
+
+// Whether the folder at `at` is the one that `was`, a look at one, is of. A disk
+// that numbers folders `anew` tells no two of one user apart, and the one at the
+// name is taken for it there.
+function still(at, was, anew) {
+  const now = look(at);
+  return alike(now, was) || Boolean(anew && now && was && now.uid === was.uid);
 }
 
 // The folders made, each with a look at it, and at the one around it where it has
@@ -65,16 +74,19 @@ const made = new Map();
 function makeTemp(place, start) {
   const outer = fs.mkdtempSync(path.join(place, start));
   if (!othersRename(place)) {
-    made.set(outer, { own: look(outer) });
+    const own = look(outer);
+    made.set(outer, { own, anew: numbersAnew(outer, own) });
     return outer;
   }
   const around = look(outer);
   const own = path.join(outer, crypto.randomBytes(8).toString("hex"));
   let inner = null;
+  let anew = false;
   try {
     if (around) {
       fs.mkdirSync(own, { mode: 0o700 });
       inner = look(own);
+      anew = numbersAnew(own, inner);
     }
   } catch (err) {
     // Another user's folder may take none of this one's.
@@ -84,11 +96,11 @@ function makeTemp(place, start) {
     }
   }
   const open = ({ mode }) => (mode & 0o077n) !== 0n;
-  if (!inner || inner.uid !== around.uid || (open(around) && !open(inner)) || !still(outer, around)) {
+  if (!inner || inner.uid !== around.uid || (open(around) && !open(inner)) || !still(outer, around, anew)) {
     if (inner) drop(own);
     throw new Error(`another folder came in the place of ${outer} as it was made, in a temp folder where others may do that`);
   }
-  made.set(own, { own: inner, outer, around });
+  made.set(own, { own: inner, outer, around, anew });
   return own;
 }
 
@@ -103,14 +115,14 @@ function drop(at) {
 
 // Whether `dir`, a folder of makeTemp()'s, is there under its name still. Asked
 // before it is removed, and before anything there is moved or removed by name.
-const isMade = (dir) => made.has(dir) && still(dir, made.get(dir).own);
+const isMade = (dir) => made.has(dir) && still(dir, made.get(dir).own, made.get(dir).anew);
 
 // Once `dir` is removed: the folder around it goes too, where it has one and that
 // is empty, and it is known no more.
 function forgetTemp(dir) {
-  const { outer, around } = made.get(dir) || {};
+  const { outer, around, anew } = made.get(dir) || {};
   made.delete(dir);
-  if (outer && still(outer, around)) drop(outer);
+  if (outer && still(outer, around, anew)) drop(outer);
 }
 
 module.exports = { othersRename, makeTemp, isMade, forgetTemp };
