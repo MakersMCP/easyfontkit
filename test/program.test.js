@@ -244,5 +244,8 @@ test("a setting that names a program is taken as a whole path, a bare name in it
   assert.deepEqual(["C:\\tools\\ffmpeg.exe\\", "C:\\tools/.//ffmpeg.exe/", "C:\\none\\..\\tools\\ffmpeg.exe"].map((given) => programPath(given, win)), Array(3).fill({ file: "C:\\tools\\ffmpeg.exe" }));
   assert.deepEqual([programPath("C:/tools//ffmpeg.exe/.", win), programPath("C:\\", win)], [{ file: "C:/tools/ffmpeg.exe" }, { file: "C:\\" }]);
   assert.deepEqual(programPath("\\\\server\\share\\ffmpeg.exe", win), { file: "\\\\server\\share\\ffmpeg.exe" });
+  // One with no extension takes the .exe beside it.
+  fs.writeFileSync(path.join(bin, "kitprog.exe"), "");
+  assert.deepEqual(programPath(path.join(bin, "kitprog"), { platform: "win32" }), { file: path.join(bin, "kitprog.exe") });
   assert.deepEqual([isBare("ffmpeg", "win32"), isBare("ffmpeg.exe", "win32"), isBare("a\\b", "win32"), isBare("a\\b", "linux"), isBare("a/b", "linux")], [true, true, false, true, false]);
 });

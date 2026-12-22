@@ -899,7 +899,7 @@ test("what the system said of a file is told in words, never as a bare code, and
   for (const [code, words] of [
     ["ENOENT", "no such file"],
     ["ENOTDIR", "no such file"],
-    ["ENAMETOOLONG", "its name is too long"],
+    ["ENAMETOOLONG", "its path or a name in it is too long"],
     ["EACCES", "permission denied"],
     ["EPERM", "permission denied"],
     ["EISDIR", "it is a folder"],

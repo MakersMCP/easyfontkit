@@ -541,6 +541,43 @@ test("a temp folder whose path has a line feed in it, or is longer than what the
   }
 });
 
+// Chrome ended as it started there until 0.2.2: it checks that the folder it
+// makes for its socket has mode 700.
+test("a kit is made with the temp folder on an NTFS disk, which gives every folder the same mode on Linux, and nothing of the run stays there", { skip: noBrowser || (["mkntfs", "ntfs-3g", "fusermount"].some((tool) => spawnSync("sh", ["-c", `command -v ${tool}`]).status !== 0) && "mkntfs, ntfs-3g or fusermount is not on this system") }, async (t) => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "efk-ntfs-"));
+  const image = path.join(parent, "ntfs.img");
+  const mount = path.join(parent, "disk");
+  fs.mkdirSync(mount);
+  fs.closeSync(fs.openSync(image, "w"));
+  fs.truncateSync(image, 64 * 1048576);
+  const { server, origin } = await serve({ "/": { body: `<!doctype html><title>t</title><style>@font-face { font-family: Inter; src: url(/inter.woff2) format("woff2"); } h1 { font-family: Inter; }</style><h1>Read there</h1>` }, "/inter.woff2": { type: "font/woff2", body: fixture("inter-latin-400.woff2") } });
+  let mounted = false;
+  try {
+    const formatted = spawnSync("mkntfs", ["-F", "-f", "-Q", image], { encoding: "utf8" });
+    assert.equal(formatted.status, 0, formatted.stderr);
+    const tried = spawnSync("ntfs-3g", ["-o", `uid=${process.getuid()},gid=${process.getgid()}`, image, mount], { encoding: "utf8" });
+    mounted = tried.status === 0;
+    if (!mounted) return t.skip(`ntfs-3g could not mount the image here: ${tried.stderr.trim()}`);
+    assert.notEqual(fs.statSync(fs.mkdtempSync(path.join(mount, "mode-"))).mode & 0o777, 0o700);
+    for (const name of fs.readdirSync(mount)) fs.rmdirSync(path.join(mount, name));
+    const cli = await run([`${origin}/`, "--out", path.join(parent, "kit"), "--json"], { ...process.env, TMPDIR: mount });
+    assert.equal(cli.status, 0, cli.stderr);
+    assert.equal(JSON.parse(cli.stdout).roles.heading.family, "Inter");
+    assert.deepEqual(fs.readdirSync(mount), []);
+  } finally {
+    server.close();
+    if (mounted) spawnSync("fusermount", ["-u", "-z", mount]);
+    fs.rmSync(image, { force: true });
+    fs.rmSync(path.join(parent, "kit"), { recursive: true, force: true });
+    try {
+      fs.rmdirSync(mount);
+      fs.rmdirSync(parent);
+    } catch {
+      // Still held by the mount.
+    }
+  }
+});
+
 test("the browser stays told to save nothing until it is closed, also once the session of its tab has been let go of", { skip: noDownloads }, async () => {
   let asked = 0;
   const { server, origin } = await serve({

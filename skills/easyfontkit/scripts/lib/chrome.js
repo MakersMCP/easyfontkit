@@ -307,11 +307,13 @@ function removed(folder, retries, delay) {
   }
 }
 
-// A browser's profile and its socket folder, once the browser has ended.
-function removeProfile({ profile, singleton, made }, retries, delay) {
+// A browser's profile, its socket folder and the temp folder of its own it
+// was given (ownTemp()), once the browser has ended.
+function removeProfile({ profile, singleton, own, made }, retries, delay) {
   for (const [folder, names] of [
     [profile, made],
     [singleton, {}],
+    [own, {}],
   ]) {
     if (folder && !removed(folder, retries, delay)) removeTree(folder, names);
   }
@@ -540,13 +542,40 @@ function stoppedAnswering(name, err) {
 // soon after it starts goes with the profile too. Else it is given the
 // run's temp folder, and when that leaves no room either, or the first bytes
 // of a download would go there (downloadLine()), its profile as ".", the
-// folder it starts in, which leaves room however long the path is.
+// folder it starts in, which leaves room however long the path is. `own` is
+// the temp folder ownTemp() made for it, or "", and comes before them all.
 const fits = (folder) => Buffer.byteLength(folder) + 1 + 32 + 16 <= 107;
-function tempOf(profile, temp) {
+function tempOf(profile, temp, own) {
   const named = TEMP_NAMES.filter((name) => process.env[name] && !path.isAbsolute(process.env[name]));
   const env = Object.fromEntries(named.map((name) => [name, path.resolve(process.env[name])]));
+  if (own) return { ...env, TMPDIR: own };
   if (process.platform === "darwin" || process.platform === "win32") return env;
   return { ...env, TMPDIR: fits(profile) ? profile : fits(temp) && downloadLine(path.join(profile, "Downloads")) ? temp : "." };
+}
+
+// A temp folder of the run's own for a browser whose profile is on a disk
+// that gives every folder the same mode, as Linux mounts an NTFS one, or ""
+// where the profile has the mode it was made with, 700. Chrome makes the
+// folder of its socket with that mode and ends as it starts where it does
+// not have it, and the profile, the run's temp folder and "." are all on
+// that disk (tempOf()). So the folder is made in /tmp or /var/tmp, whichever
+// keeps the mode, and goes with the profile, with all the browser leaves in
+// it. Where neither does, the browser is started as before, and its own
+// words say why it ended.
+function ownTemp(profile) {
+  if (process.platform === "win32") return "";
+  const open = (folder) => (fs.statSync(folder).mode & 0o777) !== 0o700;
+  if (!open(profile)) return "";
+  for (const place of ["/tmp", "/var/tmp"]) {
+    try {
+      const folder = fs.mkdtempSync(path.join(place, "easyfontkit-chrome-"));
+      if (!open(folder)) return folder;
+      fs.rmdirSync(folder);
+    } catch {
+      // Not there, or not this user's to write in.
+    }
+  }
+  return "";
 }
 
 // Chrome writes the first bytes of a file a page starts to download before
@@ -603,7 +632,8 @@ function downloadsIn(profile, made) {
 // wrote the first bytes of a download in the folder the part it kept names,
 // outside the profile: null for such a path. The file then names a folder
 // that no program can make (NO_DOWNLOADS), and the browser writes those
-// bytes in its temp folder, which is its profile then (tempOf()).
+// bytes in its temp folder, which is its profile then (tempOf()), or one of
+// the run's own (ownTemp()).
 const LINE_MOST = 511;
 function downloadLine(folder) {
   const line = `XDG_DOWNLOAD_DIR="${folder.replace(/["\\$`]/g, (c) => `\\${c}`)}"\n`;
@@ -835,7 +865,7 @@ async function startBrowser(place, { width, height, temp, variable, parted, prox
   } catch (err) {
     throw unmade(err);
   }
-  const started = { child: null, profile, singleton: "", crashHandler: null, made: { "": [] }, proxy };
+  const started = { child: null, profile, singleton: "", own: "", crashHandler: null, made: { "": [] }, proxy };
   // A site can send the browser to mailto:, news: or snews:, which Chrome on
   // Linux hands on without asking: over the session bus to the desktop's
   // portal, which opens it with the user's own mail program, and with no
@@ -866,6 +896,7 @@ async function startBrowser(place, { width, height, temp, variable, parted, prox
   let config;
   let standing = "";
   try {
+    started.own = ownTemp(profile);
     config = downloadsIn(profile, started.made);
     preferencesIn(profile, started.made);
     if (STAND_INS) {
@@ -880,7 +911,7 @@ async function startBrowser(place, { width, height, temp, variable, parted, prox
     removeProfile(started, 10, 100);
     throw parted("the path of the stand-ins' folder", standing);
   }
-  const browserEnv = { ...wholePath({ ...process.env, ...tempOf(profile, temp) }, { first: standing ? [standing] : [] }), ...config, BREAKPAD_DUMP_LOCATION: path.join(profile, "Crash Reports") };
+  const browserEnv = { ...wholePath({ ...process.env, ...tempOf(profile, temp, started.own) }, { first: standing ? [standing] : [] }), ...config, BREAKPAD_DUMP_LOCATION: path.join(profile, "Crash Reports") };
   if (STAND_INS) {
     delete browserEnv.DISPLAY;
     delete browserEnv.WAYLAND_SOCKET;

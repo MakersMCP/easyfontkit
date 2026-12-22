@@ -78,6 +78,69 @@ exit 3
   }
 });
 
+// Linux mounts an NTFS disk so. Chrome ends as it starts where the folder of
+// its socket has another mode than 700, and the profile, the run's temp
+// folder and "." are all on that disk. The folders the kit makes there have
+// mode 777 here, and in the last round every folder it makes by a name of its
+// own does, as where /tmp and /var/tmp are on such a disk too.
+test("where the temp folder's disk gives every folder the same mode, the browser is given a temp folder of the run's own in /tmp or /var/tmp, on macOS as on Linux, which goes with all in it as the profile does, and where they give it too it is given what it was before", { skip: process.platform === "win32" && "the browser here is a shell script" }, (t) => {
+  const parent = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-mode-")));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const temp = path.join(parent, "tmp");
+  fs.mkdirSync(temp);
+  // A browser that writes down its temp folder, that folder's mode and its
+  // profile, leaves a file in a folder there, as Chrome its socket, and quits.
+  const seen = path.join(parent, "seen");
+  const chrome = path.join(parent, "chrome");
+  fs.writeFileSync(
+    chrome,
+    `#!/bin/sh
+for arg in "$@"; do case "$arg" in --user-data-dir=*) profile="\${arg#--user-data-dir=}";; esac; done
+printf '%s\\n' "$TMPDIR" "$(ls -ld "$TMPDIR" | cut -c1-10)" "$profile" > ${shText(seen)}
+mkdir "$TMPDIR/com.google.Chrome.AbCdEf" && : > "$TMPDIR/com.google.Chrome.AbCdEf/SingletonSocket"
+exit 3
+`,
+    { mode: 0o755 },
+  );
+  const mac = path.join(parent, "mac.js");
+  fs.writeFileSync(mac, 'Object.defineProperty(process, "platform", { value: "darwin" });\n');
+  const oneMode = path.join(parent, "one-mode.js");
+  for (const everywhere of [false, true]) {
+    const asked = path.join(parent, `asked-${everywhere}`);
+    fs.writeFileSync(
+      oneMode,
+      `const fs = require("node:fs");
+const real = fs.mkdtempSync;
+fs.mkdtempSync = (at, ...rest) => {
+  const made = real(at, ...rest);
+  if (${everywhere} || made.startsWith(${JSON.stringify(`${temp}/`)})) fs.chmodSync(made, 0o777);
+  fs.appendFileSync(${JSON.stringify(asked)}, made + "\\n");
+  return made;
+};
+`,
+    );
+    for (const node of [[], ["-r", mac]]) {
+      const linux = !node.length && process.platform !== "darwin";
+      fs.rmSync(asked, { force: true });
+      const run = spawnSync(process.execPath, [...node, "-r", oneMode, CLI, "http://127.0.0.1:9/", "--out", path.join(parent, "out")], { encoding: "utf8", env: { ...process.env, CHROME_PATH: chrome, TMPDIR: temp }, timeout: 60_000 });
+      assert.match(run.stderr, /^easyfontkit: chrome did not start: CHROME_PATH is .*, which ended before it answered/);
+      const [given, mode, profile] = fs.readFileSync(seen, "utf8").split("\n");
+      assert.equal(path.dirname(profile), temp);
+      if (everywhere) assert.equal(given, linux && Buffer.byteLength(profile) + 1 + 32 + 16 <= 107 ? profile : linux && Buffer.byteLength(temp) + 1 + 32 + 16 > 107 ? "." : temp);
+      else {
+        assert.match(given, /^(?:\/tmp|\/var\/tmp)\/easyfontkit-chrome-\w{6}$/);
+        assert.equal(mode, "drwx------");
+      }
+      const made = fs.readFileSync(asked, "utf8").split("\n").slice(0, -1);
+      assert.deepEqual([made[0], made.length], [profile, everywhere ? 3 : 2]);
+      assert.deepEqual(made.filter((folder) => fs.existsSync(folder)), [], "all it made is gone");
+      // What a browser left in the run's own temp folder is that folder's.
+      fs.rmSync(path.join(temp, "com.google.Chrome.AbCdEf"), { recursive: true, force: true });
+      assert.deepEqual(fs.readdirSync(temp), []);
+    }
+  }
+});
+
 // Node 24's fs.rmSync gives up without an error, and leaves the folder, once
 // something in it is gone before it comes to it, as when a helper of the
 // browser's that is ending removes its own files, and its retries do not wait.

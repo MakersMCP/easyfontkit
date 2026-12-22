@@ -249,7 +249,7 @@ function readInput(limits = LIMITS) {
 const WORDS = {
   ENOENT: "no such file",
   ENOTDIR: "no such file",
-  ENAMETOOLONG: "its name is too long",
+  ENAMETOOLONG: "its path or a name in it is too long",
   EACCES: "permission denied",
   EPERM: "permission denied",
   EISDIR: "it is a folder",
