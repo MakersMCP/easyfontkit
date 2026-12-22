@@ -68,6 +68,35 @@ test("a --params-once file below a link in the project that leads out of it is n
   assert.ok(fs.existsSync(root));
 });
 
+// The system goes up from the folder a link leads to, and path.resolve() from the
+// one the link is in: 'media/../p.json' read as the project's own p.json, and the
+// run took the one beside the folder the link leads to.
+test("one named by a .. after a link is taken only where that is the file its path reads as", posix, async () => {
+  const { root, project, elsewhere } = place();
+  fs.mkdirSync(path.join(elsewhere, "sub"));
+  fs.symlinkSync("../elsewhere/sub", path.join(project, "deep"));
+  fs.writeFileSync(path.join(elsewhere, "job.json"), "{}");
+  const theirs = [path.join(elsewhere, "p.json"), path.join(elsewhere, "job.json"), path.join(project, "p.json")];
+  // Beside a file of the name in the project, and with none there.
+  for (const value of ["deep/../p.json", "deep/../job.json", path.join(project, "deep") + "/../job.json", "own/../deep/../job.json"]) {
+    const cut = (text) => (text.length > 100 ? `${text.slice(0, 100)}...` : text);
+    assert.deepEqual(await taking(project, "--params-once", value), {
+      taken: false,
+      words: `--params-once ${cut(value)} is not read, as the flag removes the file it takes: a ".." in its path comes after a link, so it is another file than the path reads as, ` +
+        `and ${cut(value)} was left as it was: give the file by its real path, or keep it with --params`,
+    });
+    assert.deepEqual(theirs.filter((file) => !fs.existsSync(file)), [], value);
+  }
+  // --params removes nothing, so it reads what the system finds.
+  assert.equal((await taking(project, "--params", "deep/../job.json")).taken, true);
+  // After a folder, and after a link that stays where it is, it is the same file.
+  for (const value of ["own/../p.json", "inside/../p.json", "../project/p.json"]) {
+    fs.writeFileSync(path.join(project, "p.json"), "{}");
+    assert.deepEqual([await taking(project, "--params-once", value), fs.existsSync(path.join(project, "p.json"))], [{ taken: true, words: null }, false], value);
+  }
+  assert.ok(fs.existsSync(root));
+});
+
 test("one named from a folder that is gone is asked for by a whole path, as no link on its way can be told there", posix, async () => {
   const { project } = place();
   const { cwd } = process;

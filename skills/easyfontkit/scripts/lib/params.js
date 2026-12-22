@@ -278,10 +278,22 @@ const cannotRead = (err, file, { onPath = false } = {}) => Object.assign(new Arg
 // Why --params-once takes no file at this name, or null: a link on its way
 // leads out of the folder the kit runs in, or another user put it there, or
 // its end cannot be told (links.js). A project can bring such a link, and
-// through it the run removed a file wherever the link leads.
+// through it the run removed a file wherever the link leads. What is judged is
+// the path that path.resolve() makes of the name. Where a ".." comes after a
+// link, the system goes up from the folder the link leads to and can find
+// another file than that path names: `stat` is the look at the one it finds.
 const FILE = { itself: "the file it leads to", real: "the file by its real path", other: "a file that is not below it", whole: "the file by a whole path" };
-function ledAway(file) {
-  const link = linkOnWay(file, { kit: KIT, shown: cut });
+function ledAway(file, stat) {
+  let link = linkOnWay(file, { kit: KIT, shown: cut });
+  if (!link && file.split(path.sep === "\\" ? /[\\/]/ : "/").includes("..")) {
+    let judged = null;
+    try {
+      judged = fs.lstatSync(path.resolve(file), { bigint: true });
+    } catch {
+      // Nothing is there, or nothing this user may look at.
+    }
+    if (!judged || judged.dev !== stat.dev || judged.ino !== stat.ino) link = { why: 'a ".." in its path comes after a link, so it is another file than the path reads as', give: "real" };
+  }
   return link && `is not read, as the flag removes the file it takes: ${link.why}, and ${cut(file)} was left as it was: give ${FILE[link.give]}, or keep it with --params`;
 }
 
@@ -318,7 +330,7 @@ function readFile(flag, file, limits = LIMITS, keep = false) {
   rules(before);
   // Asked once: the file opened below is the one looked at above, and
   // removeFile() takes away no other, whatever comes on the way after this.
-  const led = keep ? ledAway(file) : null;
+  const led = keep ? ledAway(file, before) : null;
   if (led) throw Object.assign(new ArgumentError(`${named} ${led}`), { told: true });
   const { O_RDONLY, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = fs.constants;
   let fd;
