@@ -31,7 +31,7 @@ const { scanPage, SCREENS } = require("./scan");
 const { UNREAD } = require("./limits");
 const { buildFamilies, parseStack } = require("./families");
 const { SOURCE_NAMES } = require("./license");
-const { throughLink } = require("./links");
+const { holdWay } = require("./links");
 const { ofFile } = require("./given");
 const { indexed, styleWords, words } = require("./match");
 const { setTimeLimit, sleep } = require("./time");
@@ -229,9 +229,9 @@ function earlierKit(dir) {
 // make it or write in it. Gives what earlierKit gives. A process short of
 // file descriptors cannot read the folder, and says so, as the system gives
 // that answer for a folder that is not there as well.
-function checkFolder(dir) {
+function checkFolder(dir, way = keepWay(dir)) {
   try {
-    return lookAtFolder(dir);
+    return lookAtFolder(dir, way);
   } catch (err) {
     if (outOfFiles(err)) throw new Error(`easyfontkit could not read ${dir}, as ${SHORT[err.code]}.`);
     throw err;
@@ -272,14 +272,40 @@ function pastDisk(at, target) {
   return name === undefined ? null : `holds a name of ${Buffer.byteLength(name)} bytes, ${cutShort(name)}, longer than its disk takes`;
 }
 
-// Refuses a folder that is reached through a link that could lead the kit
-// elsewhere (links.js).
-function noLink(dir) {
-  const why = throughLink(dir, { kit: "easyfontkit" });
-  if (why) throw new Error(`No kit can be saved in ${dir}: ${why}.`);
+// The way to the kit's folder, kept from the run's first look at it on
+// (links.js holdWay()). check() is asked then, and before each step that
+// makes, moves or removes something there: it refuses a folder that is reached
+// through a link that could lead the kit elsewhere, and one that is another
+// folder than the run looked at, or is in another than the run was started in,
+// as what is in there is no run's to replace. A folder that is gone by now is
+// made again: of two runs that save into one new folder at the same moment,
+// the one that fails removes it. keep() has a folder the run made kept from
+// then on.
+function keepWay(dir) {
+  const target = path.resolve(dir);
+  let way;
+  let near;
+  const keep = () => {
+    way = holdWay(dir, { kit: "easyfontkit" });
+    near = target;
+    while (!exists(near) && path.dirname(near) !== near) near = path.dirname(near);
+  };
+  const check = () => {
+    let why = way.wrong();
+    if (why && !exists(near)) {
+      keep();
+      why = way.wrong();
+    }
+    if (!why) return;
+    if (!path.isAbsolute(dir) && startGone()) throw new Error(goneMessage());
+    // A refusal of a link ends with what to give as --out.
+    throw new Error(`No kit can be saved in ${dir}: ${why}.${why.endsWith("as --out") ? "" : " Run it again, or pick another folder with --out."}`);
+  };
+  keep();
+  return { check, keep };
 }
 
-function lookAtFolder(dir) {
+function lookAtFolder(dir, way) {
   const target = path.resolve(dir);
   const shownAt = (at) => (at === target ? dir : path.isAbsolute(dir) ? at : path.relative(process.cwd(), at) || ".");
   const thenAt = (at) => (at === target ? "" : `, so ${dir} cannot be made there`);
@@ -310,7 +336,7 @@ function lookAtFolder(dir) {
   const past = pastDisk(at, target);
   if (past) throw new Error(`The kit's folder ${past}. Pick another folder with --out.`);
   if (!stat.isDirectory()) throw new Error(`${shownAt(at)} is not a folder${thenAt(at)}. Pick another folder with --out.`);
-  noLink(dir);
+  way.check();
   try {
     fs.accessSync(at, fs.constants.W_OK | fs.constants.X_OK | (at === target ? fs.constants.R_OK : 0));
   } catch {
@@ -329,19 +355,28 @@ function lookAtFolder(dir) {
 // clear, and is refused as 0.1.1 refused it, so the earlier kit's files that
 // run moved aside can still be put back.
 function prepareDir(dir) {
-  const earlier = checkFolder(dir);
+  const way = keepWay(dir);
+  const earlier = checkFolder(dir, way);
   if (earlier && earlier.cut) {
     throw new Error(`A run killed while it put its kit in ${dir} left the earlier kit there half moved. The next easyfontkit run that saves a kit there puts it back together first; or pick another folder with --out.`);
   }
   // The folder just looked at: `media/../x` by its text is x beside the
   // place a link `media` leads to.
+  way.check();
   fs.mkdirSync(path.resolve(dir), { recursive: true });
   if (!earlier) return;
-  for (const name of [...earlier.files.map((file) => path.join("files", file)), "fonts.json", "FONTS.md", "fonts.css"]) fs.rmSync(path.join(dir, name), { force: true });
+  const files = path.join(dir, "files");
   try {
-    fs.rmdirSync(path.join(dir, "files"));
-  } catch {
-    // Missing, or holding files of the user's.
+    for (const folder of [path.dirname(files), files]) if (isFolder(folder)) hold(folder);
+    way.check();
+    for (const name of [...earlier.files.map((file) => path.join("files", file)), "fonts.json", "FONTS.md", "fonts.css"]) fs.rmSync(wayTo(path.join(dir, name)), { force: true });
+    try {
+      fs.rmdirSync(wayTo(files));
+    } catch {
+      // Missing, or holding files of the user's.
+    }
+  } finally {
+    for (const at of [...held.keys()]) letGo(at);
   }
 }
 
@@ -464,14 +499,15 @@ const goneMessage = () => startMessage("ENOENT");
 // signal that arrives during it ends the run before anything is written,
 // as it would at any other point. The folder itself can go during the
 // wait, as the run that made it removes it when its own save fails: then
-// remake() makes it again for this run. A relative dir in a folder the run
-// was started in that has gone since, as while the page was read, cannot be
-// made again, and the run stops and says so, where it waited for a lock no
-// run holds. The way to the folder is looked at each time before the lock is
-// asked for, so none is made, or a killed run's taken away, beyond a link that
-// came there meanwhile. Gives the function that lets go of the lock, which
-// removes it only while it is still this run's.
-async function lock(dir, remake) {
+// remake() makes it again for this run. The way to the folder is looked at
+// each time before the lock is asked for (keepWay()), so none is made, or a
+// killed run's taken away, beyond a link or in another folder that came there
+// meanwhile. A relative dir in a folder the run was started in that has gone
+// since, as while the page was read, cannot be made again, and the run stops
+// there and says so, where it waited for a lock no run holds. Gives the
+// function that lets go of the lock, which removes it only while it is still
+// this run's.
+async function lock(dir, remake, way) {
   const file = path.join(dir, LOCK);
   const mine = String(process.pid);
   const unlock = () => {
@@ -492,14 +528,13 @@ async function lock(dir, remake) {
     try {
       return fs.openSync(file, "wx");
     } catch (err) {
-      if (err.code === "ENOENT" && !path.isAbsolute(dir) && startGone()) throw new Error(goneMessage());
       // Taken, or gone again: tried again after the pause.
       if (err.code === "EEXIST" || err.code === "ENOENT") return undefined;
       throw err;
     }
   };
   for (let waited = 0; ; waited += 50) {
-    noLink(dir);
+    way.check();
     const fd = take();
     if (fd !== undefined) {
       try {
@@ -910,7 +945,7 @@ function tidy(dir, part) {
 // without a pause, so a stop signal is handled before it starts or after it
 // is done, never halfway. The folder is read again here, as it can have
 // changed while the page was read.
-async function saveKit(dir, write) {
+async function saveKit(dir, write, way = keepWay(dir)) {
   const made = new Map();
   let unlock = null;
   let part = "";
@@ -934,30 +969,34 @@ async function saveKit(dir, write) {
       }
     };
     const makeFolder = () => {
-      noLink(dir);
+      way.check();
       const missing = firstMissing(target);
+      let first;
       try {
-        counted(fs.mkdirSync(target, { recursive: true }));
+        first = fs.mkdirSync(target, { recursive: true });
       } catch (err) {
         counted(missing);
         throw err;
       }
+      counted(first);
+      if (first) way.keep();
     };
     makeFolder();
     // The wait yields to the event loop; the rest runs without a pause, so a
     // stop signal is handled before the save starts or after it is done,
     // never halfway. The folder is read here, under the lock, as the one
-    // read before the page may be out of date now, and the way to it one that
-    // goes through a link.
-    unlock = await lock(dir, makeFolder);
-    noLink(dir);
+    // read before the page may be out of date now. The one held from here on
+    // is the one the way to it was kept for, so it is looked at after that.
+    unlock = await lock(dir, makeFolder, way);
     const files = path.join(dir, "files");
     hold(path.dirname(files));
+    way.check();
     putBack(dir);
     if (isFolder(files)) hold(files);
     earlier = earlierKit(inside(path.dirname(files)));
     part = makePart(dir);
     write(part, ownFiles(dir, earlier));
+    way.check();
     putInPlace(dir, part, earlier);
     tidy(dir, part);
   } catch (err) {
@@ -1644,8 +1683,10 @@ async function makeFontKit(rawUrl, { dir, files = true, timeLimit = 120_000, log
     }
   }
   // Refused before the page is read: a folder of someone else's, or one
-  // this user cannot write in.
-  const earlier = checkFolder(target);
+  // this user cannot write in. The way to it is kept from here on, so the kit
+  // goes to the folder looked at here, however long the page takes.
+  const way = keepWay(target);
+  const earlier = checkFolder(target, way);
   // This machine's network interfaces, whose addresses the rule refuses
   // away from the address given (rule.js ownIp): where the system does not
   // let them be read, no address could be told from one of this machine's.
@@ -1750,7 +1791,7 @@ async function makeFontKit(rawUrl, { dir, files = true, timeLimit = 120_000, log
       writeFileIn(path.join(part, "fonts.json"), `${toJson(kit, 2)}\n`);
       writeMarkdown(kit, kit.families, part);
       writeCss(kit, kit.families, part);
-    });
+    }, way);
     // With how many of the page's font files were not read, which the notes
     // name.
     return { dir: target, kit, unread: scan.unread.length };
