@@ -32,6 +32,7 @@ const { UNREAD } = require("./limits");
 const { buildFamilies, parseStack } = require("./families");
 const { SOURCE_NAMES } = require("./license");
 const { throughLink } = require("./links");
+const { ofFile } = require("./given");
 const { indexed, styleWords, words } = require("./match");
 const { setTimeLimit, sleep } = require("./time");
 const { normalizeUrl, defaultFolder } = require("./address");
@@ -89,20 +90,10 @@ const isControl = (name) => PART.test(name) || name.startsWith(LOCK);
 // regular file of at most `most` bytes: someone else can have put anything
 // under these names, so a link is not followed, and a named pipe, which
 // would hold the run until another program writes in it, and a device,
-// which can have no end, are not read (kit lessons 3.2).
+// which can have no end, are not read (given.js ofFile()).
 function readHere(file, most) {
-  const { O_RDONLY, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = fs.constants;
-  let fd;
-  try {
-    if (!fs.lstatSync(file).isFile()) return null;
-    fd = fs.openSync(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-  } catch (err) {
-    if (outOfFiles(err)) throw err;
-    return null;
-  }
-  try {
-    const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || stat.size > most) return null;
+  const read = (fd, stat) => {
+    if (stat.size > most) return null;
     const chunks = [];
     let got = 0;
     for (let n = 1; n && got <= most; got += n) {
@@ -111,10 +102,12 @@ function readHere(file, most) {
       chunks.push(chunk.subarray(0, n));
     }
     return got > most ? null : { buffer: Buffer.concat(chunks), stat };
-  } catch {
+  };
+  try {
+    return ofFile(file, read, { follow: false });
+  } catch (err) {
+    if (outOfFiles(err)) throw err;
     return null;
-  } finally {
-    fs.closeSync(fd);
   }
 }
 

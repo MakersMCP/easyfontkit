@@ -484,6 +484,36 @@ test("a script this user may run but not read, which its interpreter has to read
   }
 });
 
+// A named pipe has no first bytes until something writes into it: until 0.2.4
+// the run waited at its name for good.
+test("a browser's program that is a named pipe by the time the run reads why the browser did not start is not waited at, whether the browser ended or the system did not start it", { skip: process.platform === "win32" ? "no named pipes on Windows" : spawnSync("sh", ["-c", "command -v mkfifo"]).status !== 0 && "mkfifo is not on this system" }, () => {
+  for (const [call, why] of [
+    ["endedEarly(place, { code: 3 })", "ended before it answered: it printed nothing and exited with 3"],
+    ['couldNotStart(place, Object.assign(new Error("ENOENT"), { code: "ENOENT" }))', "could not be started: an interpreter or a loader it needs is not there"],
+  ]) {
+    const root = fs.mkdtempSync(path.join(dir, "pipe-"));
+    const file = put(root, "chrome", "#!/bin/sh\nexit 3\n");
+    const pipe = path.join(root, "pipe");
+    assert.equal(spawnSync("mkfifo", [pipe]).status, 0);
+    // The pipe comes to the program's name right before it is opened.
+    const said = spawnSync(process.execPath, ["-e", `
+      const fs = require("node:fs");
+      const { chromePlace, endedEarly, couldNotStart } = require(${JSON.stringify(path.resolve(__dirname, "../skills/easyfontkit/scripts/lib/programs.js"))});
+      const [file, pipe] = ${JSON.stringify([file, pipe])};
+      const place = chromePlace();
+      const { openSync } = fs;
+      fs.openSync = (at, ...rest) => {
+        if (at === file && fs.existsSync(pipe)) fs.renameSync(pipe, file);
+        return openSync(at, ...rest);
+      };
+      process.stdout.write(${call});
+    `], { encoding: "utf8", env: { ...process.env, CHROME_PATH: file }, timeout: 15_000 });
+    assert.equal(said.error, undefined, call);
+    assert.equal(said.stdout, `chrome did not start: CHROME_PATH is ${file}, which ${why}. ${POINT}`, said.stderr);
+    assert.ok(fs.lstatSync(file).isFIFO(), "the pipe came");
+  }
+});
+
 test("a browser that quits at once as its sandbox cannot start, as in a container that keeps it from making namespaces, with a setuid helper that is not set up, or with none on a system that keeps it from making user namespaces, is named with Chrome's own line, and what lets a sandbox start", { skip: process.platform === "win32" && "the stand-ins are shell scripts" }, () => {
   const root = path.join(dir, "sandbox");
   const more = "Its sandbox could not start here: a container has to allow it, as Docker does with --security-opt seccomp=unconfined, and a build copied or unpacked by hand can lack the setup that Google Chrome's own package gives it.";

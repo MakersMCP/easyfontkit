@@ -15,6 +15,7 @@ const fs = require("fs");
 const path = require("path");
 const { getSystemErrorMap } = require("util");
 const { findProgram, programPath, placesOf, isBare } = require("./program");
+const { ofFile } = require("./given");
 
 const WINDOWS = process.platform === "win32";
 
@@ -457,21 +458,19 @@ const ELF_MACHINES = { 2: "SPARC", 3: "32-bit x86", 8: "MIPS", 20: "32-bit Power
 const NODE_MACHINES = { ia32: 3, mips: 8, mipsel: 8, ppc: 20, ppc64: 21, s390x: 22, arm: 40, x64: 62, arm64: 183, riscv64: 243, loong64: 258 };
 function madeFor(file) {
   if (process.platform !== "linux") return "";
-  let bytes = Buffer.alloc(0);
-  let fd;
   try {
-    fd = fs.openSync(file, "r");
-    const head = Buffer.alloc(64);
-    bytes = head.subarray(0, fs.readSync(fd, head, 0, 64, 0));
-    if (bytes.length >= 64 && bytes.toString("latin1", 0, 2) === "MZ") {
-      const at = bytes.readUInt32LE(0x3c);
-      const pe = Buffer.alloc(4);
-      if (at < 4096 && fs.readSync(fd, pe, 0, 4, at) === 4 && pe.toString("latin1") === "PE\0\0") return "That file is a program for Windows.";
-    }
+    return ofFile(file, machineIn) || "";
   } catch {
     return "";
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+function machineIn(fd) {
+  const head = Buffer.alloc(64);
+  const bytes = head.subarray(0, fs.readSync(fd, head, 0, 64, 0));
+  if (bytes.length >= 64 && bytes.toString("latin1", 0, 2) === "MZ") {
+    const at = bytes.readUInt32LE(0x3c);
+    const pe = Buffer.alloc(4);
+    if (at < 4096 && fs.readSync(fd, pe, 0, 4, at) === 4 && pe.toString("latin1") === "PE\0\0") return "That file is a program for Windows.";
   }
   if (bytes.length >= 20 && bytes.readUInt32BE(0) === 0x7f454c46) {
     const machine = bytes[5] === 2 ? bytes.readUInt16BE(18) : bytes.readUInt16LE(18);
@@ -486,18 +485,16 @@ function madeFor(file) {
 // The first line of a file that starts with #!, as the system reads it to
 // find the program that runs the file, or null.
 function bangLine(file) {
-  let fd;
   try {
-    fd = fs.openSync(file, "r");
-    const bytes = Buffer.alloc(256);
-    const got = bytes.subarray(0, fs.readSync(fd, bytes, 0, bytes.length, 0));
-    if (got.indexOf("#!") !== 0) return null;
-    const end = got.indexOf(10);
-    return got.subarray(0, end < 0 ? got.length : end).toString("utf8");
+    return ofFile(file, (fd) => {
+      const bytes = Buffer.alloc(256);
+      const got = bytes.subarray(0, fs.readSync(fd, bytes, 0, bytes.length, 0));
+      if (got.indexOf("#!") !== 0) return null;
+      const end = got.indexOf(10);
+      return got.subarray(0, end < 0 ? got.length : end).toString("utf8");
+    });
   } catch {
     return null;
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
   }
 }
 
