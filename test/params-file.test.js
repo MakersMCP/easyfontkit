@@ -745,16 +745,23 @@ const HANG_MS = 60000;
 
 // The kit given `length` characters of parameters it refuses with exit code
 // 2, in a process of its own with a heap of 256 MB, held to REFUSAL_PASSES
-// and to 512 MB of memory in all. Gives the run back.
-function refusedInTime(name, length, argv, options = {}) {
+// and to 512 MB of memory in all. A run over the passes is made again, three
+// at most, and one within them is enough: a machine with more to do than
+// processors can hold one run up, as it did one of 30 million numbers to 27
+// passes in a container, where the runs before and after took 2 to 3, but
+// not a refusal that JSON.parse comes before, which is over them each time.
+// Gives the run back.
+function refusedInTime(name, length, argv, options = {}, runs = 3) {
   const log = path.join(dir, "used.json");
   fs.rmSync(log, { force: true });
   const r = spawnSync(process.execPath, ["--max-old-space-size=256", "--require", path.join(__dirname, "fixtures", "used.js"), CLI, ...argv], { cwd: dir, encoding: "utf8", timeout: 300000, killSignal: "SIGKILL", ...options, env: { ...ENV, USED_LOG: log, USED_LENGTH: String(length) } });
   assert.equal(r.signal, null, `${name}\n${r.stderr.slice(0, 600)}`);
   assert.equal(r.status, 2, `${name}\n${r.stderr.slice(0, 600)}`);
   const { ms, rss, pass } = JSON.parse(fs.readFileSync(log, "utf8"));
-  assert.ok(ms < Math.min(HANG_MS, REFUSAL_PASSES * pass), `${name}: ${Math.round(ms)} ms, ${(ms / pass).toFixed(1)} plain passes of ${Math.round(pass)} ms`);
   assert.ok(rss < 512 * 1048576, `${name}: ${rss} bytes`);
+  const within = ms < Math.min(HANG_MS, REFUSAL_PASSES * pass);
+  if (!within && runs > 1) return refusedInTime(name, length, argv, options, runs - 1);
+  assert.ok(within, `${name}: ${Math.round(ms)} ms, ${(ms / pass).toFixed(1)} plain passes of ${Math.round(pass)} ms`);
   return r;
 }
 
@@ -860,13 +867,15 @@ test("anything but an object at the top of the parameters is refused at once, an
   // quote by indexOf took a call for each quote and two to three times as
   // long: the calls are counted, as that work does not change with the
   // machine, and the pass is held to the same number of plain passes as a
-  // refusal, of which it takes about one.
+  // refusal, in one of three runs too. It takes about one.
   const quotes = `{"url": "${'\\"'.repeat(30e6)}"}`;
-  const before = ownMs();
-  assert.equal(outOfBounds(quotes), null);
-  const spent = ownMs() - before;
-  const pass = plainPass(quotes.length);
-  assert.ok(spent < REFUSAL_PASSES * pass, `the pass over the quotes: ${Math.round(spent)} ms, ${(spent / pass).toFixed(1)} plain passes`);
+  let passes = Infinity;
+  for (let runs = 0; runs < 3 && passes >= REFUSAL_PASSES; runs++) {
+    const before = ownMs();
+    assert.equal(outOfBounds(quotes), null);
+    passes = (ownMs() - before) / plainPass(quotes.length);
+  }
+  assert.ok(passes < REFUSAL_PASSES, `the pass over the quotes: ${passes.toFixed(1)} plain passes`);
   const { indexOf } = String.prototype;
   let calls = 0;
   String.prototype.indexOf = function (...args) {
