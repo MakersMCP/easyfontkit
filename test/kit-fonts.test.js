@@ -1683,7 +1683,7 @@ test("a folder that comes to have the name of one a run works in, and a folder a
   const before = openNow();
   let n = 0;
   const trials = Object.entries(runs).flatMap(([what, run]) =>
-    Object.keys(taken).flatMap((when) => (when === "on" || linux ? run[when] || [] : []).flatMap((inner) => Array.from({ length: { once: 1, but: 2, each: 1 }[when] || (inner && !run.first ? 1 : run.turns || 2) }, (_, turn) => ({ what, run, when, inner, turn })))),
+    Object.keys(taken).flatMap((when) => (when === "on" || linux ? run[when] || [] : []).flatMap((inner) => Array.from({ length: { once: 1, but: 2, each: 2 }[when] || (inner && !run.first ? 1 : run.turns || 2) }, (_, turn) => ({ what, run, when, inner, turn })))),
   );
   for (const { what, run, when, inner, turn } of trials) {
     // What a killed run left can also have changed before the run.
@@ -1692,7 +1692,7 @@ test("a folder that comes to have the name of one a run works in, and a folder a
       // A link there is no part folder of a run's from the first look on, so
       // for all steps but a few it is a folder. A folder in what a killed run
       // left is known by its name alone, so there it is a link.
-      const { kind, link, holds, other, was } = kinds[{ once: 0, but: run.away, each: 0 }[when] ?? run.other ?? (step + turn) % (run.left && inner ? 2 : 3)];
+      const { kind, link, holds, other, was } = kinds[{ once: 0, but: run.away, each: turn }[when] ?? run.other ?? (step + turn) % (run.left && inner ? 2 : 3)];
       // The files folder of a first kit goes in whole, and another can have
       // its name right after.
       const late = !open || (run.first && inner === "../files");
@@ -1726,7 +1726,7 @@ test("a folder that comes to have the name of one a run works in, and a folder a
         done++;
         change(taken[when](done, step, turn));
       };
-      for (const name of { on: steps, once: reads, but: [...reads, ...steps], each: [...steps, "openSync"] }[when]) {
+      for (const name of { on: steps, once: reads, but: [...reads, ...steps], each: [...steps, "openSync", "readdirSync"] }[when]) {
         fs[name] = (...args) => {
           // A look at a folder by its number is no step.
           const look = name === "lstatSync" && args[1]?.bigint;
@@ -1774,6 +1774,8 @@ test("a folder that comes to have the name of one a run works in, and a folder a
       // A name that was not there for the read alone is in the way later.
       if (said && !(when === "once" && /\(\S+ is in the way\), so the earlier kit there is as it was\.$/.test(said))) assert.match(said, truth, told);
       if (when === "each") assert.equal(said, "", told);
+      // Its files go, though a folder goes by its own name and so stays here.
+      if (when === "each" && !inner) assert.deepEqual(snapshot(dir).filter((line) => /^\.easyfontkit-part-[^/]+\/\S/.test(line)), [], told);
       assert.doesNotMatch(said, run.first ? /\/proc\/|earlier kit/ : /\/proc\//, told);
       // The process of the run is gone, and its lock with it.
       fs.rmSync(path.join(dir, ".easyfontkit-lock"), { force: true });
@@ -1883,6 +1885,23 @@ test("a file a run writes in its part folder never takes the place of one that i
       assert.equal(fs.readFileSync(letter, "utf8"), "mine", name);
       assert.deepEqual(snapshot(dir, { folderTimes: false }), before, name);
     }
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test("a save whose part folder is gone says so, and the earlier kit is as it was", async () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-gone-"));
+  try {
+    const dir = path.join(parent, "kit");
+    earlierKitIn(dir);
+    const before = snapshot(dir, { folderTimes: false });
+    const saving = saveKit(dir, (part) => {
+      fs.rmSync(part, { recursive: true });
+      newKitIn(part, ["inter-400.woff2"]);
+    });
+    await assert.rejects(saving, /^Error: The new kit could not be written in \S+, as the folder \S+ is not there any more\. The earlier kit there is as it was\.$/);
+    assert.deepEqual(snapshot(dir, { folderTimes: false }), before);
   } finally {
     fs.rmSync(parent, { recursive: true, force: true });
   }

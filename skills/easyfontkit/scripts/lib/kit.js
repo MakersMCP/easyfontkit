@@ -643,7 +643,7 @@ function removePart(part) {
   const mark = path.join(part, MARK);
   for (const folder of [...insideOf(part), part]) {
     if (!held.has(folder) || lostOn(folder)) continue;
-    for (const at of namesIn(folder).map((name) => path.join(folder, name))) {
+    for (const at of namesIn(inside(folder)).map((name) => path.join(folder, name))) {
       if (at === mark || isFolder(at)) continue;
       // A link at the name of a folder held goes as the link it is.
       letGo(at);
@@ -651,7 +651,7 @@ function removePart(part) {
     }
     if (folder !== part) removeHeld(folder);
   }
-  if (namesIn(part).every((name) => name === MARK) || insideOf(part).some((at) => isFolder(at) && !isHeld(at))) {
+  if (namesIn(inside(part)).every((name) => name === MARK) || insideOf(part).some((at) => isFolder(at) && !isHeld(at))) {
     removeHeld(mark);
     removeHeld(part);
   }
