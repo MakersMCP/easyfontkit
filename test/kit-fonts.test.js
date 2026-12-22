@@ -2074,7 +2074,7 @@ for (const name of ["mkdirSync", "writeFileSync"]) {
   }
 });
 
-test("a folder a run makes for itself that others may write in all the same, as by an access list its disk hands down, is shut, or used as it is where its disk refuses that; one something came into before it was shut, or that belongs to another user, is not taken for the run's, and the earlier kit stays", { skip: process.platform === "win32" && "no modes on Windows" }, async (t) => {
+test("a folder a run makes for itself that others may write in all the same, as by an access list its disk hands down, is shut, without its setgid bit where the system gives no mode that has it, or used as it is where its disk refuses that; one something came into before it was shut, or that belongs to another user, is not taken for the run's, and the earlier kit stays", { skip: process.platform === "win32" && "no modes on Windows" }, async (t) => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-shut-"));
   const { mkdirSync, fchmodSync, lstatSync } = fs;
   const real = { mkdirSync, fchmodSync, lstatSync };
@@ -2082,16 +2082,26 @@ test("a folder a run makes for itself that others may write in all the same, as 
     Object.assign(fs, real);
     fs.rmSync(parent, { recursive: true, force: true });
   });
-  // Every folder made in the kit's is open to all as it comes.
-  const open = (at, ...rest) => {
+  // Every folder made in the kit's is open to all as it comes, and a team's
+  // hands its group down, by the setgid bit.
+  const opened = (mode) => (at, ...rest) => {
     const made = mkdirSync(at, ...rest);
-    if (/easyfontkit-part-/.test(byNames(at))) fs.chmodSync(at, 0o777);
+    if (/easyfontkit-part-/.test(byNames(at))) fs.chmodSync(at, mode);
     return made;
+  };
+  const open = opened(0o777);
+  // As in a systemd service with RestrictSUIDSGID=yes, whose system answers a
+  // mode with the setgid bit so.
+  const withoutSetgid = (fd, to) => {
+    if (to & 0o6000) throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+    fchmodSync(fd, to);
   };
   const taken = /^The new kit could not be written in \S+, as something else took the place of the folder \S+ meanwhile, and nothing was moved or removed through it\. The earlier kit there is as it was\.$/;
   let n = 0;
   for (const [stubs, mode, refused] of [
     [{ mkdirSync: open }, "755"],
+    [{ mkdirSync: opened(0o2777) }, "2755"],
+    [{ mkdirSync: opened(0o2777), fchmodSync: withoutSetgid }, "755"],
     [{ mkdirSync: open, fchmodSync: () => { throw Object.assign(new Error("EPERM"), { code: "EPERM" }); } }, "777"],
     [{ mkdirSync: open, fchmodSync: (fd, to) => { fs.writeFileSync(`${fs.readlinkSync(`/proc/self/fd/${fd}`)}/theirs.txt`, "theirs"); fchmodSync(fd, to); } }, "", taken],
     [{ lstatSync: (at, ...rest) => { const stat = lstatSync(at, ...rest); return String(at).endsWith("/.") ? Object.assign(stat, { uid: stat.uid + 1 }) : stat; } }, "", taken],
@@ -2104,7 +2114,7 @@ test("a folder a run makes for itself that others may write in all the same, as 
     let seen = "";
     Object.assign(fs, stubs);
     const saving = saveKit(dir, (part) => {
-      seen = (fs.statSync(part).mode & 0o777).toString(8);
+      seen = (fs.statSync(part).mode & 0o7777).toString(8);
       newKitIn(part, ["inter-400.woff2"]);
     });
     try {

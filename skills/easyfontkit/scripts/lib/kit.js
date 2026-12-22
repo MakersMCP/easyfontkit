@@ -630,10 +630,15 @@ function makeOwnFolder(at) {
   if (fd === undefined || !held.get(at).id) return;
   const { mode } = fs.fstatSync(fd);
   if (!(mode & 0o022)) return;
-  try {
-    fs.fchmodSync(fd, mode & 0o7755);
-  } catch {
-    // Its disk keeps no modes, or lets nobody change one: it is used as it is.
+  // Without its setgid bit where that one is refused: a systemd service with
+  // RestrictSUIDSGID=yes may give no mode that has the bit.
+  for (const shut of [mode & 0o7755, mode & 0o755]) {
+    try {
+      fs.fchmodSync(fd, shut);
+      break;
+    } catch {
+      // Its disk keeps no modes, or lets nobody change one: it is used as it is.
+    }
   }
   if (namesIn(inside(at)).length) held.get(at).id = null;
 }
