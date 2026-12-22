@@ -150,6 +150,13 @@ function watch(label, target, keys = Reflect.ownKeys(target), ends = false) {
   }
 }
 
+// Node warns where a property it calls deprecated is read, as Node 24 does
+// of fs.F_OK, and writes the warning a turn later, which would stand as an
+// act of the load. The reads the fixture itself makes to set up, from here
+// to the first snapshot, give none; one the script reads does.
+const deprecations = Reflect.getOwnPropertyDescriptor(process, "noDeprecation");
+process.noDeprecation = true;
+
 // The globals and the properties of process that Node makes when first
 // read, read now, so that a script reading one changes nothing here; but
 // stdin, which would open a handle of its own.
@@ -412,6 +419,8 @@ const UNSETTLED = Symbol("unsettled");
 // A value as the report gives it: as JSON writes it, a bigint as text.
 const text = (value) => json(value, (key, inner) => (typeof inner === "bigint" ? `${inner}n` : inner));
 
+if (deprecations) Reflect.defineProperty(process, "noDeprecation", deprecations);
+else delete process.noDeprecation;
 const before = snapshot();
 phase = "load";
 let kit;

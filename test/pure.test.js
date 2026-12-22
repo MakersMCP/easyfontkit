@@ -21,11 +21,12 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-pure-"));
 test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
 // The fixture's report on `script` over `corpus`, run in a process of its
-// own; its stderr is part of it.
-function purity(script, corpus) {
+// own, with the flags `node` where a test gives any; its stderr is part of
+// it.
+function purity(script, corpus, node = []) {
   const file = path.join(dir, `${path.basename(script)}.corpus.json`);
   fs.writeFileSync(file, JSON.stringify(corpus));
-  const run = spawnSync(process.execPath, [PURE, script, file], { encoding: "utf8", timeout: 120000 });
+  const run = spawnSync(process.execPath, [...node, PURE, script, file], { encoding: "utf8", timeout: 120000 });
   assert.equal(run.status, 0, run.stderr);
   return { ...JSON.parse(run.stdout), stderr: run.stderr };
 }
@@ -74,7 +75,8 @@ const BUILD_ACTS = [
   ['globalThis[Symbol.for("undici.globalDispatcher.1")].dispatch({ origin: "http://127.0.0.1:9", path: "/", method: "GET" }, {})', /^build: undici\.dispatch\(\)$/],
   ['require("./data.json")', /^build: module\._load\(\.\/data\.json\)$/],
   ['require("node:path")', /^build: module\._load\(node:path\)$/],
-  ['require.resolve("./data.json")', /^build: module\._resolveFilename\(\.\/data\.json\)$/],
+  // By the loader's own function in Node 22, by its hooks in Node 24.
+  ['require.resolve("./data.json")', /^build: module(\._resolveFilename| resolved)\(\.\/data\.json\)$/],
   ['process.getBuiltinModule("node:fs")', /^build: process\.getBuiltinModule\(node:fs\)$/],
   ['import("./data.mjs")', /^build: module resolved\(\.\/data\.mjs\)$/],
   ["process.env.HOME", /^build: process\.env\.HOME read$/],
@@ -185,6 +187,27 @@ Error.prepareStackTrace = (error, frames) => String(frames.length);`;
   // The server and the timer stay open; stdin's pipe may show as well.
   assert.match(report.load.changed.find((each) => each.startsWith("handles opened: ")) || "", /^handles opened: (PipeWrap, )?TCPServerWrap, Timeout$/);
   assert.match(report.stderr, /^pure\.js: the kit left [23] handles open \((PipeWrap, )?TCPServerWrap, Timeout\), so the fixture ends the process itself\n$/);
+});
+
+test("the purity fixture's own look at a property Node warns of, as fs.F_OK in Node 24, is no act of the load, and the script's look at one is", () => {
+  // A property of os that warns in every version of Node.
+  const old = path.join(dir, "old.js");
+  fs.writeFileSync(
+    old,
+    `Object.defineProperty(require("node:os"), "OLD", {
+  configurable: true,
+  enumerable: true,
+  get() {
+    process.emitWarning("os.OLD is deprecated", "DeprecationWarning", "DEP_OLD");
+    return 1;
+  },
+});
+`,
+  );
+  const unread = purity(kitWith("old-unread", ""), [{ object: {} }], ["--require", old]);
+  assert.deepEqual([unread.loadError, unread.load.acts, unread.load.changed, unread.build.acts, unread.stderr], [undefined, [], [], [], ""]);
+  const read = purity(kitWith("old-read", "void os.OLD;"), [{ object: {} }], ["--require", old]);
+  assert.equal(read.load.acts[0], "load: process.emitWarning(os.OLD is deprecated)");
 });
 
 test("the purity fixture ends on its own, with a clear word, where a kit leaves a handle open and a build waits on something outside the call, rather than wait for its caller's timeout", () => {
