@@ -80,41 +80,56 @@ test("a given file that stays as it was is the same at every look, by whichever 
   fs.chmodSync(file, 0o600);
 });
 
-test("a given file that was only touched, saved again as it was or replaced by one that holds the same is no other, and a film past 64 MiB is where its size and time are", () => {
-  for (const again of [
-    (file) => fs.utimesSync(file, 1700000000, 1700000099),
-    (file) => fs.writeFileSync(file, "the take"),
-    (file) => {
+// While `cp take.wav take.wav` or a second render of the same film writes, the
+// file is cut short and half there, and a program that read it then gave a result
+// of that: a run that took the file for the same one again, as it held the same
+// by the next look, saved it with exit code 0.
+test("a given file that was saved again as it was, or only touched, is told of, as what a program read of it meanwhile can be half of it", () => {
+  for (const [again, why] of [
+    [(file) => fs.writeFileSync(file, "the take"), WRITTEN],
+    [(file) => fs.utimesSync(file, 1700000000, 1700000099), WRITTEN],
+    [(file) => {
       fs.writeFileSync(`${file}.new`, "the take");
       fs.renameSync(`${file}.new`, file);
-    },
+    }, OTHER],
   ]) {
     forgetGiven();
     const { file } = place();
     assert.equal(keepGiven(file), null);
     again(file);
-    assert.equal(keepGiven(file), null);
-    assert.equal(changedGiven(), null);
-    // What is written there next is told of all the same.
-    fs.writeFileSync(file, "the talk");
-    assert.equal(keepGiven(file), WRITTEN);
+    assert.equal(keepGiven(file), why);
+    assert.deepEqual(changedGiven(), { file, why });
   }
-  // Holes alone, so nothing of it is on the disk, and nothing of it is read.
+});
+
+test("a given file that has another number by a later look, as its disk can give it, is the same where it holds what it held at its size and time, and a film past 64 MiB where its size and time are", () => {
   const { at, file } = place();
-  const film = (name, time) => {
-    const to = path.join(at, name);
-    fs.closeSync(fs.openSync(to, "w"));
-    fs.truncateSync(to, 64 * 1024 * 1024 + 1);
-    fs.utimesSync(to, time, time);
+  const put = (to, make, time = 1700000000) => {
+    const next = path.join(at, "next");
+    make(next);
+    fs.utimesSync(next, time, time);
+    fs.renameSync(next, to);
     return to;
   };
-  const long = film("film.mp4", 1700000000);
-  assert.equal(keepGiven(long), null);
-  fs.renameSync(film("other.mp4", 1700000000), long);
-  assert.equal(keepGiven(long), null);
-  fs.renameSync(film("other.mp4", 1700000099), long);
+  const take = (next) => fs.writeFileSync(next, "the take");
+  // Holes alone, so nothing of it is on the disk, and nothing of it is read.
+  const film = (next) => {
+    fs.closeSync(fs.openSync(next, "w"));
+    fs.truncateSync(next, 64 * 1024 * 1024 + 1);
+  };
+  const long = put(path.join(at, "film.mp4"), film);
+  for (const one of [file, long]) assert.equal(keepGiven(one), null);
+  for (let looks = 0; looks < 2; looks++) {
+    put(file, take);
+    put(long, film);
+    for (const one of [file, long]) assert.equal(keepGiven(one), null);
+    assert.equal(changedGiven(), null);
+  }
+  // What is written there next is told of all the same.
+  put(long, film, 1700000099);
   assert.equal(keepGiven(long), OTHER);
-  assert.equal(keepGiven(file), null);
+  fs.writeFileSync(file, "the talk");
+  assert.equal(keepGiven(file), WRITTEN);
 });
 
 test("a document read whole in one go is asked about as it is opened, and what is saved there later is the next run's, unless something else reads it too", () => {

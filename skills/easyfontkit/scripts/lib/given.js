@@ -45,7 +45,7 @@ const WRITTEN = "it changed while the run worked. Run it again once nothing writ
 
 // The longest file that is known by what it holds too: a document, a picture, a
 // voice or a track, read whole in a tenth of a second. A longer one, as most
-// films are, is known by its size and the time it was written.
+// films are, is known by its size and the time it was written alone.
 const HELD_MOST = 64 * 1024 * 1024;
 
 // What the file at a path holds, told by its digest, or null for a longer one
@@ -82,25 +82,23 @@ const opened = (file) => (path.sep === "\\" ? path.resolve(file) : path.isAbsolu
 // and the time it was written tell that something wrote into it, as `cp new.wav
 // take.wav` does or a program that renders to the same name; its number on the
 // disk, that another file took the name. Another name for the file, other rights
-// or a read change none of these. One that holds what it held is the same file
-// all the same, as one that was only touched, or saved again with nothing in it
-// changed. A disk can number a file anew: at every look, as some reached over a
-// network do, or once the system has let the file go from its memory, as FAT and
-// exFAT do, so on a memory card a run that read a film of gigabytes was told
-// that another file had come in its place. A longer file is the same where its
-// size and time are. One that is gone, or gives no look, is left to the read
-// that follows, which has the words for that.
+// or a read change none of these. One saved again as it was is told of too: it
+// was cut short and half there meanwhile, and what a program read of it then is
+// not what it holds. A disk can number a file anew: at every look, as some
+// reached over a network do, or once the system has let the file go from its
+// memory, as FAT and exFAT do, so on a memory card a run that read a film of
+// gigabytes was told that another file had come in its place. So one of the same
+// size and time under another number is the same file where it holds what it held,
+// and a longer one as it is. One that is gone, or gives no look, is left to the
+// read that follows, which has the words for that.
 function changed(at, one) {
   const now = look(at);
   if (!now) return null;
-  const [size, time] = [now.size === one.was.size, now.mtimeNs === one.was.mtimeNs];
   const own = alike(now, one.was) || !alike(now, look(at));
-  if (size && time && own) return null;
-  if (size && (one.sum ? holds(at) === one.sum : time)) {
-    one.was = now;
-    return null;
-  }
-  return own ? WRITTEN : OTHER;
+  if (now.size !== one.was.size || now.mtimeNs !== one.was.mtimeNs) return own ? WRITTEN : OTHER;
+  if (!own && one.sum && holds(at) !== one.sum) return OTHER;
+  one.was = now;
+  return null;
 }
 
 // Asked before each time the kit, or a program of its, opens a file the run was
