@@ -21,7 +21,7 @@ const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
 const test = require("node:test");
 const { Worker } = require("node:worker_threads");
-const { makeFontKit, normalizeUrl, prepareDir, earlierKit, saveKit } = require("../skills/easyfontkit/scripts/lib/kit");
+const { makeFontKit, normalizeUrl, prepareDir, earlierKit, saveKit, makeFolderIn, writeFileIn } = require("../skills/easyfontkit/scripts/lib/kit");
 const { findChrome, launch, openPage, navigate } = require("../skills/easyfontkit/scripts/lib/chrome");
 const { setTimeLimit } = require("../skills/easyfontkit/scripts/lib/time");
 const { fixture, interAs, shText } = require("./helpers");
@@ -52,12 +52,16 @@ const sha256 = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex"
 
 // A new kit, written into its part folder as makeFontKit writes it.
 function newKitIn(part, names = []) {
-  fs.writeFileSync(path.join(part, "fonts.json"), JSON.stringify({ version: 1, generator: "easyfontkit test", families: [{ files: names.map((name) => ({ file: `files/${name}`, bytes: 3, sha256: sha256("new") })) }] }));
-  fs.writeFileSync(path.join(part, "FONTS.md"), "new\n");
-  fs.writeFileSync(path.join(part, "fonts.css"), "new\n");
-  fs.mkdirSync(path.join(part, "files"));
-  for (const name of names) fs.writeFileSync(path.join(part, "files", name), "new");
+  writeFileIn(path.join(part, "fonts.json"), JSON.stringify({ version: 1, generator: "easyfontkit test", families: [{ files: names.map((name) => ({ file: `files/${name}`, bytes: 3, sha256: sha256("new") })) }] }));
+  writeFileIn(path.join(part, "FONTS.md"), "new\n");
+  writeFileIn(path.join(part, "fonts.css"), "new\n");
+  makeFolderIn(path.join(part, "files"));
+  for (const name of names) writeFileIn(path.join(part, "files", name), "new");
 }
+
+// A path a run gives node:fs by the names on it: on Linux it goes through a
+// folder the run holds open, as /proc/self/fd/21/fonts.json.
+const byNames = (at) => String(at).replace(/^\/proc\/self\/fd\/\d+/, (folder) => fs.readlinkSync(folder));
 
 const gone = (pid) => {
   try {
@@ -664,7 +668,7 @@ fs.openSync = (file, ...rest) => {
     throw err;
   }
 };
-const { saveKit } = require(kitjs);
+const { saveKit, makeFolderIn } = require(kitjs);
 (async () => {
   let result = "ok";
   try {
@@ -673,7 +677,7 @@ const { saveKit } = require(kitjs);
       fs.writeFileSync(path.join(part, "fonts.json"), JSON.stringify({ version: 1, generator: "easyfontkit " + tag, families: [{ files: names.map((name) => ({ file: "files/" + name, bytes: tag.length, sha256 })) }] }));
       fs.writeFileSync(path.join(part, "FONTS.md"), tag);
       fs.writeFileSync(path.join(part, "fonts.css"), tag);
-      fs.mkdirSync(path.join(part, "files"));
+      makeFolderIn(path.join(part, "files"));
       for (const name of names) fs.writeFileSync(path.join(part, "files", name), tag);
       Atomics.add(shared, 3, 1);
       while (Atomics.load(shared, 3) < 2 && !free()) Atomics.wait(shared, 3, Atomics.load(shared, 3), 5);
@@ -909,10 +913,11 @@ test("a run killed outright while it moves its kit in leaves the earlier kit for
     fs.writeFileSync(
       saver,
       `const fs = require("fs"); const path = require("path");
-       require(${JSON.stringify(require.resolve("../skills/easyfontkit/scripts/lib/kit"))}).saveKit(process.argv[2], (part) => {
+       const { saveKit, makeFolderIn } = require(${JSON.stringify(require.resolve("../skills/easyfontkit/scripts/lib/kit"))});
+       saveKit(process.argv[2], (part) => {
          fs.writeFileSync(path.join(part, "fonts.json"), JSON.stringify({ version: 1, generator: "easyfontkit killed", families: [{ files: [{ file: "files/inter-400.woff2" }, { file: "files/acme-400.woff2" }] }] }));
          fs.writeFileSync(path.join(part, "FONTS.md"), "killed"); fs.writeFileSync(path.join(part, "fonts.css"), "killed");
-         fs.mkdirSync(path.join(part, "files")); for (const name of ["inter-400.woff2", "acme-400.woff2"]) fs.writeFileSync(path.join(part, "files", name), "killed");
+         makeFolderIn(path.join(part, "files")); for (const name of ["inter-400.woff2", "acme-400.woff2"]) fs.writeFileSync(path.join(part, "files", name), "killed");
        }).catch((err) => { process.stderr.write(String((err && err.message) || err)); process.exit(1); });`,
     );
     for (const first of [false, true]) {
@@ -1049,7 +1054,7 @@ test("no kill leaves a part folder for good: it goes with its mark last, and one
     assert.deepEqual(fs.readdirSync(path.join(dir, left)), []);
     const without = [];
     fs.rmSync = (file, ...rest) => {
-      const [, part, inside] = /^(.*\.easyfontkit-part-[^/]+)(\/.*)?$/.exec(String(file)) || [];
+      const [, part, inside] = /^(.*\.easyfontkit-part-[^/]+)(\/.*)?$/.exec(byNames(file)) || [];
       if (part && fs.existsSync(part)) {
         const names = fs.readdirSync(part);
         if (inside ? !names.includes("part.txt") : names.join() !== "part.txt") without.push(`${inside || "/"} of ${names.join()}`);
@@ -1085,10 +1090,11 @@ test("a leftover list of moves is followed only when it and its part folder are 
       fs.writeFileSync(path.join(dir, own, "moves.json"), JSON.stringify([[`${own}/files`, "files", folderId(path.join(dir, "files"))]]));
       const before = snapshot(dir);
       let open = -1;
-      fs.lstatSync = (file, ...rest) => (String(file) === path.join(dir, planted) ? other(lstatSync(file, ...rest)) : lstatSync(file, ...rest));
+      const isPlanted = (file) => byNames(file) === path.join(dir, planted);
+      fs.lstatSync = (file, ...rest) => (isPlanted(file) ? other(lstatSync(file, ...rest)) : lstatSync(file, ...rest));
       fs.openSync = (file, ...rest) => {
         const fd = openSync(file, ...rest);
-        if (String(file) === path.join(dir, planted)) open = fd;
+        if (isPlanted(file)) open = fd;
         return fd;
       };
       fs.fstatSync = (fd, ...rest) => (fd === open ? other(fstatSync(fd, ...rest)) : fstatSync(fd, ...rest));
@@ -1567,15 +1573,344 @@ test("a run's part folder, and what is in it, goes though its first removals say
   });
   const dir = path.join(parent, "kit");
   const asked = new Map();
-  fs.rmSync = (at, ...rest) => {
-    if (!/[\\/]\.easyfontkit-part-\d+-[0-9a-f]{8}([\\/][^\\/]+)?$/.test(String(at))) return rmSync(at, ...rest);
+  fs.rmSync = (way, ...rest) => {
+    const at = byNames(way);
+    if (!/[\\/]\.easyfontkit-part-\d+-[0-9a-f]{8}([\\/][^\\/]+)?$/.test(at)) return rmSync(way, ...rest);
     asked.set(at, (asked.get(at) || 0) + 1);
     if (asked.get(at) < 3) throw Object.assign(new Error("ENOTEMPTY"), { code: "ENOTEMPTY" });
-    return rmSync(at, ...rest);
+    return rmSync(way, ...rest);
   };
   await saveKit(dir, (part) => newKitIn(part, ["inter-400.woff2"]));
   assert.deepEqual(fs.readdirSync(dir).sort(), ["FONTS.md", "files", "fonts.css", "fonts.json"]);
   assert.ok(asked.size > 1 && [...asked.values()].every((times) => times === 3), JSON.stringify([...asked]));
+});
+
+// Where others may write in the kit's folder, or in the one it stands in, as
+// in one a team shares, another folder, or a link to one, can come to have the
+// name of a run's part folder while the run goes on, or of a folder in it, of
+// the kit's files folder or of the kit's folder itself. Up to 0.2.3 a run went
+// on by the name: it moved the files it found there into the kit, or removed
+// them. Here each run is made again and again, with another folder at the name
+// right before its first step there, then before its second, and so on to its
+// last: on Linux after the look at the folder that comes before each step, as
+// a run goes to the folder it holds open there, and once more by its name, as
+// elsewhere, where the change comes before that look. The other folder comes
+// as a link to it, with a file under every name a run uses, so a step that
+// writes finds one in its way, or with nothing but a letter, so one that adds
+// a file shows, or as the folder itself: all of them at each step, both ways,
+// for the part folder of the first kind of run, and in turns, step by step,
+// for the rest. Where the run holds its folders open, the other one also has
+// the name for two reads alone, as a small file is looked at and then opened,
+// for all steps but two or four, or right at each step, after the look at it
+// and until the next: such a run ends well.
+test("a folder that comes to have the name of one a run works in, and a folder a link there leads to, keep every file as it was, whenever in the run that is: what the run says of the kit is true, and once its own folder has its name again the next run puts all right", { skip: process.platform === "win32" && "a link to a folder takes a right of its own on Windows" }, async (t) => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-taken-"));
+  const reads = ["openSync", "lstatSync", "readdirSync"];
+  const steps = ["mkdirSync", "writeFileSync", "renameSync", "rmSync", "rmdirSync"];
+  const own = Object.fromEntries([...reads, ...steps].map((name) => [name, fs[name]]));
+  const { wait } = Atomics;
+  t.after(() => {
+    Object.assign(fs, own);
+    Atomics.wait = wait;
+    fs.rmSync(parent, { recursive: true, force: true });
+  });
+  // What cannot be removed is tried again after a pause, which nothing here
+  // needs.
+  Atomics.wait = () => "timed-out";
+  const names = ["acme-400.woff2", "inter-400.woff2"];
+  const put = (dir, files) => {
+    for (const [name, text] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+      fs.writeFileSync(path.join(dir, name), text);
+    }
+  };
+  // What a run killed outright left: after its second move, and as it wrote
+  // its kit.
+  const killed = ".easyfontkit-part-999999999-deadbeef";
+  const halfMoved = (dir) => {
+    const moves = ["fonts.json", "FONTS.md"].map((name) => {
+      const { size, mtimeMs } = fs.lstatSync(path.join(dir, name));
+      return [name, `${killed}/earlier/${name}`, { size, mtimeMs }];
+    });
+    put(path.join(dir, killed), { "part.txt": killed, "moves.json": JSON.stringify(moves), "fonts.css": "killed", "files/inter-400.woff2": "killed" });
+    fs.mkdirSync(path.join(dir, killed, "earlier", "files"), { recursive: true });
+    for (const [from, to] of moves) fs.renameSync(path.join(dir, from), path.join(dir, to));
+  };
+  const halfWritten = (dir) => put(path.join(dir, killed), { "part.txt": killed, "fonts.json": "killed", "files/inter-400.woff2": "killed" });
+  // No font file by the name of one of the user's, as a kit's are named.
+  let made = names;
+  const whole = (part, theirs = []) => newKitIn(part, (made = names.filter((name) => !theirs.includes(name))));
+  const withoutFiles = (part) => {
+    writeFileIn(path.join(part, "fonts.json"), JSON.stringify({ version: 1, generator: "easyfontkit test", families: [] }));
+    for (const name of ["FONTS.md", "fonts.css"]) writeFileIn(path.join(part, name), "new\n");
+  };
+  const fails = (part) => {
+    whole(part);
+    throw new Error("no kit");
+  };
+  // Each run with the folders whose names are taken, from its part folder:
+  // from one step on, for two reads alone, for all steps but a few, or at
+  // each step.
+  const runs = {
+    "a kit over an earlier one": { on: ["", "earlier", "earlier/files", "files", "../files", ".."], once: ["..", "../files"], each: ["", "earlier", "earlier/files", "files", "../files", ".."], turns: 6 },
+    "a first kit": { first: true, on: ["", "../files"], each: ["", ".."] },
+    "a kit without font files": { write: withoutFiles, files: [], on: [".."], other: 3 },
+    "a kit whose writing fails": { write: fails, on: ["", "files"] },
+    "a kit whose last move fails": { stuck: true, on: ["", "earlier"] },
+    "a first kit whose last move fails": { first: true, stuck: true, on: ["../files"], turns: 3 },
+    "a kit after a run killed as it moved its own in": { left: halfMoved, on: ["", "earlier", "files"], but: [""], away: 2 },
+    "a kit after a run killed as it wrote its own": { left: halfWritten, on: ["", "earlier", "files"], but: [""], away: 4 },
+  };
+  const few = (n, step, turn) => n >= step && n < step + 2 + 2 * turn;
+  const taken = { on: (n, step) => n >= step, once: few, but: (...args) => !few(...args), each: (n) => n > 0 };
+  const every = Object.fromEntries(["letter.txt", "part.txt", "moves.json", "moves.json.tmp", ...["", "earlier/"].flatMap((at) => ["fonts.json", "FONTS.md", "fonts.css", ...names, ...names.map((name) => `files/${name}`)].map((name) => at + name))].map((name) => [name, `the user's own ${name}`]));
+  // A kit that lists a file of the user's.
+  every["fonts.json"] = JSON.stringify({ version: 1, generator: "easyfontkit test", families: [{ files: [{ file: "files/notes.txt", bytes: 4, sha256: sha256("mine") }] }] });
+  const letter = { "letter.txt": "mine" };
+  const kinds = [{ kind: "a link", link: true, holds: every }, { kind: "a link to a folder with a letter", link: true, holds: letter }, { kind: "a folder", holds: every }, { kind: "a link to a folder with an empty one", link: true, holds: letter }, { kind: "a folder with a letter", holds: letter }];
+  for (const [i, one] of kinds.entries()) {
+    one.other = path.join(parent, `other${i}`);
+    put(one.other, one.holds);
+    if (i === 3) fs.mkdirSync(path.join(one.other, "files"));
+    one.was = snapshot(one.other);
+  }
+  const linux = process.platform === "linux";
+  const truth = /something else took the place of the folder \S+ meanwhile, and nothing was moved or removed through it|^EEXIST: file already exists, mkdir '\S+'$|\((?:files is in the way|ENOT(?:DIR|EMPTY): [^)]+)\), so |\(EIO\), so (?:the earlier kit there is as it was|nothing was saved there)\.$|\(its list of moves cannot be followed\), so no kit was made\.|is not empty and holds no earlier font kit\.|files is a link, not a folder\.|^no kit$/;
+  const isDir = (at) => Boolean(fs.lstatSync(at, { throwIfNoEntry: false })?.isDirectory());
+  // The kit in a folder, without the part folders of runs.
+  const kitIn = (dir) => (snapshot(dir, { folderTimes: false }) || []).filter((line) => !line.startsWith(".easyfontkit-part-"));
+  const openNow = () => (linux ? fs.readdirSync("/proc/self/fd").length : 0);
+  const before = openNow();
+  let n = 0;
+  const trials = Object.entries(runs).flatMap(([what, run]) =>
+    Object.keys(taken).flatMap((when) => (when === "on" || linux ? run[when] || [] : []).flatMap((inner) => Array.from({ length: { once: 1, but: 2, each: 1 }[when] || (inner && !run.first ? 1 : run.turns || 2) }, (_, turn) => ({ what, run, when, inner, turn })))),
+  );
+  for (const { what, run, when, inner, turn } of trials) {
+    // What a killed run left can also have changed before the run.
+    for (let step = run.left && when === "on" ? 0 : 1; ; step++) {
+      const open = linux && (when !== "on" || (step + turn) % 2 === 0);
+      // A link there is no part folder of a run's from the first look on, so
+      // for all steps but a few it is a folder. A folder in what a killed run
+      // left is known by its name alone, so there it is a link.
+      const { kind, link, holds, other, was } = kinds[{ once: 0, but: run.away, each: 0 }[when] ?? run.other ?? (step + turn) % (run.left && inner ? 2 : 3)];
+      // The files folder of a first kit goes in whole, and another can have
+      // its name right after.
+      const late = !open || (run.first && inner === "../files");
+      const at = path.join(parent, String(++n));
+      const [dir, aside] = ["kit", "aside"].map((name) => path.join(at, name));
+      if (!run.first) earlierKitIn(dir);
+      const earlier = kitIn(dir);
+      if (run.left) run.left(dir);
+      let part = run.left ? path.join(dir, killed) : "";
+      const place = () => path.join(inner.startsWith("..") ? path.join(dir, "part") : part, inner);
+      // For the reads of the kit's folder, from when the run holds it.
+      let begun = Boolean(run.left);
+      let done = 0;
+      let theirs = false;
+      // The other folder comes to the name, or the run's own has it again.
+      const change = (to) => {
+        if (to === theirs) return;
+        theirs = to;
+        const folder = place();
+        if (to && fs.existsSync(folder)) own.renameSync(folder, aside);
+        if (link && to) fs.symlinkSync(other, folder);
+        else if (link) fs.existsSync(folder) && fs.unlinkSync(folder);
+        else own.renameSync(...(to ? [other, folder] : [folder, other]));
+        if (!to && fs.existsSync(aside)) own.renameSync(aside, folder);
+      };
+      const come = (args) => {
+        const places = [part, place(), aside].filter(Boolean);
+        // A name not there yet, or a folder that is held by this very step.
+        if (when === "each" && (!fs.existsSync(place()) || (args[1] & fs.constants.O_DIRECTORY && byNames(args[0]) === place()))) return;
+        if (!begun || !args.slice(0, 2).some((arg) => places.some((at) => byNames(arg).startsWith(at))) || !isDir(path.dirname(place()))) return;
+        done++;
+        change(taken[when](done, step, turn));
+      };
+      for (const name of { on: steps, once: reads, but: [...reads, ...steps], each: [...steps, "openSync"] }[when]) {
+        fs[name] = (...args) => {
+          // A look at a folder by its number is no step.
+          const look = name === "lstatSync" && args[1]?.bigint;
+          const after = late && !(part && holds === every && ["mkdirSync", "writeFileSync"].includes(name));
+          begun ||= when === "once" && args[0] === dir && Boolean(args[1] & fs.constants.O_DIRECTORY);
+          if (!look && !after) come(args);
+          if (run.stuck && name === "renameSync" && byNames(args[0]) === path.join(part, "fonts.json")) throw Object.assign(new Error("EIO"), { code: "EIO" });
+          try {
+            return own[name](...args);
+          } finally {
+            if (!part && name === "mkdirSync" && path.basename(args[0]).startsWith(".easyfontkit-part-")) part = byNames(args[0]);
+            begun ||= Boolean(part);
+            if (after) come(args);
+            // The step alone, up to the look that comes next.
+            else if (when !== "on") change(when === "but");
+          }
+        };
+      }
+      // By its name, as where no descriptor is left or there is no /proc.
+      if (!open && step % 4 < 2) {
+        fs.openSync = (at, flags, ...rest) => {
+          if (flags & fs.constants.O_DIRECTORY) throw Object.assign(new Error("EMFILE"), { code: "EMFILE" });
+          return own.openSync(at, flags, ...rest);
+        };
+      } else if (!open) {
+        fs.lstatSync = (at, ...rest) => {
+          if (String(at).startsWith("/proc/")) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+          return own.lstatSync(at, ...rest);
+        };
+      }
+      if (taken[when](0, step, turn)) change(true);
+      const said = await saveKit(dir, run.write || whole).then(() => "", (err) => err.message);
+      Object.assign(fs, own);
+      if (done < step) {
+        change(false);
+        assert.ok(step > 3, `${what}: only ${step - 1} steps`);
+        break;
+      }
+      const folder = place();
+      const told = `${what}, ${open ? "held open" : "by its name"}, ${kind} at the name of ${inner || "the part folder"} ${{ on: "from", once: "for two from", but: `but for ${2 + 2 * turn} from`, each: "at each step, not only" }[when]} step ${step}: ${said || "it ended well"}`;
+      if (theirs) assert.deepEqual(snapshot(link ? other : folder), was, told);
+      // The folder has its name again, where there still is a place for it.
+      if (isDir(path.dirname(folder))) change(false);
+      assert.deepEqual(snapshot(theirs && !link ? folder : other), was, told);
+      // A name that was not there for the read alone is in the way later.
+      if (said && !(when === "once" && /\(\S+ is in the way\), so the earlier kit there is as it was\.$/.test(said))) assert.match(said, truth, told);
+      if (when === "each") assert.equal(said, "", told);
+      assert.doesNotMatch(said, run.first ? /\/proc\/|earlier kit/ : /\/proc\//, told);
+      // The process of the run is gone, and its lock with it.
+      fs.rmSync(path.join(dir, ".easyfontkit-lock"), { force: true });
+      if (/could not be moved back|in the folder that had that name/.test(said)) await assert.rejects(saveKit(dir, () => assert.fail("no kit")), /no kit/, told);
+      if (said && step && when !== "but") assert.deepEqual(kitIn(dir), earlier, told);
+      if (!said) assert.deepEqual([fs.readFileSync(path.join(dir, "FONTS.md"), "utf8"), earlierKit(dir).files.sort()], ["new\n", run.files || made], told);
+      if (said || fs.readdirSync(dir).length > 4) {
+        await saveKit(dir, whole);
+        assert.deepEqual(earlierKit(dir).files.sort(), names, told);
+      }
+      if (!run.first) assert.equal(fs.readFileSync(path.join(dir, "files", "notes.txt"), "utf8"), "mine", told);
+      // A part folder stays only with something in it that no run made: a
+      // folder, or its own that held something as soon as it was made.
+      if (!inner || (link && inner !== "earlier/files")) assert.deepEqual(fs.readdirSync(dir).sort(), ["FONTS.md", "files", "fonts.css", "fonts.json"], told);
+      fs.rmSync(at, { recursive: true, force: true });
+      if (when === "each") break;
+    }
+  }
+  assert.equal(openNow(), before, "a run leaves no folder open");
+});
+
+// The pause before a step is tried again is long enough for another folder to
+// come to the name.
+test("a removal or a move tried again after a pause looks first whether its folders are still the run's, so what a link that came to the part folder's name meanwhile leads to is left as it was", { skip: process.platform === "win32" && "a link to a folder takes a right of its own on Windows" }, async (t) => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-again-"));
+  const { rmSync, renameSync } = fs;
+  const { wait } = Atomics;
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  const back = () => {
+    Object.assign(fs, { rmSync, renameSync });
+    Atomics.wait = wait;
+    Object.defineProperty(process, "platform", platform);
+  };
+  t.after(() => {
+    back();
+    fs.rmSync(parent, { recursive: true, force: true });
+  });
+  const names = ["inter-400.woff2"];
+  const used = (code) => Object.assign(new Error(code), { code });
+  // The first try of each fails, as while another program reads the file: on
+  // Windows for a move.
+  const steps = {
+    "the removal of the list of moves": { rmSync: (at) => path.basename(at) === "moves.json" },
+    "the removal of an earlier kit's file": { rmSync: (at) => /earlier.files.acme-400/.test(byNames(at)) },
+    "a move into the part folder": { renameSync: (from) => path.basename(from) === "fonts.json" && !byNames(from).includes("-part-") },
+    "a move out of it": { renameSync: (from) => path.basename(from) === "FONTS.md" && byNames(from).includes("-part-") },
+  };
+  for (const [what, step] of Object.entries(steps)) {
+    const at = fs.mkdtempSync(path.join(parent, "at-"));
+    const [dir, other, aside] = ["kit", "other", "aside"].map((name) => path.join(at, name));
+    earlierKitIn(dir);
+    const before = snapshot(dir, { folderTimes: false });
+    for (const name of ["moves.json", "FONTS.md", "earlier/fonts.json", "earlier/files/acme-400.woff2"]) {
+      fs.mkdirSync(path.dirname(path.join(other, name)), { recursive: true });
+      fs.writeFileSync(path.join(other, name), "mine");
+    }
+    const others = snapshot(other);
+    let part = "";
+    let paused = 0;
+    const said = await saveKit(dir, (own) => {
+      part = own;
+      newKitIn(part, names);
+      for (const [name, which] of Object.entries(step)) {
+        const { [name]: real } = fs;
+        fs[name] = (...args) => {
+          if (!paused && which(args[0])) throw used(name === "rmSync" ? "EBUSY" : "EPERM");
+          return real(...args);
+        };
+      }
+      Atomics.wait = () => {
+        if (paused++) return "timed-out";
+        renameSync(part, aside);
+        fs.symlinkSync(other, part);
+        return "timed-out";
+      };
+      if (step.renameSync) Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    }).then(() => "", (err) => err.message);
+    back();
+    assert.ok(paused, `${what} was not tried again`);
+    assert.deepEqual(snapshot(other), others, `${what}: ${said}`);
+    assert.match(said, step.rmSync ? /^$/ : /something else took the place of the folder \S+ meanwhile, and nothing was moved or removed through it/, what);
+    // The next run finds the folder under its name again.
+    fs.unlinkSync(part);
+    fs.renameSync(aside, part);
+    if (said) {
+      await assert.rejects(saveKit(dir, () => assert.fail("no kit")), /no kit/);
+      assert.deepEqual(snapshot(dir, { folderTimes: false }), before, what);
+    }
+    await saveKit(dir, (own) => newKitIn(own, names));
+    assert.deepEqual(fs.readdirSync(dir).sort(), ["FONTS.md", "files", "fonts.css", "fonts.json"], what);
+  }
+});
+
+test("a file a run writes in its part folder never takes the place of one that is there, nor goes through a link there to another file", { skip: process.platform === "win32" && "a link takes a right of its own on Windows" }, async () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-over-"));
+  try {
+    const dir = path.join(parent, "kit");
+    earlierKitIn(dir);
+    const before = snapshot(dir, { folderTimes: false });
+    const letter = path.join(parent, "letter.txt");
+    fs.writeFileSync(letter, "mine");
+    for (const name of ["fonts.json", "moves.json.tmp"]) {
+      await assert.rejects(saveKit(dir, (part) => {
+        fs.symlinkSync(letter, path.join(part, name));
+        newKitIn(part, ["inter-400.woff2"]);
+      }), { code: "EEXIST" }, name);
+      assert.equal(fs.readFileSync(letter, "utf8"), "mine", name);
+      assert.deepEqual(snapshot(dir, { folderTimes: false }), before, name);
+    }
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test("a part folder with a file that cannot be removed keeps its mark, so the next run removes it", async (t) => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-kept-"));
+  const { rmSync } = fs;
+  const { wait } = Atomics;
+  t.after(() => {
+    fs.rmSync = rmSync;
+    Atomics.wait = wait;
+    fs.rmSync(parent, { recursive: true, force: true });
+  });
+  Atomics.wait = () => "timed-out";
+  const dir = path.join(parent, "kit");
+  earlierKitIn(dir);
+  fs.rmSync = (at, ...rest) => {
+    if (/earlier.files.acme-400/.test(byNames(at))) throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+    return rmSync(at, ...rest);
+  };
+  await saveKit(dir, (part) => newKitIn(part, ["inter-400.woff2"]));
+  fs.rmSync = rmSync;
+  const left = fs.readdirSync(dir).filter((name) => name.startsWith(".easyfontkit-part-"));
+  assert.equal(left.length, 1);
+  assert.deepEqual(fs.readdirSync(path.join(dir, left[0])).sort(), ["earlier", "part.txt"]);
+  await saveKit(dir, (part) => newKitIn(part, ["inter-400.woff2"]));
+  assert.deepEqual(fs.readdirSync(dir).sort(), ["FONTS.md", "files", "fonts.css", "fonts.json"]);
 });
 
 test("the part folder is made with mkdir, so the access a default ACL gives others reaches it", { skip: process.platform === "win32" && "no modes on Windows" }, async () => {

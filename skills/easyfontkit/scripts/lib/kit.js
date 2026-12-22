@@ -23,7 +23,7 @@ const fs = require("fs");
 const { STATUS_CODES } = require("http");
 const os = require("os");
 const path = require("path");
-const { launch, killBrowsers, openPage, stoppedAnswering, handedOut, proxyNotes, startSaid, removed, STAND_INS } = require("./chrome");
+const { launch, killBrowsers, openPage, stoppedAnswering, handedOut, proxyNotes, startSaid, STAND_INS } = require("./chrome");
 const { SHORT } = require("./programs");
 const { askedAs } = require("./proxy");
 const { interfacesUnread, notPublicByForm, refusedAddresses, ruleFor } = require("./rule");
@@ -75,8 +75,6 @@ const namesIn = (dir) => {
   }
 };
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-// What cannot be removed is left for the next run.
-const remove = (file) => removed(file, 3, 100);
 
 // A run's part folder in the kit's folder, .easyfontkit-part-<pid>-<random>;
 // the list of moves a run writes in it before it moves its kit in; and the
@@ -368,11 +366,17 @@ function ownFiles(dir, earlier) {
 
 // Windows can refuse a rename for a moment while a virus scanner reads a
 // file that was just written, so there it is tried again for up to two
-// seconds, waiting in place like the rest of the move.
+// seconds, waiting in place like the rest of the move. Each try looks first
+// whether the folders on both ways are still the ones held (wayTo()). A
+// folder held goes on being held where it went.
 function rename(from, to) {
   for (let waited = 0; ; waited += 50) {
+    const ways = [from, to].map(wayTo);
     try {
-      return fs.renameSync(from, to);
+      fs.renameSync(...ways);
+      if (held.has(from)) held.set(to, held.get(from));
+      held.delete(from);
+      return;
     } catch (err) {
       if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(err.code) || waited >= 2_000) throw err;
       pause(50);
@@ -526,6 +530,85 @@ async function lock(dir, remake) {
   }
 }
 
+// The folders a save works in, by their paths, from when the run made or
+// first looked at each: the kit's folder, its files folder, a part folder and
+// those a run makes in it. Where others may write in the folder one stands
+// in, as in one a team shares, another folder, or a link to one, can have its
+// name by the run's next step, and what is in that is no run's. So the run
+// looks right before each step that writes, moves or removes there whether
+// every folder held on the way still has the number on its disk it had, and
+// stops where one has not (kit lessons 3.24). Each is held open too, but on
+// Windows, so that its number stays its own, and on Linux the step goes to
+// that very folder, whatever has its name by then; elsewhere, and where there
+// is no /proc or no descriptor left, it goes by the name. A save runs without
+// a pause from its lock on, so one list serves every run of the process.
+const held = new Map();
+const inside = (folder) => held.get(folder)?.open || folder;
+const through = (at) => path.join(inside(path.dirname(at)), path.basename(at));
+function hold(at) {
+  // Held since an earlier look: that folder stays the one meant.
+  if (held.has(at)) return;
+  const folder = { id: folderId(at) };
+  held.set(at, folder);
+  if (process.platform === "win32") return;
+  try {
+    folder.fd = fs.openSync(through(at), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+    // The one opened, where another had the name for the look above alone.
+    const open = `/proc/self/fd/${folder.fd}`;
+    const id = folderId(`${open}/.`);
+    if (id) Object.assign(folder, { id, open });
+  } catch {
+    // Reached by its name.
+  }
+}
+function letGo(at) {
+  const { fd } = held.get(at) || {};
+  held.delete(at);
+  if (fd !== undefined) fs.closeSync(fd);
+}
+const isFolder = (at) => folderId(at) !== null;
+const isHeld = (at) => isFolder(at) && held.get(at)?.id === folderId(at);
+// The first folder held on the way to a path, or of all of them, that is no
+// longer the one held, or "".
+const lostOn = (at) => [...held.keys()].find((folder) => (!at || at === folder || at.startsWith(folder + path.sep)) && !isHeld(folder)) || "";
+const lostWords = (at) => at && (exists(at) ? `something else took the place of the folder ${at} meanwhile, and nothing was moved or removed through it` : `the folder ${at} is not there any more`);
+// The way a step takes to a path, once the folders held on it are looked at.
+function wayTo(at) {
+  const folder = lostOn(at);
+  if (folder) throw Object.assign(new Error(lostWords(folder)), { lost: true });
+  return through(at);
+}
+// What the system said of a step, with the folders by their names.
+const named = (text) => text.replace(/\/proc\/self\/fd\/\d+/g, (open) => [...held.keys()].find((at) => held.get(at).open === open) || open);
+// A folder made, in one held, and held from then on. One just made is empty:
+// with anything in it, it is another that has its name by then, and is not
+// held.
+function makeFolderIn(at) {
+  fs.mkdirSync(wayTo(at));
+  hold(at);
+  if (namesIn(inside(at)).length) held.get(at).id = null;
+}
+// A file written in a folder held, never over one that is there.
+function writeFileIn(at, text) {
+  fs.writeFileSync(wayTo(at), text, { flag: "wx" });
+}
+// A file in a folder held removed, or a folder held once it is empty, tried
+// again for a moment while it is still used, as while a virus scanner reads
+// it. What cannot be removed is left for the next run.
+function removeHeld(at) {
+  for (let tries = 1; !lostOn(at); tries++) {
+    try {
+      if (held.has(at)) fs.rmdirSync(through(at));
+      else fs.rmSync(through(at), { force: true });
+    } catch {
+      // Still used, or not empty.
+    }
+    if (!exists(through(at))) return letGo(at);
+    if (tries > 3) return;
+    pause(100 * tries);
+  }
+}
+
 // Made with mkdir, not mkdtemp: under a default ACL, mkdtemp's mode 0700
 // would shut out the others that ACL lets into the folder, like a hosted
 // worker that removes what a killed run left. A file in it that holds its
@@ -535,26 +618,47 @@ function makePart(dir) {
   for (;;) {
     const part = path.join(dir, `.easyfontkit-part-${process.pid}-${crypto.randomBytes(4).toString("hex")}`);
     try {
-      fs.mkdirSync(part);
+      makeFolderIn(part);
     } catch (err) {
       if (err.code !== "EEXIST") throw err;
       continue;
     }
     try {
-      fs.writeFileSync(path.join(part, MARK), path.basename(part));
+      writeFileIn(path.join(part, MARK), path.basename(part));
     } catch (err) {
-      remove(part);
+      removePart(part);
       throw err;
     }
     return part;
   }
 }
 
+// The folders a run makes in its part folder, the innermost first.
+const insideOf = (part) => ["earlier/files", "earlier", "files"].map((name) => path.join(part, name));
+
 // A part folder removed, its mark last: a run killed on the way leaves it
 // with its mark, or empty, and either is known as a run's own (see tidy).
+// Its files go one at a time, and only those in the folders held: a folder
+// removed with all it holds goes on in whatever has its name by then. Another
+// folder in it is no run's and stays, and the part folder with it, without
+// the mark where it has the name of one a run makes, so that no later run
+// takes it for that.
 function removePart(part) {
-  for (const name of namesIn(part)) if (name !== MARK) remove(path.join(part, name));
-  remove(part);
+  const mark = path.join(part, MARK);
+  for (const folder of [...insideOf(part), part]) {
+    if (!held.has(folder) || lostOn(folder)) continue;
+    for (const at of namesIn(folder).map((name) => path.join(folder, name))) {
+      if (at === mark || isFolder(at)) continue;
+      // A link at the name of a folder held goes as the link it is.
+      letGo(at);
+      removeHeld(at);
+    }
+    if (folder !== part) removeHeld(folder);
+  }
+  if (namesIn(part).every((name) => name === MARK) || insideOf(part).some((at) => isFolder(at) && !isHeld(at))) {
+    removeHeld(mark);
+    removeHeld(part);
+  }
 }
 
 // A part folder a run of this user's made: its own folder, with the mark in
@@ -566,7 +670,7 @@ const mine = (stat) => !process.getuid || stat.uid === process.getuid();
 function isPart(part) {
   const stat = entry(part);
   if (!stat || !stat.isDirectory() || !mine(stat)) return false;
-  const mark = readHere(path.join(part, MARK), 255);
+  const mark = readHere(wayTo(path.join(part, MARK)), 255);
   return Boolean(mark) && mine(mark.stat) && mark.buffer.toString("utf8") === path.basename(part);
 }
 
@@ -594,13 +698,13 @@ function isSame(file, id) {
 // Moves back, last first, each move whose file is still where it went,
 // unless something has taken its old place: all of moves, or only the
 // first done when the others were not made. Gives what could not go back,
-// or "".
+// or "": what went into a folder that is no longer the one held cannot.
 function undo(dir, moves, done = moves.length) {
   let left = "";
   for (const [from, to, id] of moves.slice(0, done).reverse()) {
-    if (!isSame(path.join(dir, to), id)) continue;
     try {
-      if (exists(path.join(dir, from))) throw new Error(`${path.normalize(from)} is taken`);
+      if (!isSame(wayTo(path.join(dir, to)), id)) continue;
+      if (exists(wayTo(path.join(dir, from)))) throw new Error(`${path.normalize(from)} is taken`);
       rename(path.join(dir, to), path.join(dir, from));
     } catch (err) {
       left = left || err.message;
@@ -645,12 +749,13 @@ const partMove = (own) => {
 // that names only moves a run makes, and have the run move the user's files
 // into that part folder and remove them with it.
 function readMoves(part) {
-  const through = [part, path.join(part, "earlier"), path.join(part, "earlier", "files"), path.join(part, "files"), path.join(path.dirname(part), "files")];
+  const through = [part, ...insideOf(part), path.join(path.dirname(part), "files")];
   for (const folder of through) {
     const stat = entry(folder);
     if (folder === part ? !stat || !stat.isDirectory() || !mine(stat) : stat && !stat.isDirectory()) return null;
+    if (stat) hold(folder);
   }
-  const list = readHere(path.join(part, MOVES), KIT_MOST);
+  const list = readHere(wayTo(path.join(part, MOVES)), KIT_MOST);
   if (!list || !mine(list.stat)) return null;
   try {
     const moves = JSON.parse(list.buffer.toString("utf8"));
@@ -672,7 +777,7 @@ function readMoves(part) {
 function putInPlace(dir, part, earlier) {
   const own = path.basename(part);
   const moves = [];
-  const plan = (from, to) => moves.push([from, to, idOf(path.join(dir, from))]);
+  const plan = (from, to) => moves.push([from, to, idOf(wayTo(path.join(dir, from)))]);
   if (earlier) {
     for (const name of ["fonts.json", "FONTS.md", "fonts.css"]) {
       if (isFile(path.join(dir, name))) plan(name, `${own}/earlier/${name}`);
@@ -680,34 +785,40 @@ function putInPlace(dir, part, earlier) {
     for (const name of earlier.files) plan(`files/${name}`, `${own}/earlier/files/${name}`);
   }
   for (const name of ["FONTS.md", "fonts.css"]) plan(`${own}/${name}`, name);
-  const withFiles = exists(path.join(part, "files"));
-  if (withFiles && !exists(path.join(dir, "files"))) plan(`${own}/files`, "files");
-  else if (withFiles) for (const name of fs.readdirSync(path.join(part, "files"))) plan(`${own}/files/${name}`, `files/${name}`);
+  const withFiles = held.has(path.join(part, "files"));
+  if (withFiles && !held.has(path.join(dir, "files"))) plan(`${own}/files`, "files");
+  else if (withFiles) for (const name of fs.readdirSync(inside(path.join(part, "files")))) plan(`${own}/files/${name}`, `files/${name}`);
   plan(`${own}/fonts.json`, "fonts.json");
-  fs.mkdirSync(path.join(part, "earlier", "files"), { recursive: true });
-  fs.writeFileSync(path.join(part, `${MOVES}.tmp`), JSON.stringify(moves));
+  makeFolderIn(path.join(part, "earlier"));
+  makeFolderIn(path.join(part, "earlier", "files"));
+  writeFileIn(path.join(part, `${MOVES}.tmp`), JSON.stringify(moves));
   rename(path.join(part, `${MOVES}.tmp`), path.join(part, MOVES));
   let done = 0;
   try {
     for (const [from, to] of moves) {
-      if (exists(path.join(dir, to))) throw new Error(`${path.normalize(to)} is in the way`);
+      if (exists(wayTo(path.join(dir, to)))) throw new Error(`${path.normalize(to)} is in the way`);
       rename(path.join(dir, from), path.join(dir, to));
       done++;
     }
   } catch (err) {
     const left = undo(dir, moves, done);
     if (!left) throw new Error(`The new kit could not be put in place in ${dir} (${err.message}), ${earlier ? "so the earlier kit there is as it was." : "so nothing was saved there."}`);
-    const error = new Error(`The new kit could not be put in place in ${dir} (${err.message}), and some of the earlier kit's files could not be moved back (${left}): they are in ${path.join(part, "earlier")}. The next run that saves a kit there tries again to put them back.`);
-    // The part folder holds them, with its list of moves, and stays.
+    // The part folder holds them, with its list of moves, and stays, also
+    // where it is under another name now.
+    const error = new Error(
+      lostOn(path.join(part, "earlier", "files"))
+        ? `The new kit could not be put in place in ${dir} (${err.message}${left === err.message ? "" : `; ${left}`}). ${earlier ? "Some of the earlier kit's files" : "The rest of its files"} are in the folder that had that name. Once it has it again, the next run that saves a kit there puts back what was there before.`
+        : `The new kit could not be put in place in ${dir} (${err.message}), and some of ${earlier ? "the earlier kit's" : "its"} files could not be moved back (${left})${earlier ? `: they are in ${path.join(part, "earlier")}` : ""}. The next run that saves a kit there tries again to put them back.`,
+    );
     error.keepPart = true;
     throw error;
   }
-  remove(path.join(part, MOVES));
+  removeHeld(path.join(part, MOVES));
   // As before, without font files: a files folder that held only the
   // earlier kit's goes too.
   if (!withFiles) {
     try {
-      fs.rmdirSync(path.join(dir, "files"));
+      fs.rmdirSync(wayTo(path.join(dir, "files")));
     } catch {
       // Missing, or holding files of the user's.
     }
@@ -726,7 +837,7 @@ function putBack(dir) {
     const moves = readMoves(part);
     const left = moves ? undo(dir, moves) : "its list of moves cannot be followed";
     if (left) {
-      throw new Error(`A run killed while it put its kit in ${dir} left the earlier kit there half moved, and it could not be put back together (${left}), so no kit was made. The earlier kit's files that could not go back are in ${path.join(part, "earlier")}; move them back by hand, or pick another folder with --out.`);
+      throw new Error(`A run killed while it put its kit in ${dir} left the earlier kit there half moved, and it could not be put back together (${left}), so no kit was made. The earlier kit's files that could not go back are in ${lostOn(path.join(part, "earlier", "files")) ? "the folder that had that name" : path.join(part, "earlier")}; move them back by hand, or pick another folder with --out.`);
     }
     removePart(part);
   }
@@ -747,7 +858,7 @@ function firstMissing(target) {
 const folderId = (at) => {
   try {
     const stat = fs.lstatSync(at, { bigint: true });
-    return `${stat.dev}:${stat.ino}`;
+    return stat.isDirectory() ? `${stat.dev}:${stat.ino}` : null;
   } catch {
     return null;
   }
@@ -784,13 +895,13 @@ function tidy(dir, part) {
     const left = path.join(dir, name);
     const m = PART.exec(name);
     if (!m || !ended(Number(m[1])) || exists(path.join(left, MOVES))) continue;
-    if (isPart(left)) removePart(left);
-    else {
-      try {
-        fs.rmdirSync(left);
-      } catch {
-        // Not empty, or no folder.
-      }
+    // The outermost first: one looked at through a link is no run's.
+    for (const folder of [left, ...insideOf(left).reverse()]) if (isFolder(folder) && (folder === left || held.has(path.dirname(folder)))) hold(folder);
+    try {
+      if (isPart(left)) removePart(left);
+      else fs.rmdirSync(left);
+    } catch {
+      // Not empty, no folder, or no longer the one looked at.
     }
   }
 }
@@ -844,14 +955,22 @@ async function saveKit(dir, write) {
     // goes through a link.
     unlock = await lock(dir, makeFolder);
     noLink(dir);
+    const files = path.join(dir, "files");
+    hold(path.dirname(files));
     putBack(dir);
-    earlier = earlierKit(dir);
+    if (isFolder(files)) hold(files);
+    earlier = earlierKit(inside(path.dirname(files)));
     part = makePart(dir);
     write(part, ownFiles(dir, earlier));
     putInPlace(dir, part, earlier);
     tidy(dir, part);
   } catch (err) {
+    // Whether something else has the place of a folder the run works in,
+    // which a step can also fail for in words of the system's.
+    const lost = err.lost ? err.message : err.code ? lostWords(lostOn()) : "";
+    err.message = named(err.message);
     if (part && !err.keepPart) removePart(part);
+    for (const at of [...held.keys()]) letGo(at);
     if (unlock) unlock();
     removeMade(made);
     // The new kit is written beside the earlier one before it takes its
@@ -871,9 +990,10 @@ async function saveKit(dir, write) {
     }
     // A process short of file descriptors, or a system short of them, as
     // it writes the kit.
-    if (outOfFiles(err) && !err.keepPart) throw new Error(`The new kit could not be written in ${dir}, as ${SHORT[err.code]}. ${earlier && !earlier.cut ? "The earlier kit there is as it was." : "Nothing was saved there."}`);
+    if (lost || (outOfFiles(err) && !err.keepPart)) throw new Error(`The new kit could not be written in ${dir}, as ${lost || SHORT[err.code]}. ${earlier && !earlier.cut ? "The earlier kit there is as it was." : "Nothing was saved there."}`);
     throw err;
   }
+  for (const at of [...held.keys()]) letGo(at);
   unlock();
 }
 
@@ -916,7 +1036,7 @@ const shortSlug = (text, most) => shortAscii(text, most) || "font";
 // font-700-font.ttf for a style written in Han.
 function saveFiles(families, dir, own = []) {
   const taken = new Set(own.map((name) => name.toLowerCase()));
-  fs.mkdirSync(path.join(dir, "files"));
+  makeFolderIn(path.join(dir, "files"));
   for (const family of families) {
     // The words of the family's name, composed, as the words of a file's
     // style are: a file's own names are read composed (readable in sfnt.js),
@@ -934,7 +1054,7 @@ function saveFiles(families, dir, own = []) {
       let name = `${stem}.${file.format}`;
       for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${stem}-${n}.${file.format}`;
       taken.add(name.toLowerCase());
-      fs.writeFileSync(path.join(dir, "files", name), file.buffer);
+      writeFileIn(path.join(dir, "files", name), file.buffer);
       file.file = `files/${name}`;
       file.sha256 = sha256(file.buffer);
     }
@@ -1081,7 +1201,7 @@ function writeCss(kit, families, dir) {
     if (pick) lines.push(`  --font-${role}-free: ${quote(pick.name)}, ${generic};`);
   }
   lines.push("}", "");
-  fs.writeFileSync(path.join(dir, "fonts.css"), lines.join("\n"));
+  writeFileIn(path.join(dir, "fonts.css"), lines.join("\n"));
 }
 
 const short = (text, n) => {
@@ -1212,7 +1332,7 @@ function writeMarkdown(kit, families, dir) {
     `\`--font-heading\` and the others are the site's own fonts. \`--font-heading-free\` and the other -free variables are the closest free fonts${fromLibraries ? ", loaded from Google Fonts or Fontsource" : ""}.${unloaded.names.length ? ` ${unloadedText({ ...unloaded, names: unloaded.names.map((name) => `\`${name}\``) }, (it) => `fonts.css does not load ${it}`, fromLibraries)}` : ""} A commercial font is licensed by its maker, and the site's license does not carry over to other uses.`,
   );
   if (kit.notes.length) lines.push("", "## Notes", "", ...kit.notes.map((note) => `- ${mdLine(note)}`));
-  fs.writeFileSync(path.join(dir, "FONTS.md"), lines.join("\n") + "\n");
+  writeFileIn(path.join(dir, "FONTS.md"), lines.join("\n") + "\n");
 }
 
 function publicFamily(family) {
@@ -1631,7 +1751,7 @@ async function makeFontKit(rawUrl, { dir, files = true, timeLimit = 120_000, log
       // Each character that acts on a terminal or hides in text as a \u
       // escape, as on stdout (lib/text.js toJson): the file reads back the
       // same.
-      fs.writeFileSync(path.join(part, "fonts.json"), `${toJson(kit, 2)}\n`);
+      writeFileIn(path.join(part, "fonts.json"), `${toJson(kit, 2)}\n`);
       writeMarkdown(kit, kit.families, part);
       writeCss(kit, kit.families, part);
     });
@@ -1655,4 +1775,4 @@ function stopRuns() {
   return stopped;
 }
 
-module.exports = { makeFontKit, normalizeUrl, prepareDir, earlierKit, saveKit, startMessage, stopRuns, slug, triedNotes, unreadNotes, skippedNotes, lostNotes, scriptNotes, walkNotes };
+module.exports = { makeFontKit, normalizeUrl, prepareDir, earlierKit, saveKit, makeFolderIn, writeFileIn, startMessage, stopRuns, slug, triedNotes, unreadNotes, skippedNotes, lostNotes, scriptNotes, walkNotes };
