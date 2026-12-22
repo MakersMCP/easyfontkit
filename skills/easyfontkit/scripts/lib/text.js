@@ -19,6 +19,25 @@ const CONTROLS = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]+/g;
 // kit prints, the user's own paths and names among it, as they were given.
 const noControls = (text) => String(text === undefined || text === null ? "" : text).replace(CONTROLS, " ");
 
+// Where a zero width joiner or non joiner (U+200D, U+200C) is needed, as the
+// lookarounds of a pattern. Anywhere else one shows nothing, and a row of
+// them can spell words no screen shows. The scripts written from right to
+// left, those of India and South East Asia and Mongolian need one beside a
+// letter, a mark or a digit of theirs, on either side, as Persian parts a
+// word after a digit or a Latin name too, and an emoji needs the joiner
+// between two of its parts. A mark or a sign that such a script shares with
+// Latin, Greek, Cyrillic or Chinese, as the diaeresis of an ä written as two
+// characters, needs none, and neither does a letter no screen shows.
+const scripts = (names) => names.map((name) => `\\p{Script_Extensions=${name}}`).join("");
+const JOINING = scripts(["Arabic", "Hebrew", "Syriac", "Thaana", "Nko", "Adlam", "Mandaic", "Mongolian", "Phags_Pa", "Devanagari", "Bengali", "Gurmukhi", "Gujarati", "Oriya", "Tamil", "Telugu", "Kannada", "Malayalam", "Sinhala", "Tibetan", "Myanmar", "Khmer", "Balinese", "Javanese", "Chakma", "Meetei_Mayek", "Newa", "Tirhuta"]);
+const NEEDS_JOINER = String.raw`(?![\ufff9-\ufffb\u{13430}-\u{1343f}\p{Default_Ignorable_Code_Point}${scripts(["Latin", "Greek", "Cyrillic", "Han"])}])[${JOINING}]`;
+const JOINS = [
+  String.raw`(?<=${NEEDS_JOINER})[\u200c\u200d]`,
+  String.raw`(?<![\u200c\u200d])[\u200c\u200d](?=${NEEDS_JOINER})`,
+  String.raw`(?<=[\p{Extended_Pictographic}\p{Emoji_Modifier}]\ufe0f?)\u200d(?=\p{Extended_Pictographic})`,
+].join("|");
+const UNNEEDED_JOINER = new RegExp(`(?=[\\u200c\\u200d])(?!${JOINS})[\\u200c\\u200d]`, "gu");
+
 // Text a site wrote without the characters that do not show, which can hide
 // words from a person who reads the kit while an agent reads them, or turn
 // the words around. A byte order mark is a space, as between two words.
@@ -34,14 +53,10 @@ const noControls = (text) => String(text === undefined || text === null ? "" : t
 // Japanese names need it, Mongolian's free variation selectors after a
 // Mongolian letter, and its vowel separator between two. One after any other
 // character, or a run of them, which can carry bytes no screen shows, goes.
-// The zero width joiner and non joiner stay, one at a time, after a letter
-// outside ASCII, a mark such as a virama, an emoji or an emoji's skin tone,
-// as Persian, the scripts of India and emoji need them. Each text is cleaned
-// as a whole, so one that starts with a joiner or a selector loses it, as a
-// text node of a page does whose letter ends the node before it. Its patterns
-// are all in it, so the page model of --facts runs this very function in the
-// page, in a JavaScript world of the kit's own
-// (see facts.js PAGE_MODEL).
+// The zero width joiner and non joiner stay, one at a time, where a script or
+// an emoji needs them (JOINS). Each text is cleaned as a whole, so one that
+// starts with a selector loses it, as a text node of a page does whose letter
+// ends the node before it.
 function withoutHidden(text) {
   return String(text)
     .replace(/\ufeff/g, " ")
@@ -50,7 +65,7 @@ function withoutHidden(text) {
     .replace(/(\p{Extended_Pictographic}|[#*0-9])([\ufe0e\ufe0f])|(\p{Ideographic})([\ufe00-\ufe0f\u{e0100}-\u{e01ef}])|[\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, (all, emoji, presentation, ideograph, variant) => (emoji ? emoji + presentation : ideograph ? ideograph + variant : ""))
     .replace(/((?=\p{L})\p{Script=Mongolian})([\u180b-\u180d\u180f])|((?=\p{L})\p{Script=Mongolian})\u180e(?=(?=\p{L})\p{Script=Mongolian})|[\u180b-\u180f]/gu, (all, letter, variant, before) => (letter ? letter + variant : before ? `${before}\u180e` : ""))
     .replace(/([\u200c\u200d])[\u200c\u200d]+/gu, "$1")
-    .replace(/(?<=[\u0000-\u007f])[\u200c\u200d]|(?<![\p{L}\p{M}\p{Extended_Pictographic}\p{Emoji_Modifier}])[\u200c\u200d]/gu, "");
+    .replace(UNNEEDED_JOINER, "");
 }
 
 // Text a site wrote, with its control characters and the characters that do
@@ -139,15 +154,15 @@ const ACTS = /[\x00-\x1f\x7f-\x9f\u2028\u2029\ufff9-\ufffb\u{13430}-\u{1343f}\p{
 // Text for the terminal, on one line: each of those characters, a line
 // break among them, as ?, so a value a line repeats, a page's font name or
 // the user's folder, sets no title, writes to no clipboard and starts no
-// line of its own. A variation selector or a joiner right after a character
-// it is made for stays, one of them, as withoutHidden keeps it: the user's
+// line of its own. A variation selector right after a character it is made
+// for and a joiner where it is needed stay, as withoutHidden keeps them: the user's
 // folder can be named with an emoji or an ideograph that has one, and a
 // page's font in Mongolian, Persian or a script of India.
 const MADE_FOR = [
   String.raw`(?<=[\p{Extended_Pictographic}#*0-9])[\ufe0e\ufe0f]`,
   String.raw`(?<=\p{Ideographic})[\ufe00-\ufe0f\u{e0100}-\u{e01ef}]`,
   String.raw`(?<=(?=\p{L})\p{Script=Mongolian})(?:[\u180b-\u180d\u180f]|\u180e(?=(?=\p{L})\p{Script=Mongolian}))`,
-  String.raw`(?<=(?![\0-\x7f])[\p{L}\p{M}\p{Extended_Pictographic}\p{Emoji_Modifier}])[\u200c\u200d]`,
+  JOINS,
 ].join("|");
 const UNSEEN = new RegExp(`(?!${MADE_FOR})${ACTS.source}`, "gu");
 const oneLine = (text) => String(text).replace(UNSEEN, "?");
