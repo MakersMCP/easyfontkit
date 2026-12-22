@@ -11,7 +11,7 @@ const os = require("node:os");
 const path = require("node:path");
 
 const LIB = [["skills", require("../package.json").name, "scripts", "lib"], ["src"]].map((at) => path.join(__dirname, "..", ...at, "temp.js")).find((file) => fs.existsSync(file));
-const { othersRename, makeTemp, isMade, forgetTemp } = require(LIB);
+const { othersRename, makeTemp, isMade, isOurs, forgetTemp } = require(LIB);
 
 const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "temp-test-")));
 after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -97,6 +97,50 @@ test("the folder around it goes with it, but only while it is that folder and em
   assert.equal(isMade(temp), false);
   forgetTemp(temp);
   assert.ok(fs.existsSync(temp));
+});
+
+test("a folder that a program the run started made again at its name is the run's to remove, but none that another folder's name or a link leads to", posix, () => {
+  // The person's folder in a temp folder that leaves each user their own names,
+  // where a name that led there, or a link to it, had it taken away.
+  const theirs = place(0o1777);
+  for (const mode of [0o1777, 0o700, 0o777]) {
+    const parent = place(0o755);
+    const temp = path.join(parent, "temp");
+    fs.mkdirSync(temp);
+    fs.chmodSync(temp, mode);
+    const said = mode.toString(8);
+    const made = makeTemp(temp, "kit-run-");
+    const name = path.basename(made);
+    assert.equal(isOurs(made), true, said);
+    // Made again once it was gone, by a number it did not have.
+    fs.renameSync(made, path.join(path.dirname(made), "first"));
+    assert.equal(isOurs(made), true, said);
+    fs.mkdirSync(made);
+    assert.deepEqual([isMade(made), isOurs(made)], [false, true], said);
+    fs.mkdirSync(path.join(theirs, name));
+    // The folder it is in goes, and a link leads to theirs, or theirs has its name.
+    const room = path.dirname(made);
+    fs.renameSync(room, path.join(parent, "away"));
+    fs.symlinkSync(theirs, room);
+    assert.ok(fs.existsSync(made));
+    assert.equal(isOurs(made), false, said);
+    fs.unlinkSync(room);
+    fs.renameSync(theirs, room);
+    assert.equal(isOurs(made), false, said);
+    fs.renameSync(room, theirs);
+    // A link to the folder it is in still leads to the run's own.
+    fs.symlinkSync(path.join(parent, "away"), room);
+    assert.equal(isOurs(made), true, said);
+    // Where others may change names in the folder it is in by now, only itself.
+    fs.chmodSync(path.join(parent, "away"), 0o777);
+    assert.equal(isOurs(made), false, said);
+    fs.rmdirSync(made);
+    fs.renameSync(path.join(room, "first"), made);
+    assert.equal(isOurs(made), true, said);
+    forgetTemp(made);
+    assert.equal(isOurs(made), false, said);
+  }
+  assert.equal(isOurs(theirs), false);
 });
 
 test("a folder that comes in its place as it is made is refused, and nothing is made in it", posix, () => {
@@ -223,7 +267,7 @@ test("on a disk that numbers a folder anew at every look, the one at the name is
       stat.uid += theirs;
     }, () => {
       const made = makeTemp(temp, "kit-run-");
-      assert.equal(isMade(made), true, mode.toString(8));
+      assert.deepEqual([isMade(made), isOurs(made)], [true, true], mode.toString(8));
       theirs = 1n;
       assert.equal(isMade(made), false);
       theirs = 0n;

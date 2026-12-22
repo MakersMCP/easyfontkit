@@ -18,14 +18,13 @@ const path = require("node:path");
 // bit. Root may do so in any folder. One that gives no look is told by the step
 // that needs it.
 function othersRename(place) {
-  if (typeof process.getuid !== "function") return false;
   try {
-    const { uid, mode } = fs.statSync(place);
-    return ![0, process.getuid()].includes(uid) || ((mode & 0o022) !== 0 && (mode & 0o1000) === 0);
+    return toOthers(fs.statSync(place, { bigint: true }));
   } catch {
     return false;
   }
 }
+const toOthers = ({ uid, mode }) => typeof process.getuid === "function" && (![0n, BigInt(process.getuid())].includes(uid) || ((mode & 0o022n) !== 0n && (mode & 0o1000n) === 0n));
 
 const look = (at) => {
   try {
@@ -50,13 +49,22 @@ function numbersAnew(at, was) {
 // Whether the folder at `at` is the one that `was`, a look at one, is of. A disk
 // that numbers folders `anew` tells no two of one user apart, and the one at the
 // name is taken for it there.
-function still(at, was, anew) {
-  const now = look(at);
-  return alike(now, was) || Boolean(anew && now && was && now.uid === was.uid);
+const still = (at, was, anew) => same(look(at), was, anew);
+const same = (now, was, anew) => alike(now, was) || Boolean(anew && now && was && now.uid === was.uid);
+
+// A look at the folder `dir` is in, through a link where the temp folder is one,
+// if nobody else may give what is in it another name. Else null.
+function roomOf(dir) {
+  try {
+    const stat = fs.statSync(path.dirname(dir), { bigint: true });
+    return toOthers(stat) ? null : stat;
+  } catch {
+    return null;
+  }
 }
 
-// The folders made, each with a look at it, and at the one around it where it has
-// one.
+// The folders made, each with a look at it, at the one around it where it has one,
+// and at the one it is in, `room`, where nobody else may change names in that.
 const made = new Map();
 
 // A new folder for this run alone in the folder `place`, named `start` and six
@@ -75,7 +83,7 @@ function makeTemp(place, start) {
   const outer = fs.mkdtempSync(path.join(place, start));
   if (!othersRename(place)) {
     const own = look(outer);
-    made.set(outer, { own, anew: numbersAnew(outer, own) });
+    made.set(outer, { own, room: roomOf(outer), anew: numbersAnew(outer, own) });
     return outer;
   }
   const around = look(outer);
@@ -100,7 +108,7 @@ function makeTemp(place, start) {
     if (inner) drop(own);
     throw new Error(`another folder came in the place of ${outer} as it was made, in a temp folder where others may do that`);
   }
-  made.set(own, { own: inner, outer, around, anew });
+  made.set(own, { own: inner, room: toOthers(around) ? null : around, outer, around, anew });
   return own;
 }
 
@@ -117,6 +125,16 @@ function drop(at) {
 // before it is removed, and before anything there is moved or removed by name.
 const isMade = (dir) => made.has(dir) && still(dir, made.get(dir).own, made.get(dir).anew);
 
+// Whether what has the name of `dir` now, a folder of makeTemp()'s, is the run's
+// to remove: that folder, or one made there again after it, as a browser's helper
+// does as it ends. The second only in the very folder the first was in, where
+// nobody else could have put it: by a link in the place of that one, the name led
+// to a folder of the person's in /tmp.
+function isOurs(dir) {
+  const { room, anew } = made.get(dir) || {};
+  return isMade(dir) || Boolean(room && same(roomOf(dir), room, anew));
+}
+
 // Once `dir` is removed: the folder around it goes too, where it has one and that
 // is empty, and it is known no more.
 function forgetTemp(dir) {
@@ -125,4 +143,4 @@ function forgetTemp(dir) {
   if (outer && still(outer, around, anew)) drop(outer);
 }
 
-module.exports = { othersRename, makeTemp, isMade, forgetTemp };
+module.exports = { othersRename, makeTemp, isMade, isOurs, forgetTemp };
