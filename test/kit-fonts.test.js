@@ -40,9 +40,12 @@ const noSignals = process.platform === "win32" && "no POSIX signals or shell scr
 // runners whenever a browser is found. The test of the desktop's portal, in
 // kit-guard.test.js, also needs dbus-daemon and a Python with Gio, which
 // test.yml does not install, and is skipped where either is missing: this
-// test does not check that. The browser's version is said here, as a test
-// that fails on what Chrome does is read against it.
-test("on GitHub's runners a browser is found, so no test that starts one is skipped there for want of one", { skip: process.env.GITHUB_ACTIONS !== "true" && "not on a GitHub runner" }, (t) => {
+// test does not check that. A job that runs without a browser on purpose, as
+// test.yml's in a container, says so in EASYFONTKIT_TESTS_WITHOUT_BROWSER. The
+// browser's version is said here, as a test that fails on what Chrome does is
+// read against it.
+const without = process.env.EASYFONTKIT_TESTS_WITHOUT_BROWSER;
+test("on GitHub's runners a browser is found, so no test that starts one is skipped there for want of one", { skip: process.env.GITHUB_ACTIONS !== "true" ? "not on a GitHub runner" : without ? `the job runs without a browser: ${without}` : false }, (t) => {
   const found = findChrome();
   assert.ok(found, "no Chrome, Chromium, Edge or Brave was found on this runner, so the tests that start a browser were skipped");
   t.diagnostic(`the tests' browser is ${found}, ${String(spawnSync(found, ["--version"], { encoding: "utf8", timeout: 30_000 }).stdout).trim()}`);
@@ -92,9 +95,15 @@ scan.scanPage = async () => {
 const gone = (pid) => {
   try {
     process.kill(pid, 0);
-    return false;
   } catch {
     return true;
+  }
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    return /^[ZX]/.test(stat.slice(stat.lastIndexOf(")") + 2));
+  } catch {
+    // Gone since on Linux; macOS has no /proc.
+    return process.platform === "linux";
   }
 };
 

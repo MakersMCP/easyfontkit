@@ -5,7 +5,8 @@
 // runners and the Node.js versions of test.yml and of publish.yml's tests,
 // the step that lets Chrome's sandbox start placed before the tests, and a
 // publish that waits for every test job and takes only a tag that is the
-// package's version. Read as text: Node comes with no YAML parser. No test
+// package's version. Each job ends after a time of its own, and one more runs
+// the tests where there is no browser. Read as text: Node comes with no YAML parser. No test
 // read them before, so a workflow edit that dropped a runner or a Node.js,
 // or let publish run without the tests, would have shown only at a release.
 
@@ -34,7 +35,8 @@ test("test.yml and publish.yml test on Ubuntu 22.04, 24.04 and ubuntu-latest, ea
   assert.deepEqual(tested, { os: ["ubuntu-22.04", "ubuntu-24.04", "ubuntu-latest"], node: ["22", "24"] });
   assert.equal(`>=${tested.node[0]}`, require("../package.json").engines.node, "the lowest Node.js tested is the lowest the kit takes");
   assert.deepEqual(matrix("publish.yml"), tested, "a release is tested as every push is");
-  assert.match(workflow("test.yml"), /\non:\n {2}push:\n/);
+  // A push to a branch, and no tag, whose release has publish.yml run them.
+  assert.match(workflow("test.yml"), /\non:\n {2}push:\n {4}branches: \["\*\*"\]\n {2}pull_request:\n\njobs:\n/);
   assert.match(workflow("publish.yml"), /\non:\n {2}release:\n {4}types: \[created\]\n/);
   for (const name of ["test.yml", "publish.yml"]) {
     const text = workflow(name);
@@ -49,6 +51,30 @@ test("test.yml and publish.yml test on Ubuntu 22.04, 24.04 and ubuntu-latest, ea
   assert.ok(readme.includes(`\n${line} `), `the README's Requirements say: ${line}`);
   const chrome = `the ones GitHub's ${words(tested.os)} runners come with`;
   assert.ok(readme.includes(chrome), `the README's Requirements say the Chrome it is tested with is ${chrome}`);
+});
+
+// apt-get hung for 26 minutes twice on 2026-12-22 in another kit's run, and
+// GitHub's own limit for a job is six hours.
+test("every job of test.yml and publish.yml ends after a time of its own, and so does a step that runs apt-get", () => {
+  const limits = {};
+  for (const name of ["test.yml", "publish.yml"]) {
+    for (const job of workflow(name).split("\njobs:\n")[1].split(/^ {2}(?=[\w-]+:$)/m).slice(1)) {
+      const [, minutes] = /^ {4}timeout-minutes: (\d+)$/m.exec(job) || [];
+      limits[`${name} ${/^[\w-]+/.exec(job)[0]}`] = Number(minutes);
+      for (const step of job.split(/^ {6}- /m).filter((text) => text.includes("apt-get"))) assert.match(step, /^ {8}timeout-minutes: 10$/m, `${name}: ${step}`);
+    }
+  }
+  assert.deepEqual(limits, { "test.yml test": 30, "test.yml without-a-browser": 20, "publish.yml test": 30, "publish.yml publish": 15 });
+});
+
+// A job that said it runs without a browser where one is there would have the
+// tests that start one passed over, should the browser go from its runner.
+test("one job alone, test.yml's in a container that has no browser, tells the tests that it runs without one", () => {
+  const jobs = Object.fromEntries(["test.yml", "publish.yml"].flatMap((name) => workflow(name).split("\njobs:\n")[1].split(/^ {2}(?=[\w-]+:$)/m).slice(1).map((job) => [`${name} ${/^[\w-]+/.exec(job)[0]}`, job])));
+  assert.deepEqual(Object.keys(jobs).filter((name) => /EASYFONTKIT_TESTS_WITHOUT_BROWSER/.test(jobs[name])), ["test.yml without-a-browser"]);
+  assert.match(jobs["test.yml without-a-browser"], /^ {6}EASYFONTKIT_TESTS_WITHOUT_BROWSER: \S/m);
+  assert.match(jobs["test.yml without-a-browser"], /^ {6}- run: npm test$/m);
+  assert.match(jobs["test.yml without-a-browser"], new RegExp(`^ {4}container: node:${/\d+/.exec(require("../package.json").engines.node)[0]}$`, "m"), "the lowest Node.js the kit takes");
 });
 
 test("publish.yml publishes only once every test job has passed, and only a tag that is the package's version, as every manifest that carries the version says it too", () => {

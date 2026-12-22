@@ -170,7 +170,9 @@ const answers = ${JSON.stringify(answers)};
 const real = fs.rmSync;
 fs.rmSync = (at, ...rest) => {
   if (!/^easyfontkit-chrome-\\w{6}$/.test(require("node:path").basename(String(at)))) return real(at, ...rest);
-  fs.appendFileSync(${JSON.stringify(asked)}, Date.now() + "\\n");
+  // By a clock nobody sets: in a container Date.now() gave 189 ms between two
+  // removals the run waits 200 ms between.
+  fs.appendFileSync(${JSON.stringify(asked)}, Math.round(performance.now()) + "\\n");
   if (!answers.length) return real(at, ...rest);
   const code = answers.shift();
   if (code) throw Object.assign(new Error(code), { code });
@@ -519,7 +521,7 @@ test("on Linux, the PATH the browser gets holds after the stand-ins only the fol
   assert.equal(fs.existsSync(ran), false, "no program put in the folder the browser starts in ran");
 });
 
-test("on Linux, the browser starts with a session bus where nothing listens, a socket in its profile that is never made, and with no display, no DISPLAY and a Wayland display that is a socket in its profile that is never made, whatever bus and display this process has, so it cannot hand an address to the desktop's portal and a program it starts finds no display", { skip: ["darwin", "win32"].includes(process.platform) && "Chrome asks the system on macOS and Windows" }, async (t) => {
+test("on Linux, the browser starts with a session bus where nothing listens, a socket in its profile that is never made, and with no display, no DISPLAY and a Wayland display that is a socket in its profile that is never made, whatever bus and display this process has, so it cannot hand an address to the desktop's portal and a program it starts finds no display", { skip: ["darwin", "win32"].includes(process.platform) ? "Chrome asks the system on macOS and Windows" : !fs.existsSync("/bin/bash") && "no bash, which the stand-in browser reads the bus's address with" }, async (t) => {
   // A temp folder whose path has a space and a comma in it, which a D-Bus
   // address writes as %20 and %2c.
   const parent = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-bus-")), "te mp,1");

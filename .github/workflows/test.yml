@@ -1,7 +1,10 @@
 name: test
 
+# Every push to a branch, and no tag: publish.yml runs the same tests before a
+# release, and each release's tag ran them here a second time.
 on:
   push:
+    branches: ["**"]
   pull_request:
 
 jobs:
@@ -16,6 +19,9 @@ jobs:
         os: [ubuntu-22.04, ubuntu-24.04, ubuntu-latest]
         node: [22, 24]
     runs-on: ${{ matrix.os }}
+    # Three times the longest run of late, 9 minutes: GitHub's own limit lets a
+    # run that hangs go on for six hours.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -25,4 +31,18 @@ jobs:
       # needs; 22.04 has no such setting.
       - name: Let Chrome start
         run: if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi
+      - run: npm test
+
+  # Where there is no browser, and as root: the tests that start one are passed
+  # over, as the job tells them, and all the others run and pass. A test that
+  # asks for a browser, or for another program the image has not, and does not
+  # say so shows here.
+  without-a-browser:
+    runs-on: ubuntu-latest
+    container: node:22
+    env:
+      EASYFONTKIT_TESTS_WITHOUT_BROWSER: a container that has none
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: npm test

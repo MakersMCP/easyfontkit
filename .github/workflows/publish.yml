@@ -15,6 +15,9 @@ jobs:
         os: [ubuntu-22.04, ubuntu-24.04, ubuntu-latest]
         node: [22, 24]
     runs-on: ${{ matrix.os }}
+    # Three times the longest run of late, 9 minutes: GitHub's own limit lets a
+    # run that hangs go on for six hours.
+    timeout-minutes: 30
 
     permissions:
       contents: read
@@ -39,6 +42,8 @@ jobs:
   publish:
     needs: test
     runs-on: ubuntu-latest
+    # It takes under a minute.
+    timeout-minutes: 15
 
     permissions:
       contents: read
