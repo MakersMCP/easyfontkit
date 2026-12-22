@@ -65,9 +65,11 @@ const isFile = (file) => {
   const stat = entry(file);
   return Boolean(stat && (stat.isFile() || stat.isSymbolicLink()));
 };
+// The names in a folder, a .. in its path read by the path's text, as the
+// other steps read it (path.join()), and not from where a link leads.
 const namesIn = (dir) => {
   try {
-    return fs.readdirSync(dir);
+    return fs.readdirSync(path.resolve(dir));
   } catch {
     return [];
   }
@@ -199,7 +201,7 @@ function swaps(dir) {
 function earlierKit(dir) {
   let names;
   try {
-    names = fs.readdirSync(dir).filter((name) => !isControl(name));
+    names = fs.readdirSync(path.resolve(dir)).filter((name) => !isControl(name));
   } catch (err) {
     if (err.code === "ENOENT") return null;
     throw err;
@@ -465,8 +467,10 @@ const goneMessage = () => startMessage("ENOENT");
 // remake() makes it again for this run. A relative dir in a folder the run
 // was started in that has gone since, as while the page was read, cannot be
 // made again, and the run stops and says so, where it waited for a lock no
-// run holds. Gives the function that lets go of the lock, which removes it
-// only while it is still this run's.
+// run holds. The way to the folder is looked at each time before the lock is
+// asked for, so none is made, or a killed run's taken away, beyond a link that
+// came there meanwhile. Gives the function that lets go of the lock, which
+// removes it only while it is still this run's.
 async function lock(dir, remake) {
   const file = path.join(dir, LOCK);
   const mine = String(process.pid);
@@ -495,6 +499,7 @@ async function lock(dir, remake) {
     }
   };
   for (let waited = 0; ; waited += 50) {
+    noLink(dir);
     const fd = take();
     if (fd !== undefined) {
       try {
@@ -738,17 +743,31 @@ function firstMissing(target) {
   return missing;
 }
 
-// The folders made for a kit that was not saved, from the kit's folder up
-// to the first one made, as long as they are empty. One a mkdir that failed
-// partway did not get to is passed over.
-function removeMade(dir, made) {
-  for (let at = path.resolve(dir); ; at = path.dirname(at)) {
+// The number of the folder at a path on its disk, or null where none is.
+const folderId = (at) => {
+  try {
+    const stat = fs.lstatSync(at, { bigint: true });
+    return `${stat.dev}:${stat.ino}`;
+  } catch {
+    return null;
+  }
+};
+
+// The folders made for a kit that was not saved, each with the number it had
+// as the run made it, from the kit's folder up, as long as they are empty and
+// still the ones the run made: another folder can have come in the place of
+// one since, as through a link put on the way. One a mkdir that failed partway
+// did not get to is passed over.
+function removeMade(made) {
+  for (const at of [...made.keys()].sort((a, b) => b.length - a.length)) {
+    const now = folderId(at);
+    if (now === null) continue;
+    if (now !== made.get(at)) return;
     try {
       fs.rmdirSync(at);
-    } catch (err) {
-      if (err.code !== "ENOENT") return;
+    } catch {
+      return;
     }
-    if (at === path.resolve(made) || path.dirname(at) === at) return;
   }
 }
 
@@ -785,7 +804,7 @@ function tidy(dir, part) {
 // is done, never halfway. The folder is read again here, as it can have
 // changed while the page was read.
 async function saveKit(dir, write) {
-  let made;
+  const made = new Map();
   let unlock = null;
   let part = "";
   let earlier = null;
@@ -799,18 +818,21 @@ async function saveKit(dir, write) {
     // Made again, and then this run's, when it goes while this run waits
     // for the lock, also when this run had made it before: two runs that
     // make the same new path at the same moment can each count part of it
-    // as their own, and the one that fails removes that part. made is the
-    // highest folder this run has made, which is the shortest path.
-    const highest = (folder) => {
-      if (folder && (!made || folder.length < made.length)) made = folder;
+    // as their own, and the one that fails removes that part. made holds each
+    // folder this run has made, from `first`, the highest of them, down.
+    const counted = (first) => {
+      for (let at = target; first; at = path.dirname(at)) {
+        made.set(at, folderId(at));
+        if (at === path.resolve(first) || path.dirname(at) === at) break;
+      }
     };
     const makeFolder = () => {
       noLink(dir);
       const missing = firstMissing(target);
       try {
-        highest(fs.mkdirSync(target, { recursive: true }));
+        counted(fs.mkdirSync(target, { recursive: true }));
       } catch (err) {
-        highest(missing);
+        counted(missing);
         throw err;
       }
     };
@@ -831,7 +853,7 @@ async function saveKit(dir, write) {
   } catch (err) {
     if (part && !err.keepPart) removePart(part);
     if (unlock) unlock();
-    if (made) removeMade(dir, made);
+    removeMade(made);
     // The new kit is written beside the earlier one before it takes its
     // place, so a replacing run needs room for both. A disk or quota that
     // runs out is said plainly, and the earlier kit is untouched. One that

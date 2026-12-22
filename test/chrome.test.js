@@ -156,6 +156,7 @@ test("the browser's profile goes though the first removals of it end without a w
   for (const [answers, left] of [
     [["", ""], 3],
     [["ENOTEMPTY", "", "EBUSY"], 4],
+    [["EMFILE", "ENFILE", "ENOENT", "EPERM"], 5],
     [["EACCES"], 1],
   ]) {
     fs.writeFileSync(preload, `const fs = require("node:fs");
@@ -163,7 +164,7 @@ const answers = ${JSON.stringify(answers)};
 const real = fs.rmSync;
 fs.rmSync = (at, ...rest) => {
   if (!/^easyfontkit-chrome-\\w{6}$/.test(require("node:path").basename(String(at)))) return real(at, ...rest);
-  fs.appendFileSync(${JSON.stringify(asked)}, "x");
+  fs.appendFileSync(${JSON.stringify(asked)}, Date.now() + "\\n");
   if (!answers.length) return real(at, ...rest);
   const code = answers.shift();
   if (code) throw Object.assign(new Error(code), { code });
@@ -172,9 +173,42 @@ fs.rmSync = (at, ...rest) => {
     fs.rmSync(asked, { force: true });
     const run = spawnSync(process.execPath, ["-r", preload, CLI, "http://127.0.0.1:9/", "--out", path.join(parent, "out")], { encoding: "utf8", env: { ...process.env, CHROME_PATH: chrome, TMPDIR: temp }, timeout: 60_000 });
     assert.match(run.stderr, /^easyfontkit: chrome did not start: CHROME_PATH is .*, which ended before it answered/);
-    assert.equal(fs.readFileSync(asked, "utf8").length, left, JSON.stringify(answers));
+    const times = fs.readFileSync(asked, "utf8").split("\n").slice(0, -1).map(Number);
+    assert.equal(times.length, left, JSON.stringify(answers));
+    // 100 ms after the first, and as much longer after each.
+    for (let n = 1; n < times.length; n++) assert.ok(times[n] - times[n - 1] >= 100 * n - 5, `${JSON.stringify(answers)}: ${times.map((time) => time - times[0])}`);
     assert.deepEqual(fs.readdirSync(temp), [], JSON.stringify(answers));
   }
+});
+
+test("a temp folder that is no full path, in a start folder whose path the system does not give, is told as that before the browser starts, by a caller of launch() too", { skip: process.platform === "win32" && "no executable scripts of this kind on Windows" }, async (t) => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-relative-"));
+  const started = path.join(parent, "started");
+  const chrome = path.join(parent, "chrome");
+  fs.writeFileSync(chrome, `#!/bin/sh\necho started > ${shText(started)}\n`, { mode: 0o755 });
+  const { cwd } = process;
+  const saved = Object.fromEntries(["CHROME_PATH", "TMPDIR"].map((name) => [name, process.env[name]]));
+  t.after(() => {
+    process.cwd = cwd;
+    for (const [name, value] of Object.entries(saved)) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    fs.rmSync(parent, { recursive: true, force: true });
+  });
+  Object.assign(process.env, { CHROME_PATH: chrome, TMPDIR: "tmp" });
+  for (const [code, why] of [
+    ["ENOENT", "the folder the run was started in is gone"],
+    ["ENAMETOOLONG", "the folder the run was started in has a path longer than the system takes"],
+    ["EPERM", "the system does not give the path of the folder the run was started in (EPERM)"],
+  ]) {
+    process.cwd = () => {
+      throw Object.assign(new Error(`${code}: uv_cwd`), { code, syscall: "uv_cwd" });
+    };
+    await assert.rejects(launch({ width: 100, height: 100 }), { message: `chrome did not start: easyfontkit could not make the browser's profile in tmp, as ${why}. Set TMPDIR to the full path of a folder this user may write in, with room to spare.` });
+    // makeFontKit() asks before that, for a folder of its caller's that is no
+    // full path either.
+    await assert.rejects(makeFontKit("http://127.0.0.1:9/", { dir: "fonts/acme" }), { message: new RegExp(`^${why[0].toUpperCase()}${why.slice(1).replace(/[()]/g, "\\$&")}, so no kit was made\\. Run it from .*, or give --out and TMPDIR as full paths\\.$`) });
+  }
+  process.cwd = cwd;
+  assert.equal(fs.existsSync(started), false, "the browser was started");
 });
 
 test("the line of user-dirs.dirs that names the browser's download folder is written only for a path the file can hold: none with a line feed in it, and none that makes the line longer than the 511 bytes the browser reads of one, its escapes counted", () => {
