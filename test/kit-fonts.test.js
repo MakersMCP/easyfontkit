@@ -2025,6 +2025,90 @@ test("the part folder is made with mkdir, so the access a default ACL gives othe
   }
 });
 
+// Under a umask of 002, Ubuntu's own, the group of a team's folder could put a
+// file among a new kit's, or a step in the list of moves the next run follows.
+test("nobody but the user may write in a run's part folder, in the file that says whose it is, in the folders the earlier kit's files wait in or in its list of moves, from the moment each is made and whatever the umask; the kit's own files, and the files folder of a first one, have the access any made there has", { skip: process.platform === "win32" && "no modes on Windows" }, () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-modes-"));
+  try {
+    const log = path.join(parent, "made");
+    const stub = path.join(parent, "stub.js");
+    fs.writeFileSync(stub, `${readOf("")}
+const fs = require("node:fs");
+process.umask(0);
+for (const name of ["mkdirSync", "writeFileSync"]) {
+  const real = fs[name];
+  fs[name] = (at, ...rest) => {
+    const made = real(at, ...rest);
+    const file = String(at).replace(/^\\/proc\\/self\\/fd\\/\\d+/, (folder) => fs.readlinkSync(folder));
+    const inPart = /\\.easyfontkit-part-[^/]+(.*)$/.exec(file);
+    if (inPart) fs.appendFileSync(${JSON.stringify(log)}, "part" + inPart[1] + " " + (fs.lstatSync(file).mode & 0o7777).toString(8) + "\\n");
+    return made;
+  };
+}
+`);
+    const dir = path.join(parent, "kit");
+    const shut = ["part 755", "part/part.txt 644", "part/earlier 755", "part/earlier/files 755", "part/moves.json.tmp 644"];
+    const open = ["part/fonts.json 666", "part/FONTS.md 666", "part/fonts.css 666"];
+    for (const [files, made] of [["part/files 777", {}], ["part/files 755", null]]) {
+      if (!made) earlierKitIn(dir);
+      fs.rmSync(log, { force: true });
+      const run = spawnSync(process.execPath, ["-r", stub, CLI, "http://127.0.0.1:9/", "--out", dir], { encoding: "utf8", timeout: 60_000 });
+      assert.equal(run.status, 0, run.stderr);
+      assert.deepEqual(fs.readFileSync(log, "utf8").split("\n").slice(0, -1).sort(), [...shut, ...open, files].sort());
+      fs.rmSync(dir, { recursive: true });
+    }
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test("a folder a run makes for itself that others may write in all the same, as by an access list its disk hands down, is shut, or used as it is where its disk refuses that; one something came into before it was shut, or that belongs to another user, is not taken for the run's, and the earlier kit stays", { skip: process.platform === "win32" && "no modes on Windows" }, async (t) => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-shut-"));
+  const { mkdirSync, fchmodSync, lstatSync } = fs;
+  const real = { mkdirSync, fchmodSync, lstatSync };
+  t.after(() => {
+    Object.assign(fs, real);
+    fs.rmSync(parent, { recursive: true, force: true });
+  });
+  // Every folder made in the kit's is open to all as it comes.
+  const open = (at, ...rest) => {
+    const made = mkdirSync(at, ...rest);
+    if (/easyfontkit-part-/.test(byNames(at))) fs.chmodSync(at, 0o777);
+    return made;
+  };
+  const taken = /^The new kit could not be written in \S+, as something else took the place of the folder \S+ meanwhile, and nothing was moved or removed through it\. The earlier kit there is as it was\.$/;
+  let n = 0;
+  for (const [stubs, mode, refused] of [
+    [{ mkdirSync: open }, "755"],
+    [{ mkdirSync: open, fchmodSync: () => { throw Object.assign(new Error("EPERM"), { code: "EPERM" }); } }, "777"],
+    [{ mkdirSync: open, fchmodSync: (fd, to) => { fs.writeFileSync(`${fs.readlinkSync(`/proc/self/fd/${fd}`)}/theirs.txt`, "theirs"); fchmodSync(fd, to); } }, "", taken],
+    [{ lstatSync: (at, ...rest) => { const stat = lstatSync(at, ...rest); return String(at).endsWith("/.") ? Object.assign(stat, { uid: stat.uid + 1 }) : stat; } }, "", taken],
+  ]) {
+    // A folder is told by its open descriptor on Linux only.
+    if (stubs.mkdirSync && process.platform !== "linux") continue;
+    const dir = path.join(parent, `kit${n++}`);
+    earlierKitIn(dir);
+    const before = snapshot(dir, { folderTimes: false });
+    let seen = "";
+    Object.assign(fs, stubs);
+    const saving = saveKit(dir, (part) => {
+      seen = (fs.statSync(part).mode & 0o777).toString(8);
+      newKitIn(part, ["inter-400.woff2"]);
+    });
+    try {
+      if (refused) await assert.rejects(saving, { message: refused });
+      else await saving;
+    } finally {
+      Object.assign(fs, real);
+    }
+    if (refused) assert.deepEqual(snapshot(dir, { folderTimes: false }).filter((line) => !line.startsWith(".easyfontkit-part-")), before);
+    else {
+      assert.equal(seen, mode);
+      assert.deepEqual(fs.readdirSync(dir).sort(), ["FONTS.md", "files", "fonts.css", "fonts.json"]);
+    }
+  }
+});
+
 test("a stop by SIGINT, SIGQUIT, SIGTERM or SIGHUP kills the browser, leaves the folder as it was, says so and ends the run by that signal, also when a second one comes", { skip: noSignals }, async () => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-signal-"));
   const groups = [];

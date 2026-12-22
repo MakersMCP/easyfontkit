@@ -614,14 +614,35 @@ const named = (text) => text.replace(/\/proc\/self\/fd\/\d+/g, (open) => [...hel
 // A folder made, in one held, and held from then on. One just made is empty:
 // with anything in it, it is another that has its name by then, and is not
 // held.
-function makeFolderIn(at) {
-  fs.mkdirSync(wayTo(at));
+function makeFolderIn(at, mode = 0o777) {
+  fs.mkdirSync(wayTo(at), { mode });
   hold(at);
   if (namesIn(inside(at)).length) held.get(at).id = null;
 }
+// One nobody else may make, replace or remove anything in, though the umask or
+// a default ACL lets them into the kit's folder: the new kit waits in such a
+// folder, and the earlier kit's files. Others may look into it, as another
+// user's run does into what a killed run left (swaps()). mkdir's own mode shuts
+// it, so it is never open for a moment, and it keeps the group and the access
+// the folder around it hands down but for the right to write (kit lessons
+// 3.37). One that is open to others all the same, as by an ACL a network disk
+// hands down, is shut through its descriptor, and has to be empty still.
+function makeOwnFolder(at) {
+  makeFolderIn(at, 0o755);
+  const { fd } = held.get(at);
+  if (fd === undefined || !held.get(at).id) return;
+  const { mode } = fs.fstatSync(fd);
+  if (!(mode & 0o022)) return;
+  try {
+    fs.fchmodSync(fd, mode & 0o7755);
+  } catch {
+    // Its disk keeps no modes, or lets nobody change one: it is used as it is.
+  }
+  if (namesIn(inside(at)).length) held.get(at).id = null;
+}
 // A file written in a folder held, never over one that is there.
-function writeFileIn(at, text) {
-  fs.writeFileSync(wayTo(at), text, { flag: "wx" });
+function writeFileIn(at, text, mode = 0o666) {
+  fs.writeFileSync(wayTo(at), text, { flag: "wx", mode });
 }
 // A file in a folder held removed, or a folder held once it is empty, tried
 // again for a moment while it is still used, as while a virus scanner reads
@@ -641,21 +662,27 @@ function removeHeld(at) {
 }
 
 // Made with mkdir, not mkdtemp: under a default ACL, mkdtemp's mode 0700
-// would shut out the others that ACL lets into the folder, like a hosted
-// worker that removes what a killed run left. A file in it that holds its
-// name marks it as a run's own (see isPart).
+// would shut out the others that ACL lets look into the folder. A file in it
+// that holds its name marks it as a run's own (see isPart), and tells whose the
+// folder is: another user who may write in the kit's folder can give the one
+// just made another name and put an empty one of theirs, open to all, in its
+// place before it is held. A disk can give all that is made on it to one user,
+// as one reached over a network does, so the folder's owner is held against the
+// file's and not against this user.
 const MARK = "part.txt";
 function makePart(dir) {
   for (;;) {
     const part = path.join(dir, `.easyfontkit-part-${process.pid}-${crypto.randomBytes(4).toString("hex")}`);
+    const mark = path.join(part, MARK);
     try {
-      makeFolderIn(part);
+      makeOwnFolder(part);
     } catch (err) {
       if (err.code !== "EEXIST") throw err;
       continue;
     }
     try {
-      writeFileIn(path.join(part, MARK), path.basename(part));
+      writeFileIn(mark, path.basename(part), 0o644);
+      if (fs.lstatSync(`${inside(part)}/.`).uid !== fs.lstatSync(wayTo(mark)).uid) held.get(part).id = null;
     } catch (err) {
       removePart(part);
       throw err;
@@ -820,9 +847,10 @@ function putInPlace(dir, part, earlier) {
   if (withFiles && !held.has(path.join(dir, "files"))) plan(`${own}/files`, "files");
   else if (withFiles) for (const name of fs.readdirSync(inside(path.join(part, "files")))) plan(`${own}/files/${name}`, `files/${name}`);
   plan(`${own}/fonts.json`, "fonts.json");
-  makeFolderIn(path.join(part, "earlier"));
-  makeFolderIn(path.join(part, "earlier", "files"));
-  writeFileIn(path.join(part, `${MOVES}.tmp`), JSON.stringify(moves));
+  makeOwnFolder(path.join(part, "earlier"));
+  makeOwnFolder(path.join(part, "earlier", "files"));
+  // Nobody else may write in the list either, which the next run follows.
+  writeFileIn(path.join(part, `${MOVES}.tmp`), JSON.stringify(moves), 0o644);
   rename(path.join(part, `${MOVES}.tmp`), path.join(part, MOVES));
   let done = 0;
   try {
@@ -1071,7 +1099,11 @@ const shortSlug = (text, most) => shortAscii(text, most) || "font";
 // font-700-font.ttf for a style written in Han.
 function saveFiles(families, dir, own = []) {
   const taken = new Set(own.map((name) => name.toLowerCase()));
-  makeFolderIn(path.join(dir, "files"));
+  // Where the kit's folder has no files folder yet, this one goes in as that
+  // (putInPlace()), with the access any folder made there has.
+  const files = path.join(dir, "files");
+  if (held.has(path.join(path.dirname(dir), "files"))) makeOwnFolder(files);
+  else makeFolderIn(files);
   for (const family of families) {
     // The words of the family's name, composed, as the words of a file's
     // style are: a file's own names are read composed (readable in sfnt.js),
