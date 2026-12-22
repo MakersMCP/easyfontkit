@@ -94,7 +94,7 @@ function target(link) {
 
 function real(file) {
   try {
-    return fs.realpathSync(file);
+    return fs.realpathSync.native(file);
   } catch {
     return file;
   }

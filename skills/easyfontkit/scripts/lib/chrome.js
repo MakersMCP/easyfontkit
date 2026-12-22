@@ -274,7 +274,7 @@ function singletonOf(profile) {
   try {
     const socket = path.resolve(profile, fs.readlinkSync(path.join(profile, "SingletonSocket")));
     const folder = path.dirname(socket);
-    if (path.basename(socket) === "SingletonSocket" && fs.realpathSync(path.dirname(folder)) === fs.realpathSync(os.tmpdir())) return folder;
+    if (path.basename(socket) === "SingletonSocket" && fs.realpathSync.native(path.dirname(folder)) === fs.realpathSync.native(os.tmpdir())) return folder;
   } catch {
     // Not made yet, or not on this system.
   }

@@ -486,6 +486,46 @@ test("an --out with a .. in it is read as its text says, so the folder a run loo
   }
 });
 
+test("a kit goes to no folder through a link that leads out of the folder the run was started in, as a project from someone else can bring one: an --out that is a link, one below it and the folder by default are refused before the page is read, and one put there while it was read before anything is saved", { skip: process.platform === "win32" && "no symlinks of this kind on Windows" }, async () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-led-"));
+  const [project, elsewhere] = ["project", "elsewhere"].map((name) => path.join(parent, name));
+  const cli = (...args) => spawnSync(process.execPath, [CLI, "acme.example", ...args], { cwd: project, encoding: "utf8", env: { ...process.env, CHROME_PATH: path.join(parent, "no-chrome") } });
+  const refused = (folder, why) => `easyfontkit: No kit can be saved in ${folder}: ${why}.\n`;
+  const own = "it is a link, and easyfontkit writes to no folder that is one: give the folder it leads to as --out";
+  const leaves = "out, on its way, is a link that leads out of the folder easyfontkit runs in: give the folder by its real path as --out";
+  try {
+    fs.mkdirSync(path.join(project, "fonts"), { recursive: true });
+    fs.mkdirSync(path.join(elsewhere, "kit"), { recursive: true });
+    fs.symlinkSync("../elsewhere", path.join(project, "out"));
+    fs.symlinkSync("../elsewhere", path.join(project, "easyfontkit-acme.example"));
+    fs.symlinkSync("fonts", path.join(project, "inside"));
+    for (const [args, folder, why] of [[["--out", "out"], "out", own], [["--out", "out/kit"], "out/kit", leaves], [["--out", "out/new/kit"], "out/new/kit", leaves], [["--out", "inside"], "inside", own], [[], "easyfontkit-acme.example", own]]) {
+      const r = cli(...args);
+      assert.deepEqual([r.status, r.stderr], [1, refused(folder, why)], folder);
+    }
+    // A link that stays in the project, on the way, is gone through.
+    assert.match(cli("--out", "inside/kit").stderr, /^easyfontkit: No Chrome, Chromium, Edge or Brave found: /);
+    // Put there while the page was read: before the folder is made, and
+    // while the run waits for another that saves there.
+    const save = `const fs = require("node:fs");
+      const { mkdirSync } = fs;
+      fs.mkdirSync = (...args) => (console.log("made", args[0]), mkdirSync(...args));
+      require(${JSON.stringify(require.resolve("../skills/easyfontkit/scripts/lib/kit"))}).saveKit("out/new", () => console.log("written")).catch((err) => console.log(err.message));`;
+    assert.equal(spawnSync(process.execPath, ["-e", save], { cwd: project, encoding: "utf8" }).stdout, `No kit can be saved in out/new: ${leaves}.\n`);
+    const late = path.join(parent, "late");
+    fs.mkdirSync(late);
+    fs.writeFileSync(path.join(late, ".easyfontkit-lock"), String(process.ppid));
+    const saved = saveKit(late, () => assert.fail("written"));
+    await new Promise((done) => setTimeout(done, 300));
+    fs.renameSync(late, path.join(parent, "was"));
+    fs.symlinkSync(elsewhere, late);
+    await assert.rejects(saved, { message: `No kit can be saved in ${late}: ${own}.` });
+    assert.deepEqual([fs.readdirSync(elsewhere), fs.readdirSync(path.join(elsewhere, "kit")), fs.readdirSync(path.join(project, "fonts"))], [["kit"], [], []]);
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
 test("a first run that fails removes only the folders it made, even with a .. in the path", async () => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-made-"));
   try {
@@ -1352,6 +1392,13 @@ test("a disk that runs out at the lock or while the folders are made leaves noth
   }
 });
 
+test("where a path leads is asked of the system alone: Node.js's own fs.realpathSync goes back over a link at a .. in another link's text, and can go on without end", () => {
+  const scripts = path.join(__dirname, "..", "skills", "easyfontkit", "scripts");
+  const files = fs.readdirSync(scripts, { recursive: true }).filter((name) => name.endsWith(".js"));
+  assert.ok(files.length > 10, String(files.length));
+  for (const name of files) assert.doesNotMatch(fs.readFileSync(path.join(scripts, name), "utf8"), /\bfs\.realpath(?:Sync)?\(/, name);
+});
+
 test("prepareDir does what it did in 0.1.1: it makes a missing folder and clears an earlier kit's own files, while the user's stay, and refuses what makeFontKit refuses", () => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-prepare-"));
   try {
@@ -1376,6 +1423,14 @@ test("prepareDir does what it did in 0.1.1: it makes a missing folder and clears
     fs.writeFileSync(path.join(fresh, "notes.txt"), "mine");
     assert.throws(() => prepareDir(fresh), /not empty and holds no earlier font kit/);
     assert.deepEqual(fs.readdirSync(fresh), ["notes.txt"]);
+    // A `..` goes up by the text, as in the look before, and not from where a
+    // link leads.
+    if (process.platform !== "win32") {
+      fs.mkdirSync(path.join(parent, "away", "deep"), { recursive: true });
+      fs.symlinkSync(path.join("away", "deep"), path.join(parent, "media"));
+      prepareDir(`${parent}/media/../beside`);
+      assert.deepEqual([fs.existsSync(path.join(parent, "beside")), fs.readdirSync(path.join(parent, "away"))], [true, ["deep"]]);
+    }
     // So is a folder a run killed outright left half replaced: its earlier
     // fonts.json is aside, in that run's part folder.
     const cut = path.join(parent, "cut");

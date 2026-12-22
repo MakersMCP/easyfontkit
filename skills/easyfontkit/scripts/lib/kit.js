@@ -31,6 +31,7 @@ const { scanPage, SCREENS } = require("./scan");
 const { UNREAD } = require("./limits");
 const { buildFamilies, parseStack } = require("./families");
 const { SOURCE_NAMES } = require("./license");
+const { throughLink } = require("./links");
 const { indexed, styleWords, words } = require("./match");
 const { setTimeLimit, sleep } = require("./time");
 const { normalizeUrl, defaultFolder } = require("./address");
@@ -278,6 +279,13 @@ function pastDisk(at, target) {
   return name === undefined ? null : `holds a name of ${Buffer.byteLength(name)} bytes, ${cutShort(name)}, longer than its disk takes`;
 }
 
+// Refuses a folder that is reached through a link that could lead the kit
+// elsewhere (links.js).
+function noLink(dir) {
+  const why = throughLink(dir, { kit: "easyfontkit" });
+  if (why) throw new Error(`No kit can be saved in ${dir}: ${why}.`);
+}
+
 function lookAtFolder(dir) {
   const target = path.resolve(dir);
   const shownAt = (at) => (at === target ? dir : path.isAbsolute(dir) ? at : path.relative(process.cwd(), at) || ".");
@@ -309,6 +317,7 @@ function lookAtFolder(dir) {
   const past = pastDisk(at, target);
   if (past) throw new Error(`The kit's folder ${past}. Pick another folder with --out.`);
   if (!stat.isDirectory()) throw new Error(`${shownAt(at)} is not a folder${thenAt(at)}. Pick another folder with --out.`);
+  noLink(dir);
   try {
     fs.accessSync(at, fs.constants.W_OK | fs.constants.X_OK | (at === target ? fs.constants.R_OK : 0));
   } catch {
@@ -331,7 +340,9 @@ function prepareDir(dir) {
   if (earlier && earlier.cut) {
     throw new Error(`A run killed while it put its kit in ${dir} left the earlier kit there half moved. The next easyfontkit run that saves a kit there puts it back together first; or pick another folder with --out.`);
   }
-  fs.mkdirSync(dir, { recursive: true });
+  // The folder just looked at: `media/../x` by its text is x beside the
+  // place a link `media` leads to.
+  fs.mkdirSync(path.resolve(dir), { recursive: true });
   if (!earlier) return;
   for (const name of [...earlier.files.map((file) => path.join("files", file)), "fonts.json", "FONTS.md", "fonts.css"]) fs.rmSync(path.join(dir, name), { force: true });
   try {
@@ -794,6 +805,7 @@ async function saveKit(dir, write) {
       if (folder && (!made || folder.length < made.length)) made = folder;
     };
     const makeFolder = () => {
+      noLink(dir);
       const missing = firstMissing(target);
       try {
         highest(fs.mkdirSync(target, { recursive: true }));
@@ -806,8 +818,10 @@ async function saveKit(dir, write) {
     // The wait yields to the event loop; the rest runs without a pause, so a
     // stop signal is handled before the save starts or after it is done,
     // never halfway. The folder is read here, under the lock, as the one
-    // read before the page may be out of date now.
+    // read before the page may be out of date now, and the way to it one that
+    // goes through a link.
     unlock = await lock(dir, makeFolder);
+    noLink(dir);
     putBack(dir);
     earlier = earlierKit(dir);
     part = makePart(dir);
