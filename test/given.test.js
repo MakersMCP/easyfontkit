@@ -88,6 +88,12 @@ test("a given file that was saved again as it was, or only touched, is told of, 
   for (const [again, why] of [
     [(file) => fs.writeFileSync(file, "the take"), WRITTEN],
     [(file) => fs.utimesSync(file, 1700000000, 1700000099), WRITTEN],
+    // A memory card keeps times by two seconds, so a write right after the look
+    // can leave the time as it was.
+    [(file) => {
+      fs.appendFileSync(file, ", longer");
+      fs.utimesSync(file, 1700000000, 1700000000);
+    }, WRITTEN],
     [(file) => {
       fs.writeFileSync(`${file}.new`, "the take");
       fs.renameSync(`${file}.new`, file);
