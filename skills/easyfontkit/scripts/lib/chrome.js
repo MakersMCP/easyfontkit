@@ -20,6 +20,7 @@ const { REPORTS_HOST, UNRESOLVED } = require("./rule");
 const { NOTHING, SHORT, chromePlace, findChrome, cannotStart, couldNotStart, endedEarly, worded, ownSandbox, lowLimits } = require("./programs");
 const { wholePath } = require("./program");
 const { cut } = require("./params");
+const { othersRename, makeTemp, isMade, forgetTemp } = require("./temp");
 
 // The browsers this process has started and not closed yet, each with its
 // profile, from the moment it is spawned.
@@ -66,9 +67,11 @@ function startSaid(code) {
 }
 
 // An error with exit code 1 for a temp folder whose whole path is longer
-// than TEMP_MOST bytes, or null. One the run cannot make whole, as from a
-// folder that was removed before the run started, is left to launch(),
-// which says so.
+// than TEMP_MOST bytes, or null. In one where others may give the profile
+// another name that is 17 bytes less, as the profile is a folder with a name
+// of 16 letters in the one mkdtemp makes there (temp.js makeTemp()). One the
+// run cannot make whole, as from a folder that was removed before the run
+// started, is left to launch(), which says so.
 function tempTooLong() {
   const variable = tempVariable();
   let temp;
@@ -78,8 +81,9 @@ function tempTooLong() {
     return null;
   }
   const bytes = Buffer.byteLength(temp);
-  if (bytes <= TEMP_MOST) return null;
-  return Object.assign(new Error(`${variable} is a folder of ${bytes} bytes, and easyfontkit takes one of up to ${TEMP_MOST}, as the browser's profile it makes there takes paths of up to ${PROFILE_ROOM} bytes more and the system takes none longer than 4095; set ${variable} to a folder with a shorter path: ${cut(temp)}`), { exitCode: 1 });
+  const more = othersRename(temp) ? 17 : 0;
+  if (bytes <= TEMP_MOST - more) return null;
+  return Object.assign(new Error(`${variable} is a folder of ${bytes} bytes, and easyfontkit takes one of up to ${TEMP_MOST - more}, as the browser's profile it makes there takes paths of up to ${PROFILE_ROOM + more} bytes more and the system takes none longer than 4095; set ${variable} to a folder with a shorter path: ${cut(temp)}`), { exitCode: 1 });
 }
 
 // A path as a D-Bus address writes it: each byte but a letter, a digit and
@@ -269,8 +273,11 @@ function guardFrames(pipe, session, frames, watchers) {
 // Chrome keeps the socket that hands a second start of a profile over to
 // the first one in a folder of its own in the temp folder, linked from the
 // profile as SingletonSocket. Chrome removes that folder when it quits; one
-// that is killed cannot, so it is removed with the profile.
+// that is killed cannot, so it is removed with the profile. Where others may
+// give it another name there it is left, as something else can have its name by
+// then: on Linux the browser makes none in such a temp folder (tempOf()).
 function singletonOf(profile) {
+  if (othersRename(os.tmpdir())) return "";
   try {
     const socket = path.resolve(profile, fs.readlinkSync(path.join(profile, "SingletonSocket")));
     const folder = path.dirname(socket);
@@ -287,10 +294,12 @@ function singletonOf(profile) {
 // `delay` ms longer after each, and the folder is looked for after each try:
 // Node 24's rmSync gives up without an error, and leaves the folder, once
 // something in it is gone before it comes to it, and its own retries do not
-// wait.
+// wait. `still` says before each try whether the name is that folder's yet:
+// where it is not, there is nothing of the run's to remove by it.
 const AGAIN = new Set(["EBUSY", "EMFILE", "ENFILE", "ENOENT", "ENOTEMPTY", "EPERM"]);
-function removed(folder, retries, delay) {
+function removed(folder, retries, delay, still) {
   for (let tries = 1; ; tries++) {
+    if (!still(folder)) return true;
     let code = "";
     try {
       fs.rmSync(folder, { recursive: true, force: true });
@@ -308,14 +317,17 @@ function removed(folder, retries, delay) {
 }
 
 // A browser's profile, its socket folder and the temp folder of its own it
-// was given (ownTemp()), once the browser has ended.
+// was given (ownTemp()), once the browser has ended. The profile and that temp
+// folder go only while their names are theirs (temp.js isMade()).
 function removeProfile({ profile, singleton, own, made }, retries, delay) {
-  for (const [folder, names] of [
-    [profile, made],
-    [singleton, {}],
-    [own, {}],
+  for (const [folder, names, still] of [
+    [profile, made, isMade],
+    [singleton, {}, () => true],
+    [own, {}, isMade],
   ]) {
-    if (folder && !removed(folder, retries, delay)) removeTree(folder, names);
+    if (!folder) continue;
+    if (!removed(folder, retries, delay, still)) removeTree(folder, still, names);
+    forgetTemp(folder);
   }
 }
 
@@ -325,8 +337,9 @@ function removeProfile({ profile, singleton, own, made }, retries, delay) {
 // for want of them can hold the last one for a moment. A folder that cannot
 // be listed at all loses by name what easyfontkit made there (`made`, the
 // names it made in each folder, by the folder's path in the profile). What
-// still cannot be removed is left for the system's temp clean-up.
-function removeTree(folder, made = {}, at = "") {
+// still cannot be removed is left for the system's temp clean-up, and so is
+// all of it once something else has the folder's name (`still`).
+function removeTree(folder, still, made = {}, at = "") {
   let names;
   try {
     names = fs.readdirSync(path.join(folder, at));
@@ -343,14 +356,14 @@ function removeTree(folder, made = {}, at = "") {
       continue;
     }
     try {
-      if (stat.isDirectory()) removeTree(folder, made, entry);
-      else fs.unlinkSync(path.join(folder, entry));
+      if (stat.isDirectory()) removeTree(folder, still, made, entry);
+      else if (still(folder)) fs.unlinkSync(path.join(folder, entry));
     } catch {
       // Left for the system's temp clean-up.
     }
   }
   try {
-    fs.rmdirSync(path.join(folder, at));
+    if (still(folder)) fs.rmdirSync(path.join(folder, at));
   } catch {
     // Not empty, or gone.
   }
@@ -540,17 +553,43 @@ function stoppedAnswering(name, err) {
 // not fit. Chrome is given its profile as its temp folder when that leaves
 // room for the socket, so anything else it leaves there when it is closed
 // soon after it starts goes with the profile too. Else it is given the
-// run's temp folder, and when that leaves no room either, or the first bytes
-// of a download would go there (downloadLine()), its profile as ".", the
-// folder it starts in, which leaves room however long the path is. `own` is
-// the temp folder ownTemp() made for it, or "", and comes before them all.
+// run's temp folder, and when that leaves no room either, or others may give
+// what it makes there another name (temp.js), or the first bytes of a download
+// would go there (downloadLine()), its profile as ".", the folder it starts
+// in, which leaves room however long the path is. `own` is the temp folder
+// ownTemp() made for it, or "", and comes before them all.
 const fits = (folder) => Buffer.byteLength(folder) + 1 + 32 + 16 <= 107;
 function tempOf(profile, temp, own) {
   const named = TEMP_NAMES.filter((name) => process.env[name] && !path.isAbsolute(process.env[name]));
   const env = Object.fromEntries(named.map((name) => [name, path.resolve(process.env[name])]));
   if (own) return { ...env, TMPDIR: own };
   if (process.platform === "darwin" || process.platform === "win32") return env;
-  return { ...env, TMPDIR: fits(profile) ? profile : fits(temp) && downloadLine(path.join(profile, "Downloads")) ? temp : "." };
+  return { ...env, TMPDIR: fits(profile) ? profile : fits(temp) && !othersRename(temp) && downloadLine(path.join(profile, "Downloads")) ? temp : "." };
+}
+
+// Whether a folder in `place` keeps the mode it is made with.
+function keepsMode(place) {
+  const folder = fs.mkdtempSync(path.join(place, "easyfontkit-chrome-"));
+  const { mode } = fs.statSync(folder);
+  fs.rmdirSync(folder);
+  return (mode & 0o777) === 0o700;
+}
+
+// The browser's profile, a new folder in the run's temp folder. Where others
+// may write in that one and its disk gives every folder the same mode, as Linux
+// mounts an NTFS one, they may write in the profile too, where the programs the
+// browser finds first are, and makeTemp() makes none: it goes to /tmp or
+// /var/tmp then, whichever keeps the mode it is made with.
+function makeProfile(temp) {
+  if (!othersRename(temp) || keepsMode(temp)) return makeTemp(temp, "easyfontkit-chrome-");
+  for (const place of ["/tmp", "/var/tmp"]) {
+    try {
+      if (keepsMode(place)) return makeTemp(place, "easyfontkit-chrome-");
+    } catch {
+      // Not there, or not this user's to write in.
+    }
+  }
+  throw new Error("its disk gives every folder the same mode, so others could write in the profile, and neither /tmp nor /var/tmp takes one");
 }
 
 // A temp folder of the run's own for a browser whose profile is on a disk
@@ -568,9 +607,10 @@ function ownTemp(profile) {
   if (!open(profile)) return "";
   for (const place of ["/tmp", "/var/tmp"]) {
     try {
-      const folder = fs.mkdtempSync(path.join(place, "easyfontkit-chrome-"));
+      const folder = makeTemp(place, "easyfontkit-chrome-");
       if (!open(folder)) return folder;
-      fs.rmdirSync(folder);
+      if (isMade(folder)) fs.rmdirSync(folder);
+      forgetTemp(folder);
     } catch {
       // Not there, or not this user's to write in.
     }
@@ -861,7 +901,7 @@ async function startBrowser(place, { width, height, temp, variable, parted, prox
   };
   let profile;
   try {
-    profile = fs.mkdtempSync(path.join(temp, "easyfontkit-chrome-"));
+    profile = makeProfile(temp);
   } catch (err) {
     throw unmade(err);
   }

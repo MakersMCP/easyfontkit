@@ -21,6 +21,12 @@ const CLI = path.resolve(__dirname, "../skills/easyfontkit/scripts/easyfontkit.j
 // The stand-in browser that carries its pipe to the stand-in DevTools end.
 const BROWSER = path.join(__dirname, "browser.js");
 
+// The tests look at the browser's profile by its name in the temp folder. Where
+// others may write in that one, as in a folder made under Ubuntu's own umask of
+// 002, the profile is a folder in the one of that name (lib/temp.js), which two
+// tests look at below. So the others have temp folders of this user's alone.
+process.umask(0o022);
+
 test("the browser starts in its profile, a folder of the run's own, and never in the folder the run was started in, on macOS as on Linux, and every path it is given is whole: its profile, its temp folder, from a relative TMPDIR, TMP or TEMP too, and the folders of its PATH; on Linux the temp folder is its profile where the socket Chrome makes there fits, the run's own temp folder where it fits in that alone, and \".\", the profile it starts in, where it fits in neither; its crash reports go into its profile, which goes", { skip: process.platform === "win32" && "the browser here is a shell script" }, (t) => {
   const made = "easyfontkit-chrome-XXXXXX";
   const { folder: parent, skip } = socketFolder("easyfontkit-temp-", path.join("t", made, "x".repeat(32), "SingletonSocket"));
@@ -181,6 +187,132 @@ fs.rmSync = (at, ...rest) => {
   }
 });
 
+// Whoever may write in the temp folder and finds no sticky bit there can move the
+// profile away while the browser runs, and give its name to something else of
+// this user's: until 0.2.4 the run then removed all of that at its end.
+test("in a temp folder where others may give what is there another name, the browser's profile is a folder in the one of its name, the browser makes nothing beside it, and what comes to its name while the browser runs, or as the profile is removed, stays as it is; on macOS the folder of the browser's socket stays there too", { skip: process.platform === "win32" && "the browser here is a shell script" }, (t) => {
+  // Where a temp folder has room for the socket Chrome makes in it, and the
+  // profile there has none.
+  const { folder: parent, skip } = socketFolder("efk-", path.join("t0", "x".repeat(32), "SingletonSocket"));
+  if (skip) return t.skip(skip);
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  // A browser that writes down its temp folder and its profile, makes the
+  // folder of its socket in that temp folder, and quits, after `swap`.
+  const seen = path.join(parent, "seen");
+  const chrome = path.join(parent, "chrome");
+  const browser = (swap) => fs.writeFileSync(
+    chrome,
+    `#!/bin/sh
+for arg in "$@"; do case "$arg" in --user-data-dir=*) profile="\${arg#--user-data-dir=}";; esac; done
+printf '%s\\n' "$TMPDIR" "$profile" > ${shText(seen)}
+mkdir "$TMPDIR/com.google.Chrome.AbCdEf" && : > "$TMPDIR/com.google.Chrome.AbCdEf/SingletonSocket" && ln -s "$TMPDIR/com.google.Chrome.AbCdEf/SingletonSocket" "$profile/SingletonSocket"
+${swap}
+exit 3
+`,
+    { mode: 0o755 },
+  );
+  const mac = path.join(parent, "mac.js");
+  fs.writeFileSync(mac, 'Object.defineProperty(process, "platform", { value: "darwin" });\n');
+  // What has the profile's name in the temp folder moved away, and another
+  // folder of this user's put at the profile's path.
+  const whileItRuns = 'cd / && for made in "$TEMP_LOOKED_AT"/easyfontkit-chrome-*; do mv "$made" "$made.moved"; done && mkdir -p "$profile" && echo mine > "$profile/notes.txt"';
+  // The same once the first removal of the profile has ended with `code`: the
+  // kit tries again after EBUSY, and goes on by itself, one entry after the
+  // other, after EACCES.
+  const asItGoes = (code) => {
+    const preload = path.join(parent, `swap-${code}.js`);
+    fs.writeFileSync(preload, `const fs = require("node:fs");
+const path = require("node:path");
+const real = fs.rmSync;
+fs.rmSync = (at, ...rest) => {
+  const made = /^(.*\\/easyfontkit-chrome-\\w{6})(?:\\/[0-9a-f]{16})?$/.exec(String(at));
+  if (!made) return real(at, ...rest);
+  fs.rmSync = real;
+  fs.renameSync(made[1], made[1] + ".moved");
+  fs.mkdirSync(String(at), { recursive: true });
+  fs.writeFileSync(path.join(String(at), "notes.txt"), "mine\\n");
+  throw Object.assign(new Error("${code}"), { code: "${code}" });
+};
+`);
+    return ["-r", preload];
+  };
+  let n = 0;
+  const shared = (node, swap = "") => {
+    const temp = path.join(fs.realpathSync(parent), `t${n++}`);
+    fs.mkdirSync(temp);
+    fs.chmodSync(temp, 0o777);
+    browser(swap);
+    const run = spawnSync(process.execPath, [...node, CLI, "http://127.0.0.1:9/", "--out", path.join(parent, "out")], { encoding: "utf8", env: { ...process.env, CHROME_PATH: chrome, TMPDIR: temp, TEMP_LOOKED_AT: temp }, timeout: 60_000 });
+    assert.match(run.stderr, /^easyfontkit: chrome did not start: CHROME_PATH is .*, which ended before it answered/);
+    const [given, profile] = fs.readFileSync(seen, "utf8").split("\n");
+    return { temp, given, profile };
+  };
+  const plain = shared([]);
+  assert.match(plain.profile.slice(plain.temp.length), /^\/easyfontkit-chrome-\w{6}\/[0-9a-f]{16}$/);
+  if (process.platform !== "darwin") {
+    assert.equal(plain.given, ".", "the browser makes nothing in the temp folder itself");
+    assert.deepEqual(fs.readdirSync(plain.temp), [], "all of the run's is gone");
+  }
+  const onMac = shared(["-r", mac]);
+  assert.equal(onMac.given, onMac.temp);
+  assert.deepEqual(fs.readdirSync(onMac.temp), ["com.google.Chrome.AbCdEf"], "the profile is gone, and the folder of a name others may give away stays");
+  for (const [node, swap] of [[[], whileItRuns], [asItGoes("EBUSY")], [asItGoes("EACCES")]]) {
+    const { temp, profile } = shared(node, swap);
+    assert.equal(fs.readFileSync(path.join(profile, "notes.txt"), "utf8"), "mine\n", "a file the run did not make is there");
+    assert.equal(fs.readdirSync(temp).filter((name) => name.endsWith(".moved")).length, 1);
+  }
+});
+
+// An NTFS disk as Linux mounts it, and a folder there as a team's or a person's
+// temp folder: every folder on it has mode 777, the temp folder too.
+test("where others may write in the temp folder and its disk gives every folder the same mode, the browser's profile is made in /tmp or /var/tmp, which goes, and where they give it too the run says so before the browser starts, with nothing left there", { skip: process.platform === "win32" && "the browser here is a shell script" }, (t) => {
+  const parent = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-open-")));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const temp = path.join(parent, "tmp");
+  fs.mkdirSync(temp);
+  fs.chmodSync(temp, 0o777);
+  const seen = path.join(parent, "seen");
+  const chrome = path.join(parent, "chrome");
+  fs.writeFileSync(
+    chrome,
+    `#!/bin/sh
+for arg in "$@"; do case "$arg" in --user-data-dir=*) profile="\${arg#--user-data-dir=}";; esac; done
+printf '%s\\n' "$profile" "$(ls -ld "$profile" | cut -c1-10)" > ${shText(seen)}
+exit 3
+`,
+    { mode: 0o755 },
+  );
+  const preload = path.join(parent, "one-mode.js");
+  const asked = path.join(parent, "asked");
+  const run = (everywhere) => {
+    fs.rmSync(asked, { force: true });
+    fs.rmSync(seen, { force: true });
+    fs.writeFileSync(
+      preload,
+      `const fs = require("node:fs");
+const real = fs.mkdtempSync;
+fs.mkdtempSync = (at, ...rest) => {
+  const made = real(at, ...rest);
+  if (${everywhere} || made.startsWith(${JSON.stringify(`${temp}/`)})) fs.chmodSync(made, 0o777);
+  fs.appendFileSync(${JSON.stringify(asked)}, made + "\\n");
+  return made;
+};
+`,
+    );
+    const { stderr } = spawnSync(process.execPath, ["-r", preload, CLI, "http://127.0.0.1:9/", "--out", path.join(parent, "out")], { encoding: "utf8", env: { ...process.env, CHROME_PATH: chrome, TMPDIR: temp }, timeout: 60_000 });
+    const made = fs.readFileSync(asked, "utf8").split("\n").slice(0, -1);
+    assert.deepEqual(made.filter((folder) => fs.existsSync(folder)), [], "all it made is gone");
+    assert.deepEqual(fs.readdirSync(temp), []);
+    return stderr;
+  };
+  assert.match(run(false), /^easyfontkit: chrome did not start: CHROME_PATH is .*, which ended before it answered/);
+  const [profile, mode] = fs.readFileSync(seen, "utf8").split("\n");
+  assert.match(profile, /^(?:\/tmp|\/var\/tmp)\/easyfontkit-chrome-\w{6}$/);
+  assert.equal(mode, "drwx------");
+  assert.equal(run(true), `easyfontkit: chrome did not start: easyfontkit could not make the browser's profile in ${temp} (its disk gives every folder the same mode, so others could write in the profile, and neither /tmp nor /var/tmp takes one). Set TMPDIR to a folder this user may write in, with room to spare.\n`);
+  assert.equal(fs.existsSync(seen), false, "no browser was started");
+});
+
 test("a temp folder that is no full path, in a start folder whose path the system does not give, is told as that before the browser starts, by a caller of launch() too", { skip: process.platform === "win32" && "no executable scripts of this kind on Windows" }, async (t) => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-relative-"));
   const started = path.join(parent, "started");
@@ -231,7 +363,8 @@ test("the line of user-dirs.dirs that names the browser's download folder is wri
 
 test("on Linux, the browser's download folder is in its profile: its config folder there names that folder in user-dirs.dirs and links to every other entry of the user's own, which stays as it was when the profile goes", { skip: ["darwin", "win32"].includes(process.platform) && "Chrome reads its download folder from user-dirs.dirs on Linux and the like only" }, async () => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-config-"));
-  const saved = Object.fromEntries(["CHROME_PATH", "HOME", "XDG_CONFIG_HOME"].map((name) => [name, process.env[name]]));
+  const saved = Object.fromEntries(["CHROME_PATH", "HOME", "TMPDIR", "XDG_CONFIG_HOME"].map((name) => [name, process.env[name]]));
+  process.env.TMPDIR = parent;
   // A browser that writes down its config folder, what user-dirs.dirs
   // there says, and where each entry of that folder leads, then quits.
   const seen = path.join(parent, "seen");
@@ -338,7 +471,7 @@ test("on Linux, the browser's PATH starts with a folder in its profile of stand-
     );
     return folder;
   };
-  const folder = await check({}, []);
+  const folder = await check({ TMPDIR: parent }, []);
   assert.equal(fs.existsSync(folder), false, "the stand-ins go with the profile");
   // A temp folder on a tmpfs mounted noexec, in a mount namespace of the
   // test's own, where this user is root.
@@ -649,7 +782,8 @@ for fd in 3 4; do if { : >&$fd; } 2>/dev/null; then echo "open $fd" >> ${shText(
 // Chrome passes over a feature name it does not know without a word.
 test("the browser is started with its try of https for an http address, HTTPS-First's own turn-on, the Media Router, WebRTC's names for its addresses, the certificate verifier's time from the network, DNS over HTTPS by itself, its own visit of the host with or without www. that a site's certificate names and Chrome's own questions to Google left off, in one --disable-features, with WebRTC sending UDP only through a proxy that carries UDP, by its switch and by the Preferences of its throwaway profile, which also turn off the help of a web service on its error pages, and with DNS over HTTPS off in the profile's Local State", { skip: process.platform === "win32" && "the stand-in browser is a shell script" }, async () => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-features-"));
-  const saved = process.env.CHROME_PATH;
+  const saved = Object.fromEntries(["CHROME_PATH", "TMPDIR"].map((name) => [name, process.env[name]]));
+  process.env.TMPDIR = parent;
   // A browser that writes down what it was started with and a copy of its
   // profile's Preferences and Local State, then quits.
   const seen = path.join(parent, "seen");
@@ -682,11 +816,10 @@ cp "$profile/Local State" ${shText(localState)}
     // Preferences and the Local State go with it.
     const profile = lines.find((line) => line.startsWith("--user-data-dir=")).slice("--user-data-dir=".length);
     assert.ok(path.basename(profile).startsWith("easyfontkit-chrome-"), profile);
-    assert.equal(path.dirname(path.resolve(profile)), path.resolve(os.tmpdir()));
+    assert.equal(path.dirname(path.resolve(profile)), parent);
     assert.equal(fs.existsSync(profile), false, "the profile is removed");
   } finally {
-    if (saved === undefined) delete process.env.CHROME_PATH;
-    else process.env.CHROME_PATH = saved;
+    for (const [name, value] of Object.entries(saved)) if (value === undefined) delete process.env[name]; else process.env[name] = value;
     fs.rmSync(parent, { recursive: true, force: true });
   }
 });

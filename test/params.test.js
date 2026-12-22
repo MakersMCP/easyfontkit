@@ -1090,15 +1090,25 @@ test("a temp folder too long for a run is named by the variable it comes from, T
   }
 });
 
-test("an --out of more than 3787 bytes, and a TMPDIR of more than 4042, each the most that leaves room for the paths easyfontkit makes inside it, are refused before the --params-once file goes, so the file stays as it was, in the kit's words, from the flags as from the parameters, where the run took them, removed the file and failed in Node's own words once the page was read; at the bounds the run goes on to its browser, the file removed", () => {
+test("an --out of more than 3787 bytes, and a TMPDIR of more than 4042, or of more than 4025 where others may give what is there another name, each the most that leaves room for the paths easyfontkit makes inside it, are refused before the --params-once file goes, so the file stays as it was, in the kit's words, from the flags as from the parameters, where the run took them, removed the file and failed in Node's own words once the page was read; at the bounds the run goes on to its browser, the file removed", () => {
   const out = (size) => `--out takes a folder's path of up to 3787 bytes, as easyfontkit makes paths of up to 308 bytes more inside it and the system takes none longer than 4095; pick a folder with a shorter path, as this one has ${size} bytes: ${cut(sized(dir, size))}`;
-  const temp = (folder) => `TMPDIR is a folder of ${Buffer.byteLength(folder)} bytes, and easyfontkit takes one of up to 4042, as the browser's profile it makes there takes paths of up to 53 bytes more and the system takes none longer than 4095; set TMPDIR to a folder with a shorter path: ${cut(folder)}`;
+  const temp = (folder, most = 4042) => `TMPDIR is a folder of ${Buffer.byteLength(folder)} bytes, and easyfontkit takes one of up to ${most}, as the browser's profile it makes there takes paths of up to ${4095 - most} bytes more and the system takes none longer than 4095; set TMPDIR to a folder with a shorter path: ${cut(folder)}`;
   const deep = sized(dir, 4043);
+  // A temp folder there, this user's alone or one every user may write in, where
+  // the profile is a folder in the one of its name, by a name of 17 bytes more
+  // (lib/temp.js).
+  const made = (size, mode) => {
+    const folder = sized(dir, size, true);
+    fs.chmodSync(folder, mode);
+    return folder;
+  };
+  const shared = process.platform === "win32" ? [] : [made(4026, 0o777), made(4025, 0o777)];
   for (const [args, env, said, code] of [
     [["acme.example", "--out", sized(dir, 3788)], ENV, out(3788), 2],
     [["acme.example", "--out", path.join(dir, "kit")], { ...ENV, TMPDIR: deep }, temp(deep), 1],
     // A TMPDIR given from the folder the run starts in, by its whole path.
     [["acme.example", "--out", path.join(dir, "kit")], { ...ENV, TMPDIR: path.relative(dir, deep) }, temp(deep), 1],
+    ...shared.slice(0, 1).map((folder) => [["acme.example", "--out", path.join(dir, "kit")], { ...ENV, TMPDIR: folder }, temp(folder, 4025), 1]),
   ]) {
     const flags = kit(args, { env });
     assert.equal(flags.status, code, flags.stderr);
@@ -1136,7 +1146,7 @@ test("an --out of more than 3787 bytes, and a TMPDIR of more than 4042, each the
   // there, which it looks for before it makes anything in either folder.
   for (const [object, env] of [
     [{ url: "acme.example", out: sized(dir, 3787) }, ENV],
-    [{ url: "acme.example", out: path.join(dir, "kit") }, { ...ENV, TMPDIR: sized(dir, 4042, true) }],
+    ...[made(4042, 0o755), ...shared.slice(1)].map((folder) => [{ url: "acme.example", out: path.join(dir, "kit") }, { ...ENV, TMPDIR: folder }]),
   ]) {
     const job = write("fits-path.json", object);
     const ok = kit(["--params-once", job], { env });
