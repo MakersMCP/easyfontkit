@@ -88,31 +88,32 @@ test("a page that crashes is said at once, before its browser is closed, and a s
     // Loaded before the CLI: a stand-in for the browser whose close takes
     // three seconds, and whose page crashes 100 ms after it is opened. Its
     // calls fail then, or, held, wait for good, as when a run is between
-    // two calls, the process kept going as the browser's pipe keeps it.
+    // two calls, the process kept going as the browser's pipe keeps it. It
+    // says on descriptor 3 that the browser is being closed or, held, that
+    // the page has crashed.
     const stub = path.join(parent, "stub.js");
     fs.writeFileSync(
       stub,
       `const chrome = require(${JSON.stringify(path.resolve(__dirname, "../skills/easyfontkit/scripts/lib/chrome.js"))});
-chrome.launch = async () => ({ name: "chrome", sandboxed: false, close: () => new Promise((resolve) => setTimeout(resolve, 3000)) });
+const tell = () => require("fs").writeSync(3, "now");
+chrome.launch = async () => ({ name: "chrome", sandboxed: false, close: () => (process.env.HELD || tell(), new Promise((resolve) => setTimeout(resolve, 3000))) });
 chrome.openPage = async () => {
   const crashing = new Promise((resolve) => setTimeout(() => resolve(Object.assign(new Error("The browser's page crashed."), { crashed: true })), 100));
+  if (process.env.HELD) crashing.then(() => setImmediate(tell));
   return { crashing, crashed: null, lost: null, on() {}, onFrame() {}, close() {}, send: () => (process.env.HELD ? new Promise(() => setInterval(() => {}, 1000)) : crashing.then((err) => Promise.reject(err))) };
 };
 `,
     );
     const said = "easyfontkit: The browser's page crashed while http://127.0.0.1:9/ was read, so no kit was made. A page can crash when it runs out of memory, as one that loads very large files on a machine or in a job held to a memory limit, or one whose own scripts use more than the browser gives a page, or when it holds more than the browser can handle.\n";
-    // Stopped by SIGTERM a second after it started, or, with stop false, left
-    // to end by itself.
+    // Stopped by SIGTERM once the stand-in says so, however long the process
+    // took to get there, or, with stop false, left to end by itself.
     const stopped = (env, stop = true) =>
       new Promise((resolve) => {
-        const child = spawn(process.execPath, ["-r", stub, CLI, "http://127.0.0.1:9/", "--out", path.join(parent, "kit")], { env: { ...process.env, ...env }, stdio: ["ignore", "ignore", "pipe"] });
+        const child = spawn(process.execPath, ["-r", stub, CLI, "http://127.0.0.1:9/", "--out", path.join(parent, "kit")], { env: { ...process.env, ...env }, stdio: ["ignore", "ignore", "pipe", "pipe"] });
         let stderr = "";
         child.stderr.on("data", (chunk) => (stderr += chunk));
-        const timer = stop ? setTimeout(() => child.kill("SIGTERM"), 1_000) : null;
-        child.on("close", (status, signal) => {
-          clearTimeout(timer);
-          resolve({ status, signal, stderr });
-        });
+        child.stdio[3].on("data", () => stop && child.kill("SIGTERM"));
+        child.on("close", (status, signal) => resolve({ status, signal, stderr }));
       });
     // The crash is said before the browser is closed, and the run ends with
     // 1 once its browser is closed, or at a stop that comes while it closes,

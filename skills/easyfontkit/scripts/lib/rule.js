@@ -35,7 +35,7 @@ const net = require("net");
 const dns = require("dns");
 const os = require("os");
 const util = require("util");
-const { domainToASCII, domainToUnicode } = require("url");
+const { brokenPunycode } = require("./address");
 
 // The ranges that are not on the public internet, as MakersMCP's worker
 // counts them: this machine, private and shared networks, link-local, and
@@ -400,20 +400,6 @@ const localName = (host) => /(^|\.)localhost$/i.test(host);
 // answers to that name. Neither is a name on the public internet, so one the
 // run was not given is refused by its form, before any lookup.
 const linkName = (host) => !net.isIP(host) && (/(^|\.)local$/i.test(host) || !host.includes("."));
-
-// Whether a host has a label of broken punycode: one that starts with xn--
-// and does not decode to a name that is written back as that label, as
-// xn--a, xn--, xn--zz, or xn--a-, which decodes to a. Node.js releases read
-// such a host differently, and the browser reads them all: the kit reads
-// each as no address, so its rule is the same whatever Node.js it runs on.
-const brokenPunycode = (host) =>
-  String(host)
-    .split(".")
-    .some((label) => {
-      if (!/^xn--/i.test(label)) return false;
-      const name = domainToUnicode(label);
-      return !name || /^xn--/i.test(name) || domainToASCII(name) !== label.toLowerCase();
-    });
 
 // A web address as the URL parser here reads it, or null for one it cannot
 // read: one whose host has a label of broken punycode is not read either.

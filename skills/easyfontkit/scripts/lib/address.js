@@ -9,7 +9,22 @@
 // again for the one it opens, and names its folder by defaultFolder()
 // (lib/kit.js).
 
+const { domainToASCII, domainToUnicode } = require("url");
 const { cut } = require("./params");
+
+// Whether a host has a label of broken punycode: one that starts with xn--
+// and does not decode to a name that is written back as that label, as
+// xn--a, xn--, xn--zz, or xn--a-, which decodes to a. Node.js releases read
+// such a host differently, and the browser reads them all: the kit reads
+// each as no address, the one given and every other (lib/rule.js), whatever Node.js it runs on.
+const brokenPunycode = (host) =>
+  String(host)
+    .split(".")
+    .some((label) => {
+      if (!/^xn--/i.test(label)) return false;
+      const name = domainToUnicode(label);
+      return !name || /^xn--/i.test(name) || domainToASCII(name) !== label.toLowerCase();
+    });
 
 // "acme.com", "www.acme.com/pricing" and "https://acme.com" all mean a web
 // address; anything that is not http(s) is refused, the text given cut
@@ -18,7 +33,8 @@ const { cut } = require("./params");
 // with an address for an example, not a run, as it can come from the
 // command line or from the parameters. The URL standard gives every http
 // and https address a host, so an address with none, as https://:80, is
-// refused as one the standard does not read.
+// refused as one the standard does not read, and so is one whose host has a
+// label of broken punycode.
 function normalizeUrl(raw) {
   const text = String(raw || "").trim();
   if (!text) throw new Error("Give a website address, such as acme.com");
@@ -28,7 +44,7 @@ function normalizeUrl(raw) {
   } catch {
     throw new Error(`Not a web address: ${cut(text)}`);
   }
-  if (!/^https?:$/.test(url.protocol)) throw new Error(`Not a web address: ${cut(text)}`);
+  if (!/^https?:$/.test(url.protocol) || brokenPunycode(url.hostname)) throw new Error(`Not a web address: ${cut(text)}`);
   return url.href;
 }
 
@@ -44,4 +60,4 @@ function defaultFolder(url) {
   return `easyfontkit-${host.replace(/[^a-z0-9.-]/g, "-")}`;
 }
 
-module.exports = { normalizeUrl, defaultFolder };
+module.exports = { normalizeUrl, defaultFolder, brokenPunycode };
