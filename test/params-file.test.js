@@ -155,13 +155,13 @@ test("writeAll, which the last words before a signal ends the run go through, wr
   assert.ok(Date.now() - started < 5000, `${Date.now() - started} ms`);
   // A reader that reads slowly gets every byte, though it takes it longer
   // than the wait, here 1 s, as the wait starts again with each write that
-  // went: 4 KiB every 20 ms take it about 1.4 s.
+  // went: 4 KiB every 20 ms take it about 2.5 s.
   const child = spawn(process.execPath, ["-e", SLOW_READER, "100", "20"], { stdio: [reader, "pipe", "inherit"] });
   fs.closeSync(reader);
   let took = "";
   child.stdout.on("data", (d) => (took += d));
   const ended = new Promise((resolve) => child.on("close", resolve));
-  const text = "w".repeat(200000);
+  const text = "w".repeat(400000);
   const began = Date.now();
   let wrote;
   let spent;
