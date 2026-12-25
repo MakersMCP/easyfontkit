@@ -107,16 +107,21 @@ test("a failure of 500 KB asked for as JSON reaches a reader that reads stdout s
 });
 
 // A reader of stdin, a pipe that does not wait, in a process of its own: it
-// starts after the ms of its first argument, then takes 4 KiB each time the
-// ms of its second have passed, and prints how much it took.
+// prints a line once it runs, starts after the ms of its first argument,
+// then takes 4 KiB each time the ms of its second have passed, and prints how
+// much it took and the longest, in ms, that it took nothing.
 const SLOW_READER = `
 const fs = require("node:fs");
 const [start, every] = process.argv.slice(1).map(Number);
 const buf = Buffer.alloc(4096);
 const pause = new Int32Array(new SharedArrayBuffer(4));
 let got = 0;
+let longest = 0;
+let last = Date.now();
+fs.writeSync(1, "reading\\n");
 Atomics.wait(pause, 0, 0, start);
 for (;;) {
+  const asked = Date.now();
   let n;
   try {
     n = fs.readSync(0, buf, 0, buf.length, null);
@@ -127,55 +132,90 @@ for (;;) {
   }
   if (!n) break;
   got += n;
+  longest = Math.max(longest, Date.now() - last);
+  last = asked;
   Atomics.wait(pause, 0, 0, every);
 }
-process.stdout.write(String(got));
+process.stdout.write(got + " " + longest);
 `;
 
-test("writeAll, which the last words before a signal ends the run go through, writes all of a text into a pipe that is full while its reader takes what is there, and gives up once the reader has taken nothing for its wait", { skip: process.platform === "win32" && "named pipes" }, async () => {
-  const { writeAll } = require(PARAMS_JS);
-  const fifo = path.join(dir, "write-all-fifo");
+// A named pipe of its own, full, as a reader busy elsewhere leaves it.
+let pipes = 0;
+function fullPipe() {
+  pipes += 1;
+  const fifo = path.join(dir, `write-all-fifo-${pipes}`);
   assert.equal(spawnSync("mkfifo", [fifo]).status, 0);
   const { O_RDONLY, O_WRONLY, O_NONBLOCK } = fs.constants;
   const reader = fs.openSync(fifo, O_RDONLY | O_NONBLOCK);
   const writer = fs.openSync(fifo, O_WRONLY | O_NONBLOCK);
-  // The pipe filled first, as a reader busy elsewhere leaves it.
   let filled = 0;
   for (;;) {
     try {
       filled += fs.writeSync(writer, Buffer.alloc(4096, 0x2e));
     } catch (err) {
       if (err.code !== "EAGAIN") throw err;
-      break;
+      return { reader, writer, filled };
     }
   }
-  // Nobody reads: it gives up once its wait is over, and holds no longer.
-  const started = Date.now();
-  assert.equal(writeAll(writer, "words", 300), false);
-  assert.ok(Date.now() - started < 5000, `${Date.now() - started} ms`);
-  // A reader that reads slowly gets every byte, though it takes it longer
-  // than the wait, here 1 s, as the wait starts again with each write that
-  // went: 4 KiB every 20 ms take it about 2.5 s.
-  const child = spawn(process.execPath, ["-e", SLOW_READER, "100", "20"], { stdio: [reader, "pipe", "inherit"] });
+}
+
+// What writeAll made of `text` and a full pipe whose reader takes 4 KiB every
+// `every` ms.
+async function slowly(writeAll, text, wait, every) {
+  const { reader, writer, filled } = fullPipe();
+  const child = spawn(process.execPath, ["-e", SLOW_READER, "100", String(every)], { stdio: [reader, "pipe", "inherit"] });
   fs.closeSync(reader);
-  let took = "";
-  child.stdout.on("data", (d) => (took += d));
+  let said = "";
   const ended = new Promise((resolve) => child.on("close", resolve));
-  const text = "w".repeat(400000);
+  // Its start is no part of the wait: on a busy machine it took longer than that.
+  await new Promise((resolve, reject) => {
+    child.stdout.on("data", (d) => {
+      said += d;
+      if (said.startsWith("reading\n")) resolve();
+    });
+    child.on("close", () => reject(new Error("the reader ended before it read")));
+  });
   const began = Date.now();
   let wrote;
   let spent;
   try {
-    wrote = writeAll(writer, text, 1000);
+    wrote = writeAll(writer, text, wait);
     spent = Date.now() - began;
   } finally {
     // The reader ends once the pipe is closed, whatever writeAll did.
     fs.closeSync(writer);
   }
-  assert.equal(wrote, true);
-  assert.ok(spent > 1000, `${spent} ms`);
-  assert.equal(await ended, 0);
-  assert.equal(Number(took), filled + text.length);
+  const code = await ended;
+  const [got, longest] = said.slice("reading\n".length).split(" ").map(Number);
+  return { wrote, spent, code, got, longest, filled };
+}
+
+test("writeAll, which the last words before a signal ends the run go through, writes all of a text into a pipe that is full while its reader takes what is there, and gives up once the reader has taken nothing for its wait", { skip: process.platform === "win32" && "named pipes" }, async () => {
+  const { writeAll } = require("../skills/easyfontkit/scripts/lib/params");
+  // Nobody reads: it gives up once its wait is over, and holds no longer.
+  const alone = fullPipe();
+  const started = Date.now();
+  assert.equal(writeAll(alone.writer, "words", 300), false);
+  assert.ok(Date.now() - started < 5000, `${Date.now() - started} ms`);
+  fs.closeSync(alone.reader);
+  fs.closeSync(alone.writer);
+  // A reader that reads slowly gets every byte, though it takes it longer
+  // than the wait, as the wait starts again with each write that went: 4 KiB
+  // every 20 ms take it about 2.5 s, where the wait is 1 s. On a machine with
+  // far more to do than it has cores the reader itself takes nothing for that
+  // long now and then, and is given up rightly: such a try says nothing, and
+  // the next one has twice the time.
+  const text = "w".repeat(400000);
+  for (let times = 1; ; times *= 2) {
+    const wait = 1000 * times;
+    const r = await slowly(writeAll, text, wait, 20 * times);
+    if (!r.wrote && r.longest >= wait && times < 8) continue;
+    assert.equal(r.wrote, true, `given up after ${r.spent} ms, where the reader took nothing for ${r.longest} ms at most and the wait is ${wait} ms`);
+    assert.ok(r.spent > wait, `${r.spent} ms`);
+    assert.equal(r.code, 0);
+    assert.equal(r.got, r.filled + text.length);
+    break;
+  }
 });
 
 // What becomes of a --params-once file, and of what takes its name, when it
