@@ -18,6 +18,11 @@ const { makeFontKit, normalizeUrl } = require("../skills/easyfontkit/scripts/lib
 const { findChrome } = require("../skills/easyfontkit/scripts/lib/chrome");
 const { CLI, serve, snapshot, earlierKitIn, sleep, onTheWeb, closingServer, PLAIN_RULES } = require("./kit-helpers");
 
+// The folders made here are the temp folders of runs, and one the group may write
+// in, as Ubuntu's own umask of 002 makes it, has the browser's profile lie in a
+// folder of its own inside it (chrome.js), not where the tests look for it.
+process.umask(0o022);
+
 const noBrowser = !findChrome() && "no Chrome, Chromium, Edge or Brave installed";
 const noSignals = process.platform === "win32" && "no POSIX signals or shell scripts on Windows";
 
@@ -106,10 +111,11 @@ chrome.openPage = async () => {
     );
     const said = "easyfontkit: The browser's page crashed while http://127.0.0.1:9/ was read, so no kit was made. A page can crash when it runs out of memory, as one that loads very large files on a machine or in a job held to a memory limit, or one whose own scripts use more than the browser gives a page, or when it holds more than the browser can handle.\n";
     // Stopped by SIGTERM once the stand-in says so, however long the process
-    // took to get there, or, with stop false, left to end by itself.
+    // took to get there, or, with stop false, left to end by itself. The user
+    // name and the password of the address are in none of its words.
     const stopped = (env, stop = true) =>
       new Promise((resolve) => {
-        const child = spawn(process.execPath, ["-r", stub, CLI, "http://127.0.0.1:9/", "--out", path.join(parent, "kit")], { env: { ...process.env, ...env }, stdio: ["ignore", "ignore", "pipe", "pipe"] });
+        const child = spawn(process.execPath, ["-r", stub, CLI, "http://ann:s3cret@127.0.0.1:9/", "--out", path.join(parent, "kit")], { env: { ...process.env, ...env }, stdio: ["ignore", "ignore", "pipe", "pipe"] });
         let stderr = "";
         child.stderr.on("data", (chunk) => (stderr += chunk));
         child.stdio[3].on("data", () => stop && child.kill("SIGTERM"));

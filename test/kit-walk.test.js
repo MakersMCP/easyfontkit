@@ -264,3 +264,28 @@ test("a page whose script stops its scrolling on the way down, in its window or 
   assert.deepEqual(kits["/window-lock"].notes, ["The page stopped scrolling before its end (read down to 2,340 of 6,200 pixels), as when its script stops it on the way down: fonts used only further down may be missing from the kit."]);
   assert.deepEqual(kits["/shell-lock"].notes, ["The element div#app, which scrolls inside the page, stopped moving before its end (read down to 2,340 of its 6,200 pixels), as when the page's script stops it on the way down: fonts used only further down in it may be missing from the kit."]);
 });
+
+// As the libraries for smooth scrolling do: the wheel gives a script where the
+// page is to go, and each frame the script takes it a little of the way there.
+test("a page whose script eases its scrolling is read once it stands at its top again, and not on its way there: its heading is in the font it has at the top, where it was in the one it takes further down", { skip: noBrowser, timeout: 120_000 }, async (t) => {
+  const eased = `<script>
+    let at = 0;
+    let to = 0;
+    addEventListener("wheel", (event) => {
+      event.preventDefault();
+      to = Math.max(0, Math.min(document.documentElement.scrollHeight - innerHeight, to + event.deltaY));
+    }, { passive: false });
+    (function step() {
+      if (Math.abs(to - at) > 0.5) scrollTo(0, (at += (to - at) * 0.06));
+      requestAnimationFrame(step);
+    })();
+    addEventListener("scroll", () => document.body.classList.toggle("down", scrollY > 50));
+  </script>`;
+  const { server, origin } = await serve({ "/": { body: `<!doctype html><html><head><meta charset="utf-8"><title>Eased</title>${PLAIN_RULES}<style>body{margin:0;height:18000px}h1{position:fixed;top:0}.down h1{font-family:"Courier New",monospace}</style></head><body><h1>Eased</h1><p>A page that goes its own way.</p>${eased}</body></html>` } });
+  t.after(() => server.close());
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-eased-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const { kit } = await makeFontKit(`${origin}/`, { dir: path.join(parent, "kit") });
+  assert.equal(kit.roles.heading.stack, "Arial, sans-serif");
+  assert.deepEqual(kit.notes, []);
+});

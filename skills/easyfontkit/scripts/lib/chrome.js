@@ -165,6 +165,12 @@ const handedOut = (url) => SCHEMED.test(String(url || "")) && !BROWSERS_OWN.test
 // in a snap or a Flatpak. In 0.1.6 the guard kept the first 20 addresses
 // it cancelled, the browser's own too, and the notes named that mailto:
 // address so in Chrome 155.
+//
+// Each is kept to TRIED_KEPT characters there, in the run's list and here
+// alike, and the notes tell 300 of them, cut once a user name and a password
+// in it are out (scan.js toldTried): cut at 300 where it was kept, as until
+// 0.2.5, one could end before the @ that shows what they are.
+const TRIED_KEPT = 8_192;
 const GUARD_WORLD = "easyfontkit-guard";
 const GUARD = `(() => {
   if (typeof navigation === "undefined") return;
@@ -179,7 +185,7 @@ const GUARD = `(() => {
     } catch {}
     if (web.test(scheme) || !event.cancelable) return;
     event.preventDefault();
-    const url = String(event.destination.url).slice(0, 300);
+    const url = String(event.destination.url).slice(0, ${TRIED_KEPT});
     if (!schemed.test(url) || browsersOwn.test(url)) return;
     let at = tried.length;
     while (at > 0 && tried[at - 1] > url) at--;
@@ -216,7 +222,7 @@ async function triedSoFar(cdp) {
         try {
           const { executionContextId } = await session.send("Page.createIsolatedWorld", { frameId, worldName: GUARD_WORLD }, left());
           const { result = {} } = await session.send("Runtime.evaluate", { expression: "(globalThis.easyfontkitTried || []).slice(0, 50)", contextId: executionContextId, returnByValue: true }, left());
-          for (const url of Array.isArray(result.value) ? result.value : []) if (typeof url === "string") found.push({ url: url.slice(0, 300), how: "cancelled" });
+          for (const url of Array.isArray(result.value) ? result.value : []) if (typeof url === "string") found.push({ url: url.slice(0, TRIED_KEPT), how: "cancelled" });
         } catch (err) {
           if (err.timedOut || err.closed) break;
           // A frame between two documents, gone, or one of another site's
@@ -275,7 +281,7 @@ function guardFrames(pipe, session, frames, watchers) {
 // profile as SingletonSocket. Chrome removes that folder when it quits; one
 // that is killed cannot, so it is removed with the profile. Where others may
 // give it another name there it is left, as something else can have its name by
-// then: on Linux the browser makes none in such a temp folder (tempOf()).
+// then. On Linux the browser makes none in the run's temp folder (tempOf()).
 function singletonOf(profile) {
   if (othersRename(os.tmpdir())) return "";
   try {
@@ -543,28 +549,27 @@ function stoppedAnswering(name, err) {
 // What the browser's environment says of the temp folder, for a browser
 // that starts in its profile, never in the folder the run was started in
 // (see launch): each variable that names one from that folder is made
-// whole. `temp` is the run's temp folder and `profile` the browser's, both
-// whole paths.
+// whole. `profile` is the browser's, a whole path, and `own` the temp folder
+// ownTemp() made for it, or "", which comes before everything else.
 //
-// Chrome on Linux takes its temp folder from TMPDIR, and makes there the
-// socket that hands a second start of a profile over to the first one. A
-// socket's path may not pass 107 bytes: the socket's own folder takes up to
-// 32 more, and /SingletonSocket 16, and Chrome does not start when it does
-// not fit. Chrome is given its profile as its temp folder when that leaves
-// room for the socket, so anything else it leaves there when it is closed
-// soon after it starts goes with the profile too. Else it is given the
-// run's temp folder, and when that leaves no room either, or others may give
-// what it makes there another name (temp.js), or the first bytes of a download
-// would go there (downloadLine()), its profile as ".", the folder it starts
-// in, which leaves room however long the path is. `own` is the temp folder
-// ownTemp() made for it, or "", and comes before them all.
+// Chrome on Linux takes its temp folder from TMPDIR, and is given its profile
+// for it, so that all it makes there goes with the profile: started with
+// --disable-dev-shm-usage, as a launcher CHROME_PATH names can start it, it
+// makes each piece of memory it shares there as a hidden file whose name it
+// takes away a moment later, and one killed in that moment leaves it. Until
+// 0.2.5 it got the run's temp folder where the profile's path was too long for
+// the socket Chrome makes in its temp folder, which hands a second start of a
+// profile over to the first one: a socket's path may not pass 107 bytes, the
+// socket's own folder takes up to 32 more and /SingletonSocket 16, and Chrome
+// does not start when it does not fit. There it gets its profile as ".", the
+// folder it starts in, which leaves room however long the path is.
 const fits = (folder) => Buffer.byteLength(folder) + 1 + 32 + 16 <= 107;
-function tempOf(profile, temp, own) {
+function tempOf(profile, own) {
   const named = TEMP_NAMES.filter((name) => process.env[name] && !path.isAbsolute(process.env[name]));
   const env = Object.fromEntries(named.map((name) => [name, path.resolve(process.env[name])]));
   if (own) return { ...env, TMPDIR: own };
   if (process.platform === "darwin" || process.platform === "win32") return env;
-  return { ...env, TMPDIR: fits(profile) ? profile : fits(temp) && !othersRename(temp) && downloadLine(path.join(profile, "Downloads")) ? temp : "." };
+  return { ...env, TMPDIR: fits(profile) ? profile : "." };
 }
 
 // Whether a folder in `place` keeps the mode it is made with.
@@ -951,7 +956,7 @@ async function startBrowser(place, { width, height, temp, variable, parted, prox
     removeProfile(started, 10, 100);
     throw parted("the path of the stand-ins' folder", standing);
   }
-  const browserEnv = { ...wholePath({ ...process.env, ...tempOf(profile, temp, started.own) }, { first: standing ? [standing] : [] }), ...config, BREAKPAD_DUMP_LOCATION: path.join(profile, "Crash Reports") };
+  const browserEnv = { ...wholePath({ ...process.env, ...tempOf(profile, started.own) }, { first: standing ? [standing] : [] }), ...config, BREAKPAD_DUMP_LOCATION: path.join(profile, "Crash Reports") };
   if (STAND_INS) {
     delete browserEnv.DISPLAY;
     delete browserEnv.WAYLAND_SOCKET;
@@ -968,6 +973,10 @@ async function startBrowser(place, { width, height, temp, variable, parted, prox
         `--window-size=${width},${height}`,
         "--hide-scrollbars",
         "--mute-audio",
+        // Letters smoothed in shades of their own color alone, as in
+        // easybrandkit and easyscreenshotkit: a desktop set to subpixel
+        // smoothing gives them red and blue edges in every picture of a page.
+        "--disable-lcd-text",
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-extensions",
@@ -1844,4 +1853,4 @@ async function currentAddress(cdp) {
   }
 }
 
-module.exports = { findChrome, launch, killBrowsers, connect, openPage, stoppedAnswering, navigate, currentAddress, triedSoFar, handedOut, startSaid, tempTooLong, removed, proxyFailure, proxyNotes, downloadLine, GUARD_WORLD, STAND_INS, HANDLERS, CLOSED_UNDER, TEMP_MOST };
+module.exports = { findChrome, launch, killBrowsers, connect, openPage, stoppedAnswering, navigate, currentAddress, triedSoFar, handedOut, startSaid, tempTooLong, removed, proxyFailure, proxyNotes, downloadLine, GUARD_WORLD, TRIED_KEPT, STAND_INS, HANDLERS, CLOSED_UNDER, TEMP_MOST };

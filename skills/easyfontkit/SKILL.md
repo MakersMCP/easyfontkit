@@ -34,7 +34,7 @@ The folder has to be new, empty or hold an earlier kit. A new run into it replac
 3. In CSS, import `fonts.css` from the kit folder and use `var(--font-heading)`, `var(--font-body)`, `var(--font-button)` and `var(--font-code)` for the site's own fonts, or the `-free` variables for the closest free ones. The font files are in `files/`.
 4. Before a commercial or unknown font goes into work the user will publish, tell them which one it is and who sells it, and ask whether they hold a license. Until they answer, build with the `-free` variable. Open fonts need no question.
 5. For images and video, name the families in prompts and titles, and hand the files in `files/` to tools that take a font file.
-6. `fonts.json` holds the same facts for scripts.
+6. `fonts.json` holds the same facts for scripts. An address given with a user name and a password in it, as `https://name:password@staging.acme.com`, is read with both and stands in the kit without them: when the site has to be read again, give the address as the user gave it, not the one in the kit, and do not write the two into any file but the parameters file, which the run removes.
 
 ## When it goes wrong
 

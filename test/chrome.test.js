@@ -27,13 +27,14 @@ const BROWSER = path.join(__dirname, "browser.js");
 // tests look at below. So the others have temp folders of this user's alone.
 process.umask(0o022);
 
-test("the browser starts in its profile, a folder of the run's own, and never in the folder the run was started in, on macOS as on Linux, and every path it is given is whole: its profile, its temp folder, from a relative TMPDIR, TMP or TEMP too, and the folders of its PATH; on Linux the temp folder is its profile where the socket Chrome makes there fits, the run's own temp folder where it fits in that alone, and \".\", the profile it starts in, where it fits in neither; its crash reports go into its profile, which goes", { skip: process.platform === "win32" && "the browser here is a shell script" }, (t) => {
+test("the browser starts in its profile, a folder of the run's own, and never in the folder the run was started in, on macOS as on Linux, and every path it is given is whole: its profile, its temp folder, from a relative TMPDIR, TMP or TEMP too, and the folders of its PATH; on Linux the temp folder is its profile, by its whole path where the socket Chrome makes there fits and else as \".\", the folder it starts in, and never the run's own, so a hidden file it leaves there as it is killed goes with the profile; its crash reports go into its profile, which goes", { skip: process.platform === "win32" && "the browser here is a shell script" }, (t) => {
   const made = "easyfontkit-chrome-XXXXXX";
   const { folder: parent, skip } = socketFolder("easyfontkit-temp-", path.join("t", made, "x".repeat(32), "SingletonSocket"));
   if (skip) return t.skip(skip);
   t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
   // A browser that writes down what it was given and the folder it was
-  // started in, then quits.
+  // started in, leaves a file in its temp folder by the name Chrome gives a
+  // piece of memory it shares there, then quits.
   const seen = path.join(parent, "seen");
   const chrome = path.join(parent, "chrome");
   fs.writeFileSync(
@@ -41,6 +42,7 @@ test("the browser starts in its profile, a folder of the run's own, and never in
     `#!/bin/sh
 for arg in "$@"; do case "$arg" in --user-data-dir=*) profile="\${arg#--user-data-dir=}";; esac; done
 printf '%s\\n' "$TMPDIR" "$TMP" "$TEMP" "$profile" "$(pwd -P)" "$BREAKPAD_DUMP_LOCATION" "$PATH" > ${shText(seen)}
+: > "$TMPDIR/.com.google.Chrome.AbCdEf"
 exit 3
 `,
     { mode: 0o755 },
@@ -53,14 +55,13 @@ exit 3
   const folders = ["/usr/bin", "/bin"];
   // Temp folders given from the folder that holds them, where the run is
   // started, by the bytes of their whole path: the longest whose profile
-  // leaves room for the socket, 107 bytes with it, and one more; the longest
-  // that leaves room for it itself, and one more.
+  // leaves room for the socket, 107 bytes with it, and one more; and the
+  // longest that leaves room for it itself.
   const room = 107 - "/".length - 32 - "/SingletonSocket".length;
   for (const [size, temp] of [
     [room - 1 - made.length, "profile"],
-    [room - made.length, "own"],
-    [room, "own"],
-    [room + 1, "."],
+    [room - made.length, "."],
+    [room, "."],
   ]) {
     const tmp = "t".repeat(size - Buffer.byteLength(here) - 1);
     const whole = path.join(here, tmp);
@@ -75,11 +76,12 @@ exit 3
       assert.equal(path.dirname(profile), whole);
       assert.match(path.basename(profile), /^easyfontkit-chrome-\w{6}$/);
       assert.equal(started, profile, "the browser is started in its profile");
-      assert.equal(given, linux ? { profile, own: whole, ".": "." }[temp] : whole);
+      assert.equal(given, linux ? { profile, ".": "." }[temp] : whole);
       assert.deepEqual([other, third], [path.join(here, "tmp"), here]);
       assert.equal(dumps, path.join(profile, "Crash Reports"), "the crash reports, in the throwaway profile");
       assert.deepEqual(looked.split(path.delimiter), [...(linux ? [path.join(profile, "stand-ins")] : []), ...folders]);
-      assert.deepEqual(fs.readdirSync(whole), [], "the profile is removed");
+      assert.deepEqual(fs.readdirSync(whole), linux ? [] : [".com.google.Chrome.AbCdEf"], "the profile is removed, on Linux with all the browser left");
+      fs.rmSync(path.join(whole, ".com.google.Chrome.AbCdEf"), { force: true });
     }
   }
 });
@@ -132,7 +134,7 @@ fs.mkdtempSync = (at, ...rest) => {
       assert.match(run.stderr, /^easyfontkit: chrome did not start: CHROME_PATH is .*, which ended before it answered/);
       const [given, mode, profile] = fs.readFileSync(seen, "utf8").split("\n");
       assert.equal(path.dirname(profile), temp);
-      if (everywhere) assert.equal(given, linux && Buffer.byteLength(profile) + 1 + 32 + 16 <= 107 ? profile : linux && Buffer.byteLength(temp) + 1 + 32 + 16 > 107 ? "." : temp);
+      if (everywhere) assert.equal(given, !linux ? temp : Buffer.byteLength(profile) + 1 + 32 + 16 <= 107 ? profile : ".");
       else {
         assert.match(given, /^(?:\/tmp|\/var\/tmp)\/easyfontkit-chrome-\w{6}$/);
         assert.equal(mode, "drwx------");
@@ -810,6 +812,8 @@ cp "$profile/Local State" ${shText(localState)}
       ["--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MediaRouter,WebRtcHideLocalIpsWithMdns,CertVerificationNetworkTime,NetworkTimeServiceQuerying,UseDnsHttpsSvcb,AutofillServerCommunication,AimEnabled,SafeBrowsingHashPrefixRealTimeLookups,PreconnectToSearch,OptimizationHints,DnsOverHttpsUpgrade,SSLCommonNameMismatchHandling"],
     );
     assert.deepEqual(lines.filter((line) => /^--(force-)?webrtc-/i.test(line)), ["--webrtc-ip-handling-policy=disable_non_proxied_udp"]);
+    // A desktop set to subpixel smoothing gives letters red and blue edges.
+    assert.ok(lines.includes("--disable-lcd-text"), "letters are smoothed in shades of their own color alone");
     assert.ok(fs.existsSync(preferences), "the profile has Preferences");
     assert.deepEqual(JSON.parse(fs.readFileSync(preferences, "utf8")), { webrtc: { ip_handling_policy: "disable_non_proxied_udp", ip_handling_url: [] }, alternate_error_pages: { enabled: false } });
     assert.ok(fs.existsSync(localState), "the profile has a Local State");

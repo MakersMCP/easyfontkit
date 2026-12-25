@@ -9,27 +9,15 @@
 // again for the one it opens, and names its folder by defaultFolder()
 // (lib/kit.js).
 
-const { domainToASCII, domainToUnicode } = require("url");
 const { cut } = require("./params");
-
-// Whether a host has a label of broken punycode: one that starts with xn--
-// and does not decode to a name that is written back as that label, as
-// xn--a, xn--, xn--zz, or xn--a-, which decodes to a. Node.js releases read
-// such a host differently, and the browser reads them all: the kit reads
-// each as no address, the one given and every other (lib/rule.js), whatever Node.js it runs on.
-const brokenPunycode = (host) =>
-  String(host)
-    .split(".")
-    .some((label) => {
-      if (!/^xn--/i.test(label)) return false;
-      const name = domainToUnicode(label);
-      return !name || /^xn--/i.test(name) || domainToASCII(name) !== label.toLowerCase();
-    });
+const { readUrl } = require("./readurl");
+const { unsigned } = require("./signed");
 
 // "acme.com", "www.acme.com/pricing" and "https://acme.com" all mean a web
-// address; anything that is not http(s) is refused, the text given cut
-// after 100 characters, as the parameters can bring one of 8192 bytes
-// (easyfontkit.js writes the message on one line). An empty one is refused
+// address; anything that is not http(s) is refused, the text given without
+// what can be a user name and a password in it (signed.js) and cut after 100
+// characters, as the parameters can bring one of 8192 bytes (easyfontkit.js
+// writes the message on one line). An empty one is refused
 // with an address for an example, not a run, as it can come from the
 // command line or from the parameters. The URL standard gives every http
 // and https address a host, so an address with none, as https://:80, is
@@ -38,13 +26,8 @@ const brokenPunycode = (host) =>
 function normalizeUrl(raw) {
   const text = String(raw || "").trim();
   if (!text) throw new Error("Give a website address, such as acme.com");
-  let url;
-  try {
-    url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`);
-  } catch {
-    throw new Error(`Not a web address: ${cut(text)}`);
-  }
-  if (!/^https?:$/.test(url.protocol) || brokenPunycode(url.hostname)) throw new Error(`Not a web address: ${cut(text)}`);
+  const url = readUrl(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`);
+  if (!url || !/^https?:$/.test(url.protocol)) throw new Error(`Not a web address: ${cut(unsigned(text))}`);
   return url.href;
 }
 
@@ -60,4 +43,4 @@ function defaultFolder(url) {
   return `easyfontkit-${host.replace(/[^a-z0-9.-]/g, "-")}`;
 }
 
-module.exports = { normalizeUrl, defaultFolder, brokenPunycode };
+module.exports = { normalizeUrl, defaultFolder };

@@ -37,6 +37,7 @@ const { indexed, styleWords, words } = require("./match");
 const { setTimeLimit, sleep } = require("./time");
 const { normalizeUrl, defaultFolder } = require("./address");
 const { cut: cutShort } = require("./params");
+const { line, told } = require("./signed");
 const { md, mdAddress, mdLine, codeSpan, cssString, toJson } = require("./text");
 const version = require("./version");
 
@@ -1454,7 +1455,7 @@ const httpStatus = (status) => `HTTP ${status}${STATUS_CODES[status] ? ` ${STATU
 // A bot check served instead of the page, by its title, which can be of any
 // length, and the error status it often comes with.
 function botCheck(asked, { pageUrl, first, challenge, answer }) {
-  return `${where(asked, pageUrl, first)} answered with a bot check ("${short(challenge, 100)}")${answer.status >= 400 ? `, ${httpStatus(answer.status)},` : ""} instead of its page, so no kit was made. Open the site in a normal browser and try again later.`;
+  return `${where(asked, pageUrl, first)} answered with a bot check ("${short(told(challenge, asked, pageUrl), 100)}")${answer.status >= 400 ? `, ${httpStatus(answer.status)},` : ""} instead of its page, so no kit was made. Open the site in a normal browser and try again later.`;
 }
 
 // A page that answers with an error status, after any redirects, is not the
@@ -1702,7 +1703,28 @@ function crashedPage(asked) {
 const runs = new Set();
 let stopping = false;
 
-async function makeFontKit(rawUrl, { dir, files = true, timeLimit = 120_000, log = () => {} } = {}) {
+// The kit of a website, made or refused. The address given and every other is
+// told without a user name and a password in it, in the lines of the log, in
+// what a run throws and in the kit (see signed.js).
+async function makeFontKit(rawUrl, options = {}) {
+  const { log } = options;
+  try {
+    return await readFonts(rawUrl, { ...options, ...(log ? { log: (said) => log(line(said)) } : {}) });
+  } catch (err) {
+    if (err instanceof Error) for (const part of ["message", "stack"]) if (typeof err[part] === "string") err[part] = line(err[part]);
+    throw err;
+  }
+}
+
+// What was read of a page, told so before anything is made of it: a font's
+// name, its key and the name of its file can come from an address, and the
+// page's rules, the browser's faces and the files are matched by theirs. A
+// file's bytes, and what they say, stay as they are.
+function toldScan({ files, labels, ...read }, ...given) {
+  return { ...told(read, ...given), labels, files: files.map((file) => ({ ...file, urls: [...new Set(told(file.urls, ...given))] })) };
+}
+
+async function readFonts(rawUrl, { dir, files = true, timeLimit = 120_000, log = () => {} } = {}) {
   setTimeLimit(timeLimit);
   // MAKERSMCP_REFUSE_ADDRESSES, a value of which that does not parse ends
   // the run here, before any work, as it ends the command as it takes its
@@ -1762,7 +1784,7 @@ async function makeFontKit(rawUrl, { dir, files = true, timeLimit = 120_000, log
       // stopRuns), as the run fails for it whatever comes after: where a
       // job is held to a memory limit, the system can stop the whole job
       // right after it ends the page.
-      if (cdp.crashing) cdp.crashing.then(() => (run.crashed = crashedPage(url)));
+      if (cdp.crashing) cdp.crashing.then(() => (run.crashed = line(crashedPage(url))));
       scan = await scanPage(cdp, url, log);
       // A browser that stopped answering, or quit, while the page was read
       // ends the run whatever the reading made of it: the server or the page
@@ -1806,6 +1828,8 @@ async function makeFontKit(rawUrl, { dir, files = true, timeLimit = 120_000, log
       throw new Error(`${scan.pageUrl} showed no text and loaded no fonts, so nothing was read. The site may turn away headless browsers; check the page in a normal browser.`);
     }
     log("Reading the font files");
+    const given = [url, scan.pageUrl];
+    scan = toldScan(scan, ...given);
     const built = buildFamilies(scan);
     let kit;
     await saveKit(target, (part, own) => {
@@ -1818,20 +1842,20 @@ async function makeFontKit(rawUrl, { dir, files = true, timeLimit = 120_000, log
       notes.push(...triedNotes(scan.tried, { sandboxed, more: scan.triedMore }));
       // What else the page had the browser ask for and the kit's proxy
       // refused: a font file or a style sheet has its own note above.
-      const told = new Set([...scan.skipped.flatMap((one) => [one.url, one.outside]), ...(scan.lost || []).map((one) => one.sheet)].filter((address) => /^https?:/i.test(address)).map((address) => askedAs(new URL(address))));
-      notes.push(...proxyNotes(chrome.proxy.refused.filter(({ what }) => !told.has(what)), chrome.proxy.refusedMore));
+      const known = new Set([...scan.skipped.flatMap((one) => [one.url, one.outside]), ...(scan.lost || []).map((one) => one.sheet)].filter((address) => /^https?:/i.test(address)).map((address) => askedAs(new URL(address))));
+      notes.push(...proxyNotes(chrome.proxy.refused.filter(({ what }) => !known.has(what)), chrome.proxy.refusedMore));
       notes.push(...walkNotes(scan.walked));
       if (scan.cut.length) notes.push(`The run's time ran out before the ${list(scan.cut.map((role) => ROLE_WORDS[role]))} could be read: give it more time with --timeout.`);
       if (!files) notes.push("Run with --no-files: the font files were read but not saved.");
-      kit = {
+      kit = told({
         version: 1,
         url: scan.pageUrl,
         capturedAt: new Date().toISOString(),
         generator: `easyfontkit ${version}`,
         roles: built.roles,
         families: built.families.map(publicFamily),
-        notes,
-      };
+        notes: notes.map(line),
+      }, ...given);
       // Each character that acts on a terminal or hides in text as a \u
       // escape, as on stdout (lib/text.js toJson): the file reads back the
       // same.

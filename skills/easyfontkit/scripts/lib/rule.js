@@ -35,7 +35,7 @@ const net = require("net");
 const dns = require("dns");
 const os = require("os");
 const util = require("util");
-const { brokenPunycode } = require("./address");
+const { readUrl } = require("./readurl");
 
 // The ranges that are not on the public internet, as MakersMCP's worker
 // counts them: this machine, private and shared networks, link-local, and
@@ -402,18 +402,6 @@ const localName = (host) => /(^|\.)localhost$/i.test(host);
 // run was not given is refused by its form, before any lookup.
 const linkName = (host) => !net.isIP(host) && (/(^|\.)local$/i.test(host) || !host.includes("."));
 
-// A web address as the URL parser here reads it, or null for one it cannot
-// read: one whose host has a label of broken punycode is not read either.
-function readUrl(raw) {
-  let url;
-  try {
-    url = new URL(String(raw));
-  } catch {
-    return null;
-  }
-  return brokenPunycode(url.hostname) ? null : url;
-}
-
 // An address's host as it is judged: in small letters, without the brackets
 // of an IPv6 address and without its last dots, as 127.0.0.1.. is still
 // 127.0.0.1 to the browser. What is left is read again as the URL parser
@@ -727,7 +715,8 @@ function ruleFor(givenRaw, { refused = refusedAddresses("") } = {}) {
   // On the scheme, host and port of the address given: its own pages and
   // files; and https on the host and port of an http address given, the same
   // program, which the browser asks over https by itself for a name that
-  // takes only https (HSTS), as every .dev and .app name, keeping the port.
+  // takes only https (HSTS), as Chrome does every .dev and .app name in the ten
+  // weeks after it was built, keeping the port.
   // A move from https down to http there is not the address given, nor https
   // on port 443 of a host given on port 80, which is another program. The
   // host given is its own name, and of this machine's own names only those

@@ -7,6 +7,7 @@ const version = require("./lib/version");
 const { spellingAt, paramsForm, takeParams, removedWords, writeAll, endInTime, cut, cutJson } = require("./lib/params");
 const { normalizeUrl, defaultFolder } = require("./lib/address");
 const { oneLine, shortLine, toJson } = require("./lib/text");
+const { line, unsigned, unsignedIn } = require("./lib/signed");
 
 const USAGE = `Usage: easyfontkit <url> [options]
        easyfontkit --params - | --params-once <file> | --params <file>
@@ -130,7 +131,7 @@ function readArgv(argv) {
       if (name === arg && (!value || value.startsWith("-"))) throw new Error(`${name} needs a value`);
       r.raw.set(name.slice(2), value);
       r.given.push(name);
-    } else if (arg.startsWith("-")) throw new Error(`Unknown option: ${cut(arg)}`);
+    } else if (arg.startsWith("-")) throw new Error(`Unknown option: ${cut(unsignedIn(arg))}`);
     else r.inputs.push(arg);
   }
   return r;
@@ -142,15 +143,21 @@ function readArgv(argv) {
 const MEMBERS = new Map([["url", "url"], ...VALUED_NAMES.map((name) => [name, "valued"]), ...SWITCH_NAMES.map((name) => [name, "switch"])]);
 
 // A value of the parameters as a message shows it: as JSON writes it, a
-// number as JavaScript writes it, cut.
-const shown = (value) => (typeof value === "number" ? cut(String(value), 60) : cutJson(value, 60));
+// number as JavaScript writes it, cut, and an address in it without its user
+// name and password (lib/signed.js), which are taken out of its first 400
+// characters before the cut, as that can fall before the @ that ends them.
+const shown = (value) => (typeof value === "number" ? cut(String(value), 60) : cut(cutBare(unsignedIn(cutJson(value, 400))), 60));
+
+// A text that was cut inside an address, before an @ that could end a user
+// name and a password, without what stands of that address.
+const cutBare = (text) => text.replace(/(:\/\/)[^\s"@]+\.\.\./g, "$1...");
 
 function readObject(object) {
   const r = record("params");
   for (const [name, value] of Object.entries(object)) {
     if (name === "help" || name === "version") throw new Error(`--${name} is not an option of the parameters; see easyfontkit --${name}`);
     const kind = MEMBERS.get(name);
-    if (!kind) throw new Error(/^-/.test(name) ? `Unknown option: ${cut(name)}; the parameters name each option by its flag without the two dashes` : `Unknown option: --${cut(name)}`);
+    if (!kind) throw new Error(/^-/.test(name) ? `Unknown option: ${cut(unsignedIn(name))}; the parameters name each option by its flag without the two dashes` : `Unknown option: --${cut(unsignedIn(name))}`);
     const label = kind === "url" ? name : `--${name}`;
     // A NUL ends a text for the system, and no address, folder or number
     // holds one.
@@ -189,7 +196,7 @@ function build(r) {
   if (options.help || options.version) return options;
   // Bounded before any work, the address before it is parsed.
   const bytes = (value) => Buffer.byteLength(String(value));
-  for (const input of r.inputs) if (bytes(input) > ADDRESS_MOST) throw new Error(`The website's address is ${bytes(input)} bytes, longer than the ${ADDRESS_MOST} bytes easyfontkit takes: ${cut(input)}`);
+  for (const input of r.inputs) if (bytes(input) > ADDRESS_MOST) throw new Error(`The website's address is ${bytes(input)} bytes, longer than the ${ADDRESS_MOST} bytes easyfontkit takes: ${cut(unsigned(input))}`);
   if (raw.out !== undefined && bytes(raw.out) > PATH_MOST) throw new Error(`--out takes a folder's path of up to ${PATH_MOST} bytes, as easyfontkit makes paths of up to ${OUT_ROOM} bytes more inside it and the system takes none longer than ${WHOLE_MOST}; pick a folder with a shorter path, as this one has ${bytes(raw.out)} bytes: ${cut(raw.out)}`);
   // An example run as the run itself came: a command line after flags, the
   // parameters' object after the parameters, which a reader writes to a file.
@@ -333,6 +340,15 @@ function stopOnSignals(stopRuns) {
   process.on("exit", () => stopRuns());
 }
 
+// A refusal without the user name and the password of an address where a
+// file's name or nothing was due, which lib/params.js repeats: whole, or cut
+// at some length, which can fall before the @ that ends them. Only where the
+// command line holds such an address is what was cut inside one left out.
+function refusalTold(message, argv) {
+  const whole = line(message);
+  return argv.some((arg) => unsignedIn(arg) !== arg) ? cutBare(whole) : whole;
+}
+
 async function main() {
   // First, before any write: when a write to stdout or stderr fails, as
   // when whatever reads it went away (EPIPE: a pipe into head or true), a
@@ -390,9 +406,10 @@ async function main() {
     // an address that is none, which ends with 1, as the run's own
     // refusals do. The process ends once both are written, as a reader that
     // reads slowly gets all of a refusal (an exit here cut stdout at 64 KiB).
-    if (json) process.stdout.write(`${toJson({ ok: false, error: err.message })}\n`);
+    const message = refusalTold(err.message, argv);
+    if (json) process.stdout.write(`${toJson({ ok: false, error: message })}\n`);
     const code = err.exitCode === 1 ? 1 : 2;
-    process.stderr.write(params || code === 1 ? `easyfontkit: ${oneLine(err.message)}\n` : `easyfontkit: ${oneLine(err.message)}\n\n${USAGE}\n`);
+    process.stderr.write(params || code === 1 ? `easyfontkit: ${oneLine(message)}\n` : `easyfontkit: ${oneLine(message)}\n\n${USAGE}\n`);
     process.exitCode = code;
     return;
   }

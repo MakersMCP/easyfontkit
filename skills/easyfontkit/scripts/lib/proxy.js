@@ -29,6 +29,7 @@ const http = require("http");
 const crypto = require("crypto");
 const { dialFirst } = require("./dial");
 const { UNREADABLE } = require("./rule");
+const { withoutUser } = require("./signed");
 
 // The tables of this machine's TCP sockets on Linux, each with the uid of
 // the user whose socket it is.
@@ -153,9 +154,10 @@ const keyOf = (url) => `${plainHost(url).toLowerCase()}:${portOf(url)}`;
 // How a refused address is kept and told in the kit's notes: a plain http
 // request by its whole address, cut at 300 characters, and a tunnel, for
 // https and WebSockets, by its host and port, which are all the proxy sees
-// of it.
+// of it. A user name and a password in an address go before the cut, which can
+// fall before the @ that ends them (see signed.js).
 const LONG_ADDRESS = 300;
-const askedAs = (url) => (url.protocol === "http:" ? url.href.split("#")[0].slice(0, LONG_ADDRESS) : `${url.hostname}:${portOf(url)}`);
+const askedAs = (url) => (url.protocol === "http:" ? withoutUser(url.href.split("#")[0]).slice(0, LONG_ADDRESS) : `${url.hostname}:${portOf(url)}`);
 
 // The proxy's own name, under .invalid, which no DNS answers: the browser
 // is asked for it to show that its requests come here (see chrome.js
@@ -324,7 +326,7 @@ function startProxy(rule) {
     try {
       url = new URL(target);
     } catch {
-      await refuse(target.slice(0, LONG_ADDRESS), UNREADABLE, req.socket);
+      await refuse(withoutUser(target).slice(0, LONG_ADDRESS), UNREADABLE, req.socket);
       return res.writeHead(403, { "content-length": "0" }).end();
     }
     if (ownAddress(url)) {

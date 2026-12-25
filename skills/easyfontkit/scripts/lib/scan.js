@@ -9,9 +9,10 @@
 // files when a file hides its own names.
 
 const crypto = require("crypto");
-const { navigate, currentAddress, triedSoFar, handedOut, proxyFailure, GUARD_WORLD, CLOSED_UNDER } = require("./chrome");
+const { navigate, currentAddress, triedSoFar, handedOut, proxyFailure, GUARD_WORLD, TRIED_KEPT, CLOSED_UNDER } = require("./chrome");
 const { describeFont } = require("./sfnt");
 const { timeLeft, sleep } = require("./time");
+const { line, told } = require("./signed");
 const { FONT_BYTES, FILE_BYTES, CSS_BYTES, UNREAD, inMB } = require("./limits");
 
 // What a run finds is put in order by what it is, never by when the browser
@@ -383,7 +384,7 @@ function record(cdp, most = FONT_BYTES, one = FILE_BYTES) {
   let triedMore = false;
   const keep = (how) => ({ url }) => {
     if (!handedOut(url)) return;
-    const address = String(url).slice(0, 300);
+    const address = String(url).slice(0, TRIED_KEPT);
     if (!triedAt.has(address)) {
       if (triedAt.size >= 50) {
         triedMore = true;
@@ -749,7 +750,8 @@ const figures = (read) => (read && typeof read === "object" && [read.top, read.h
 // waits for a style sheet that never comes. Without it, on Chrome 155, an app
 // shell and a short page with a panel that scrolls, each styled in the page
 // and linking a sheet its server never answered, were read as they stood, and
-// their kits named the browser's default fonts.
+// their kits named the browser's default fonts. Last the page is asked whether
+// it stands at its top (atTop).
 async function walk(cdp, frameId = "") {
   await ownEvaluate(cdp, frameId, WALK_START);
   let m = await metrics(cdp);
@@ -809,7 +811,21 @@ async function walk(cdp, frameId = "") {
   await ownEvaluate(cdp, frameId, WALK_BACK);
   await wheel(cdp, 8, midY, -(m.height + m.viewportHeight));
   await sleep(400);
+  await atTop(cdp, frameId);
   return reached;
+}
+
+// The window at its top before the page is read: the page is asked where it
+// stands, up to ten times, each 300 ms after it was sent there again. A page
+// that eases its scrolling by a script of its own goes on from where that
+// script has it, whatever the window was told meanwhile: one of 18,000 pixels
+// was read on its way up, and its heading in the font it takes further down.
+async function atTop(cdp, frameId) {
+  for (let tries = 0; tries < 10 && timeLeft() > 30_000; tries++) {
+    if ((await metrics(cdp)).scrollY <= 0) return;
+    await ownEvaluate(cdp, frameId, WALK_BACK);
+    await sleep(300);
+  }
 }
 
 // The text Chrome counts the glyphs of for a node: that of its own text
@@ -1305,6 +1321,10 @@ async function readFiles(fonts, inline = new Map(), refused = new Map(), statuse
   return { files: [...files.values()], skipped, refusedRead, unread, blobs };
 }
 
+// The addresses a page tried, as the notes tell them: without a user name and
+// a password, those of the address given above all (signed.js), and then cut.
+const toldTried = (tried, given) => tried.map((one) => ({ ...one, url: line(told(one.url, given)).slice(0, 300) }));
+
 // Opens the page and reads it: the faces of each role, the font files it
 // loaded that were read, the ones it could not use and why (skipped), the
 // browser's refusals of files it read all the same (refusedRead), those it
@@ -1376,7 +1396,7 @@ async function scanPage(cdp, url, log = () => {}) {
   const title = String((await ownEvaluate(cdp, recorded.page.frame, "document.title")) || "").trim();
   const { roles, cut } = await readRoles(cdp, recorded.page.frame);
   // With what the guard cancelled in the page the roles were read from.
-  const tried = [...recorded.tried, ...(await triedSoFar(cdp))];
+  const tried = toldTried([...recorded.tried, ...(await triedSoFar(cdp))], url);
   // A script or a meta refresh can have moved the tab on since the load
   // event navigate() waited for: the page read is the one it shows now. One
   // that has moved on to about:blank shows nothing, and the roles were read
