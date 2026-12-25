@@ -37,7 +37,7 @@ const { indexed, styleWords, words } = require("./match");
 const { setTimeLimit, sleep } = require("./time");
 const { normalizeUrl, defaultFolder } = require("./address");
 const { cut: cutShort } = require("./params");
-const { line, told } = require("./signed");
+const { line, told, runWith } = require("./signed");
 const { md, mdAddress, mdLine, codeSpan, cssString, toJson } = require("./text");
 const version = require("./version");
 
@@ -1706,14 +1706,9 @@ let stopping = false;
 // The kit of a website, made or refused. The address given and every other is
 // told without a user name and a password in it, in the lines of the log, in
 // what a run throws and in the kit (see signed.js).
-async function makeFontKit(rawUrl, options = {}) {
+function makeFontKit(rawUrl, options = {}) {
   const { log } = options;
-  try {
-    return await readFonts(rawUrl, { ...options, ...(log ? { log: (said) => log(line(said)) } : {}) });
-  } catch (err) {
-    if (err instanceof Error) for (const part of ["message", "stack"]) if (typeof err[part] === "string") err[part] = line(err[part]);
-    throw err;
-  }
+  return runWith([rawUrl], () => readFonts(rawUrl, { ...options, ...(log ? { log: (said) => log(line(said)) } : {}) }));
 }
 
 // What was read of a page, told so before anything is made of it: a font's

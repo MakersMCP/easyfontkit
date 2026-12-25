@@ -13,6 +13,7 @@ const { navigate, currentAddress, triedSoFar, handedOut, proxyFailure, GUARD_WOR
 const { describeFont } = require("./sfnt");
 const { timeLeft, sleep } = require("./time");
 const { line, told } = require("./signed");
+const { longHost } = require("./readurl");
 const { FONT_BYTES, FILE_BYTES, CSS_BYTES, UNREAD, inMB } = require("./limits");
 
 // What a run finds is put in order by what it is, never by when the browser
@@ -993,7 +994,11 @@ const unquote = (text) => String(text || "").trim().replace(/^(['"])(.*)\1$/s, "
 // A request never carries the address's #fragment.
 const bare = (address) => String(address).replace(/#.*$/s, "");
 
+// An address as a style sheet writes it, whole, or "" for one that cannot be
+// read or whose host is longer than a name in the DNS can be (see longHost()).
+const NAME_MOST = 255;
 function resolve(url, base) {
+  if (longHost(url, NAME_MOST)) return "";
   try {
     return new URL(url, base || undefined).href;
   } catch {

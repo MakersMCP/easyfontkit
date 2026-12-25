@@ -1,8 +1,9 @@
 "use strict";
 
 // How the kit reads an address, in one place for each file that does: the
-// one given (address.js), each one a run opens (rule.js) and each one it
-// tells of (signed.js). It opens nothing and looks no name up.
+// one given (address.js), each one a run opens (rule.js), each one a style
+// sheet names (scan.js) and each one it tells of (signed.js). It opens
+// nothing and looks no name up.
 
 const { domainToASCII, domainToUnicode } = require("url");
 
@@ -21,9 +22,26 @@ const brokenPunycode = (host) =>
       return !name || /^xn--/i.test(name) || domainToASCII(name) !== label.toLowerCase();
     });
 
+// Whether an address has more than so many letters past ASCII in its host,
+// written out or percent coded. The parser's time over them grows with the
+// square of their number: one host of 60,000 took it over a second, and a
+// style sheet can name as many of them as it likes.
+function longHost(raw, most) {
+  const text = String(raw);
+  if (text.length <= most) return false;
+  // The parser leaves out a tab and a line break wherever one stands.
+  const [, site = ""] = /^[\0-\x20]*(?:(?:https?|wss?|ftp):[/\\]*|[/\\]{2,})([^/\\?#]*)/i.exec(text.replace(/[\t\n\r]/g, "")) || [];
+  const letters = site.slice(site.lastIndexOf("@") + 1).match(/[^\x21-\x7e]|%[89a-f]/gi) || [];
+  return letters.length > most;
+}
+
 // A web address as the URL parser here reads it, or null for one it cannot
-// read: one whose host has a label of broken punycode is not read either.
+// read: one whose host has a label of broken punycode is not read either, nor
+// one with more such letters in its host than the 8192 bytes of the longest
+// address given hold.
+const GIVEN_MOST = 4_096;
 function readUrl(raw) {
+  if (longHost(raw, GIVEN_MOST)) return null;
   let url;
   try {
     url = new URL(String(raw));
@@ -33,4 +51,4 @@ function readUrl(raw) {
   return brokenPunycode(url.hostname) ? null : url;
 }
 
-module.exports = { brokenPunycode, readUrl };
+module.exports = { brokenPunycode, longHost, readUrl };

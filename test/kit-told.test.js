@@ -67,6 +67,11 @@ test("an address is told without the user name and the password in it: as an add
   // written are the page's to say.
   assert.deepEqual(told(["https://bob:pw@api.example/a.woff2", "Run curl https://bob:pw@api.example/"], signed), ["https://api.example/a.woff2", "Run curl https://bob:pw@api.example/"]);
   assert.throws(() => normalizeUrl("https://ann:s3/cret@acme.example/"), { message: "Not a web address: https://...@acme.example/" });
+  // One typed with a slash or its colon short is no page of a host named http.
+  for (const [typed, quoted] of [["http:/ann:s3cret@acme.example/", "http:/...@acme.example/"], ["https:\\\\ann:s3cret@acme.example", "https:\\\\...@acme.example"], ["http//ann:s3cret@acme.example", "...@acme.example"], ["https/ann:s3cret@acme.example", "...@acme.example"], ["https:/acme.example", "https:/acme.example"]]) {
+    assert.throws(() => normalizeUrl(typed), { message: `Not a web address: ${quoted}` });
+  }
+  for (const [typed, read] of [["http.example/a", "https://http.example/a"], ["https.example", "https://https.example/"], ["http://http/a", "http://http/a"]]) assert.equal(normalizeUrl(typed), read);
 });
 
 test("a call that is refused, by its flags or its parameters, is told without the user name and the password of an address in it, also where the words are cut before the @ that ends them", () => {
@@ -92,7 +97,8 @@ test("a call that is refused, by its flags or its parameters, is told without th
     }
     assert.match(refused([`${at}/${"a".repeat(9000)}`]), /longer than the 8192 bytes easyfontkit takes: https:\/\/\.\.\.@acme\.example\/a+\.\.\.$/);
     // Given where a file's name is due, or beside one.
-    for (const args of [["--params", at], ["--params-once", at], [`--params=${at}`], [at, "--params", "job.json"]]) refused(args);
+    assert.equal(refused([at.replace("https:", "https")]), "easyfontkit: Not a web address: ...@acme.example");
+    for (const args of [["--params", at.replace("//", "/")], ["--params", at], ["--params-once", at], [`--params=${at}`], [at, "--params", "job.json"]]) refused(args);
     for (const [object, said] of [
       [{ url: [at] }, 'url takes the website\'s address as a text, not ["https://...@acme.example"]'],
       [{ url: "acme.example", json: at }, '--json takes true or false, not "https://...@acme.example"'],
@@ -109,6 +115,9 @@ test("a call that is refused, by its flags or its parameters, is told without th
     [{ url: "acme.example", json: at }, '--json takes true or false, not "https://...'],
   ]) assert.equal(refused(["--params", "-"], JSON.stringify(object)), `easyfontkit: ${said}`);
   assert.equal(refused(["--params-once", at]), "easyfontkit: Cannot read https://...: no such file");
+  // With a space in the password, and with no scheme.
+  assert.equal(refused(["--params", "https://ann:a,s3cret x@acme.example/"]), "easyfontkit: Cannot read https://acme.example/: no such file");
+  assert.equal(refused(["--params-once", "ann:s3cret@acme.example/"]), "easyfontkit: Cannot read ...@acme.example/: no such file");
 });
 
 // A page that hands its own address on wherever a kit can take a word of it
@@ -213,4 +222,47 @@ test("a site that asks for a user name and a password is read with those in the 
   }
   // With another password the site does not let the browser in.
   await assert.rejects(makeFontKit(`${bare.replace("//", "//ann:other@")}/`, { dir: path.join(parent, "none") }), { message: new RegExp(`^${bare}/ answered with an error, HTTP 401 Unauthorized, so no kit was made\\.`) });
+});
+
+test("an address that shares another one is read, told and opened again as it was given, and a user name and a password with letters that end one there are told nowhere, however the page hands them on", { skip: noBrowser, timeout: 240_000 }, async (t) => {
+  const asked = [];
+  const known = `Basic ${Buffer.from("ann+x:p,w;a&b+c").toString("base64")}`;
+  const server = http.createServer((req, res) => {
+    if (req.headers.authorization !== known) return res.writeHead(401, { "www-authenticate": 'Basic realm="Acme"' }).end("no");
+    asked.push(req.url);
+    if (req.url.startsWith("/lost.css")) return res.destroy();
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(`<!doctype html><html><head><title>Acme</title></head><body><h1>Acme</h1><p>Body text of the page.</p>
+      <script>
+        const own = document.URL;
+        document.title = "Acme at " + own;
+        const form = new URLSearchParams({ of: own }).toString();
+        for (const of of ["of=" + encodeURIComponent(own), form, "of=" + encodeURIComponent(encodeURIComponent(own))]) document.head.append(Object.assign(document.createElement("link"), { rel: "stylesheet", href: "/lost.css?" + of }));
+        document.body.append(Object.assign(document.createElement("img"), { src: "http://10.0.0.1/a.png?" + form }));
+      </script></body></html>`);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-told-"));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+    fs.rmSync(parent, { recursive: true, force: true });
+  });
+  const bare = `http://127.0.0.1:${server.address().port}`;
+  const signed = bare.replace("//", "//ann+x:p,w;a&b+c@");
+  const shared = "/share?text=https%3A%2F%2Facme.com%20by%20%40acme&via=@acme";
+  for (const [name, given] of [["given", `${signed}${shared}`], ["again", ""]]) {
+    const lines = [];
+    const dir = path.join(parent, name);
+    // Again from the address the first kit names, with the two put back.
+    const from = given || JSON.parse(fs.readFileSync(path.join(parent, "given", "fonts.json"), "utf8")).url.replace("//", "//ann+x:p,w;a&b+c@");
+    asked.length = 0;
+    const { kit } = await makeFontKit(from, { dir, log: (one) => lines.push(one) });
+    assert.equal(kit.url, `${bare}${shared}`);
+    assert.ok(asked.includes(shared), asked.join("\n"));
+    assert.ok(lines.includes(`Opening ${bare}${shared}`), lines.join("\n"));
+    const notes = kit.notes.join("\n");
+    for (const of of [encodeURIComponent(`${bare}${shared}`), encodeURIComponent(encodeURIComponent(`${bare}${shared}`))]) assert.ok(notes.includes(`/lost.css?of=${of}`), `${of}\n${notes}`);
+    const names = fs.readdirSync(dir, { recursive: true }).map(String);
+    for (const [what, text] of [["the names", names.join("\n")], ["the lines", lines.join("\n")], ["the kit", JSON.stringify(kit)], ...["fonts.json", "FONTS.md", "fonts.css"].map((file) => [file, fs.readFileSync(path.join(dir, file), "utf8")])]) assert.doesNotMatch(text, /ann(?:\+|%)|p(?:,|%(?:25)*2C)w|b(?:\+|%(?:25)*2B)c/i, `${name}: ${what}`);
+  }
 });

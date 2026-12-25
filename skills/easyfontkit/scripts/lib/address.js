@@ -11,10 +11,11 @@
 
 const { cut } = require("./params");
 const { readUrl } = require("./readurl");
-const { unsigned } = require("./signed");
+const { unsigned, mistyped } = require("./signed");
 
 // "acme.com", "www.acme.com/pricing" and "https://acme.com" all mean a web
-// address; anything that is not http(s) is refused, the text given without
+// address; anything that is not http(s) is refused, and so is one typed with
+// a slash or its colon short (signed.js mistyped), the text given without
 // what can be a user name and a password in it (signed.js) and cut after 100
 // characters, as the parameters can bring one of 8192 bytes (easyfontkit.js
 // writes the message on one line). An empty one is refused
@@ -26,7 +27,7 @@ const { unsigned } = require("./signed");
 function normalizeUrl(raw) {
   const text = String(raw || "").trim();
   if (!text) throw new Error("Give a website address, such as acme.com");
-  const url = readUrl(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`);
+  const url = mistyped(text) ? null : readUrl(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`);
   if (!url || !/^https?:$/.test(url.protocol)) throw new Error(`Not a web address: ${cut(unsigned(text))}`);
   return url.href;
 }

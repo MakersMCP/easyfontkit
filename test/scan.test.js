@@ -30,6 +30,15 @@ test("@font-face rules: family, weight, style, range and absolute addresses", ()
   assert.equal(rules[2].urls[0], "data:font/woff2;base64,d09GMgABAAAA");
 });
 
+test("an address whose host is longer than any a font comes from is left out unread, where the parser took over a second for each of many letters past ASCII, and a long path is not", () => {
+  const host = Array.from({ length: 60_000 }, (_, i) => String.fromCodePoint(0x4e00 + ((i * 7919) % 20_000))).join("");
+  const path = `${"a".repeat(3_000)}.woff2`;
+  for (const start of ["https://", "https:/", "//", "\\\\\\\\", "ht\ntps://", " https://acme:pw@"]) {
+    const [rule] = fontFaceRules(`@font-face { font-family: Long; src: url("${start}${host}.example/a.woff2"), url("${path}"), url("//acme.example/${path}") }`, "https://acme.example/");
+    assert.deepEqual(rule.urls, [`https://acme.example/${path}`, `https://acme.example/${path}`], JSON.stringify(start));
+  }
+});
+
 test("a quoted address of megabytes in a src, as a font given as a data: address and as the CSS object model writes every address, is read, where the pattern ran the regular expression engine out of stack from about 8 MB", () => {
   for (const mb of [8, 16]) {
     const font = `data:font/woff2;base64,${"QUJD".repeat((mb << 20) / 4)}`;

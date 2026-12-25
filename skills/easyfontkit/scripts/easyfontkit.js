@@ -7,7 +7,7 @@ const version = require("./lib/version");
 const { spellingAt, paramsForm, takeParams, removedWords, writeAll, endInTime, cut, cutJson } = require("./lib/params");
 const { normalizeUrl, defaultFolder } = require("./lib/address");
 const { oneLine, shortLine, toJson } = require("./lib/text");
-const { line, unsigned, unsignedIn } = require("./lib/signed");
+const { unsigned, unsignedIn, cutBare, refusalTold } = require("./lib/signed");
 
 const USAGE = `Usage: easyfontkit <url> [options]
        easyfontkit --params - | --params-once <file> | --params <file>
@@ -147,10 +147,6 @@ const MEMBERS = new Map([["url", "url"], ...VALUED_NAMES.map((name) => [name, "v
 // name and password (lib/signed.js), which are taken out of its first 400
 // characters before the cut, as that can fall before the @ that ends them.
 const shown = (value) => (typeof value === "number" ? cut(String(value), 60) : cut(cutBare(unsignedIn(cutJson(value, 400))), 60));
-
-// A text that was cut inside an address, before an @ that could end a user
-// name and a password, without what stands of that address.
-const cutBare = (text) => text.replace(/(:\/\/)[^\s"@]+\.\.\./g, "$1...");
 
 function readObject(object) {
   const r = record("params");
@@ -340,15 +336,6 @@ function stopOnSignals(stopRuns) {
   process.on("exit", () => stopRuns());
 }
 
-// A refusal without the user name and the password of an address where a
-// file's name or nothing was due, which lib/params.js repeats: whole, or cut
-// at some length, which can fall before the @ that ends them. Only where the
-// command line holds such an address is what was cut inside one left out.
-function refusalTold(message, argv) {
-  const whole = line(message);
-  return argv.some((arg) => unsignedIn(arg) !== arg) ? cutBare(whole) : whole;
-}
-
 async function main() {
   // First, before any write: when a write to stdout or stderr fails, as
   // when whatever reads it went away (EPIPE: a pipe into head or true), a
@@ -406,6 +393,8 @@ async function main() {
     // an address that is none, which ends with 1, as the run's own
     // refusals do. The process ends once both are written, as a reader that
     // reads slowly gets all of a refusal (an exit here cut stdout at 64 KiB).
+    // Without the user name and the password of an address given where a
+    // file's name or nothing was due, which lib/params.js repeats.
     const message = refusalTold(err.message, argv);
     if (json) process.stdout.write(`${toJson({ ok: false, error: message })}\n`);
     const code = err.exitCode === 1 ? 1 : 2;
