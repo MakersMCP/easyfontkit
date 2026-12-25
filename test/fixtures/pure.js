@@ -55,6 +55,9 @@ const [script, corpusFile] = process.argv.slice(2);
 const corpus = JSON.parse(fs.readFileSync(corpusFile, "utf8"));
 // The fixture's own ways out and reads, taken before anything is watched.
 const writeSync = fs.writeSync;
+const bytesOf = Buffer.from;
+const waitOn = Atomics.wait;
+const still = new Int32Array(new SharedArrayBuffer(4));
 const exit = process.exit;
 const cwd = process.cwd;
 const umask = process.umask;
@@ -465,7 +468,17 @@ try {
     load: { acts: loadActs, changed: changes(before, loaded) },
     build: { acts: acts.splice(0), changed: changes(loaded, built), outcomes },
   };
-  writeSync(1, `${json(report)}\n`);
+  // Once process.stdout was looked at, its pipe takes what fits and no more,
+  // 146,176 bytes on Linux, so the rest follows as the reader empties it.
+  const said = bytesOf(`${json(report)}\n`);
+  for (let at = 0; at < said.length; ) {
+    try {
+      at += writeSync(1, said, at);
+    } catch (err) {
+      if (!err || err.code !== "EAGAIN") throw err;
+      waitOn(still, 0, 0, 5);
+    }
+  }
   // A handle the kit left open would keep the process; the fixture ends it
   // itself, and says so.
   const open = handlesLess(built, before);
