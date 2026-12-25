@@ -1295,6 +1295,36 @@ test("a lock and a part folder that name this process's own pid were left by an 
   }
 });
 
+// A process that has ended and that nobody took up, so its number still
+// answers, as in many a container: what the shell turns into never asks for
+// the child it started. Beside it one that runs.
+async function untaken(t) {
+  const keeper = spawn("/bin/sh", ["-c", "sleep 0 & echo $!; exec sleep 60"], { stdio: ["ignore", "pipe", "ignore"] });
+  t.after(() => keeper.kill("SIGKILL"));
+  const pid = Number(await new Promise((resolve) => keeper.stdout.once("data", resolve)));
+  const state = () => /\) (\S)/.exec(fs.readFileSync(`/proc/${pid}/stat`, "latin1"))[1];
+  for (const began = Date.now(); state() !== "Z"; await new Promise((resolve) => setTimeout(resolve, 5))) assert.ok(Date.now() - began < 40_000, `the child is ${state()}`);
+  process.kill(pid, 0);
+  return { ended: pid, runs: keeper.pid };
+}
+
+test("a lock and a part folder of a run that was killed go at once where no process takes it up, though its number still answers", { skip: process.platform !== "linux" && "reads /proc", timeout: 60_000 }, async (t) => {
+  const { ended } = await untaken(t);
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-untaken-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const dir = path.join(parent, "kit");
+  earlierKitIn(dir);
+  const left = path.join(dir, `.easyfontkit-part-${ended}-0000000a`);
+  fs.writeFileSync(path.join(dir, ".easyfontkit-lock"), String(ended));
+  fs.mkdirSync(left);
+  fs.writeFileSync(path.join(left, "part.txt"), path.basename(left));
+  fs.writeFileSync(path.join(left, "fonts.json"), "{}");
+  const started = Date.now();
+  await saveKit(dir, (part) => newKitIn(part, ["inter-400.woff2"]));
+  assert.ok(Date.now() - started < 3_000, `saved after ${Date.now() - started} ms`);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ["FONTS.md", "files", "fonts.css", "fonts.json"]);
+});
+
 test("a lock is waited for while another user's run holds it or its run has only just made it, and taken over once it is older than any save", async () => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-held-"));
   const kill = process.kill;

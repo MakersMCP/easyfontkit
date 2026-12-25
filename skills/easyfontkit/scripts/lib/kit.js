@@ -157,10 +157,22 @@ function kitFiles(dir, { kit, stat: { uid, mtimeMs } }) {
   });
 }
 
+// Whether a process has ended and only its number is left, as nobody took it
+// up: the first process of many a container never does, so a run killed there
+// answered for good, and its lock and its part folder stood.
+function onlyNumber(pid) {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "latin1");
+    return "ZX".includes(stat[stat.lastIndexOf(")") + 2]);
+  } catch {
+    return false;
+  }
+}
+
 function alive(pid) {
   try {
     process.kill(pid, 0);
-    return true;
+    return !onlyNumber(pid);
   } catch (err) {
     // Another user's process.
     return err.code === "EPERM";
