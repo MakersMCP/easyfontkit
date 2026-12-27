@@ -284,20 +284,24 @@ function summary({ dir, kit, unread = 0 }) {
   return lines.map(shortLine).join("\n");
 }
 
-// Ctrl-C, Ctrl-\ (Ctrl-Break on Windows), a kill or a closed terminal while
-// the page is read: the browser is killed and the process ends by the same
-// signal, before the run has written anything, so the kit's folder is left
-// as it was. A run whose page has crashed says that instead, as it failed
-// for it: where a job is held to a memory limit, the system can stop the
-// whole job right after it ends the page. Once the run has ended, with its
-// kit in place or its failure said, a stop that comes then ends the process
-// with the run's own exit code, 0 or 1, as it would have ended: a run whose
-// page crashed says so at once and closes its browser after, which takes a
-// few seconds, and main ends by its exit code once that is done (lib/kit.js
-// makeFontKit()). The listeners stay until the process ends, so a second
-// copy of the signal, as npm and makersmcp's supervisor pass one on,
-// changes nothing. An error that ends the process kills the browser too.
-const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP", ...(process.platform === "win32" ? ["SIGBREAK"] : ["SIGQUIT"])];
+// Ctrl-C, Ctrl-\ (Ctrl-Break on Windows), a kill, a closed terminal, a timer
+// or a limit on processor time while the page is read: the browser is killed
+// and the process ends by the same signal, before the run has written
+// anything, so the kit's folder is left as it was. A run whose page has
+// crashed says that instead, as it failed for it: where a job is held to a
+// memory limit, the system can stop the whole job right after it ends the
+// page. Once the run has ended, with its kit in place or its failure said, a
+// stop that comes then ends the process with the run's own exit code, 0 or 1,
+// as it would have ended: a run whose page crashed says so at once and closes
+// its browser after, which takes a few seconds, and main ends by its exit
+// code once that is done (lib/kit.js makeFontKit()). The listeners stay until
+// the process ends, so a second copy of the signal, as npm and makersmcp's
+// supervisor pass one on, changes nothing. An error that ends the process
+// kills the browser too.
+const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP", ...(process.platform === "win32" ? ["SIGBREAK"] : ["SIGQUIT", "SIGUSR2", "SIGALRM", "SIGXCPU"])];
+// Raised again, these would write the whole process to a core file: the run
+// ends with their code, 128 and the signal's number, instead.
+const CORE = new Set(["SIGQUIT", "SIGXCPU"]);
 let stopping = false;
 
 // Written whole at once, as a signal ends the process next: a pipe a reader
@@ -323,14 +327,20 @@ function stopOnSignals(stopRuns) {
       for (const run of stopped) say(2, `easyfontkit: ${oneLine(run.crashed || `stopped by ${signal}, so no kit was made.${run.earlier ? ` The earlier kit in ${run.dir} is as it was.` : ""}`)}\n`);
       for (const name of SIGNALS) process.removeAllListeners(name);
       const code = 128 + os.constants.signals[signal];
+      const end = () => {
+        require("./lib/rule").endPastLookups(code);
+        process.exit(code);
+      };
+      if (CORE.has(signal)) end();
       try {
         process.kill(process.pid, signal);
       } catch {
         // Windows cannot raise every signal.
         process.exit(code);
       }
-      // Only reached where that signal does not end a process.
-      setTimeout(() => process.exit(code), 100);
+      // Only reached where that signal does not end a process, as the first
+      // one of a container.
+      setTimeout(end, 100);
     });
   }
   process.on("exit", () => stopRuns());

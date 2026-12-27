@@ -35,6 +35,7 @@ const net = require("net");
 const dns = require("dns");
 const os = require("os");
 const util = require("util");
+const { spawnSync } = require("child_process");
 const { readUrl } = require("./readurl");
 
 // The ranges that are not on the public internet, as MakersMCP's worker
@@ -669,6 +670,26 @@ function nextLookups() {
   }
 }
 
+// For a stop that ends the process by an exit code (see easyfontkit.js
+// CORE): process.exit() waits for a name the system still looks up, 10 s and
+// more where its DNS gives no answer. So the process gives its place to a
+// shell that ends with the code, which waits for no thread. That call ends
+// Node.js by a signal where it fails, so the same shell is tried once
+// before; where it cannot be started, as before Node.js 22.15 or under
+// Node.js's permission model, this does nothing and the process waits. As
+// easybrandkit has it.
+const SHELL = "/bin/sh";
+function endPastLookups(code) {
+  if (!looking || process.platform === "win32" || typeof process.execve !== "function") return;
+  try {
+    if (spawnSync(SHELL, ["-c", "exit 7"], { env: {}, stdio: "ignore", timeout: 2_000 }).status !== 7) return;
+    for (const { _handle: handle } of [process.stdout, process.stderr]) if (handle && handle.setBlocking) handle.setBlocking(true);
+    process.execve(SHELL, ["sh", "-c", `exit ${code}`], {});
+  } catch {
+    // No program may be started: the process waits for the system.
+  }
+}
+
 // The rule for the addresses a run opens, for the address given (given, a
 // web address, whose scheme, host and port are the run's own; null for a
 // browser that is given none), with the addresses refused (refused, from
@@ -774,4 +795,4 @@ function ruleFor(givenRaw, { refused = refusedAddresses("") } = {}) {
   return { given: given ? given.href : "", refused, judge, route, letGo };
 }
 
-module.exports = { isPublicAddress, heldIpv4, ownIp, kernel, interfacesUnread, notPublicByForm, sameHost, refusedAddresses, ruleFor, readUrl, UNRESOLVED, UNREADABLE, REPORTS_HOST, ON_REPORTS_HOST };
+module.exports = { isPublicAddress, heldIpv4, ownIp, kernel, interfacesUnread, notPublicByForm, sameHost, refusedAddresses, ruleFor, endPastLookups, readUrl, UNRESOLVED, UNREADABLE, REPORTS_HOST, ON_REPORTS_HOST };

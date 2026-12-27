@@ -740,13 +740,16 @@ function removePart(part) {
 // it that such a run writes, this user's too. By its name alone it can be
 // any folder: someone who may write in the kit's folder can give that name
 // to another folder of this user's, as files, whose files they may not
-// remove themselves. Windows gives no owner to compare.
+// remove themselves. Windows gives no owner to compare. A run killed as it
+// made the mark leaves that empty, and nothing beside it.
 const mine = (stat) => !process.getuid || stat.uid === process.getuid();
 function isPart(part) {
   const stat = entry(part);
   if (!stat || !stat.isDirectory() || !mine(stat)) return false;
   const mark = readHere(wayTo(path.join(part, MARK)), 255);
-  return Boolean(mark) && mine(mark.stat) && mark.buffer.toString("utf8") === path.basename(part);
+  if (!mark || !mine(mark.stat)) return false;
+  const said = mark.buffer.toString("utf8");
+  return said === path.basename(part) || (!said && namesIn(inside(part)).length === 1);
 }
 
 // What a move takes, to know it again where it went: a rename keeps a

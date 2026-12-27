@@ -1219,6 +1219,40 @@ test("a browser's crash handler goes with it, also once its helpers have ended, 
   }
 });
 
+// Chrome's helpers have a process open files for them, the broker, whose
+// command line names its type alone. After Ctrl-\, which reaches it too, it
+// went on for 5 s once the browser and its helpers were gone.
+test("a broker, which names no profile, goes with its browser once its helper has ended, and one whose helper runs, or in another process group, stays", { skip: process.platform !== "linux" && "a browser's processes are told on Linux only" }, async (t) => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-broker-"));
+  const given = process.env.CHROME_PATH;
+  const pids = {};
+  t.after(() => {
+    for (const pid of Object.values(pids)) if (!ended(pid)) process.kill(pid, "SIGKILL");
+    if (given === undefined) delete process.env.CHROME_PATH;
+    else process.env.CHROME_PATH = given;
+    fs.rmSync(parent, { recursive: true, force: true });
+  });
+  const broker = ["-e", "setTimeout(() => {}, 30000)", "--", "--type=broker"];
+  const kept = path.join(parent, "kept.pid");
+  const helper = spawn(process.execPath, ["-e", `const { pid } = require("child_process").spawn(process.execPath, ${JSON.stringify(broker)}, { stdio: "ignore" }); require("fs").writeFileSync(${JSON.stringify(kept)}, String(pid)); setTimeout(() => {}, 30000)`, "--", "--type=gpu-process"], { stdio: "ignore" });
+  pids["another browser's helper"] = helper.pid;
+  pids["a broker of another process group"] = spawn(process.execPath, broker, { stdio: "ignore", detached: true }).pid;
+  for (let waited = 0; waited < 10_000 && !(fs.existsSync(kept) && fs.readFileSync(kept, "utf8")); waited += 20) await new Promise((resolve) => setTimeout(resolve, 20));
+  pids["the broker of a helper that runs"] = Number(fs.readFileSync(kept, "utf8"));
+  // A browser that ends at once and leaves its broker, as one that Ctrl-\
+  // ended does.
+  const chrome = path.join(parent, "chrome");
+  const left = path.join(parent, "left.pid");
+  fs.writeFileSync(chrome, `#!/bin/sh\n'${process.execPath}' -e 'setTimeout(() => {}, 30000)' -- --type=broker 3>&- 4>&- &\necho $! > '${left}'\nexit 0\n`, { mode: 0o755 });
+  process.env.CHROME_PATH = chrome;
+  await assert.rejects(launch({ width: 800, height: 600 }), /^Error: chrome did not start: /);
+  const its = Number(fs.readFileSync(left, "utf8"));
+  pids["the browser's own broker"] = its;
+  assert.ok(ended(its), "the broker of a browser that has ended");
+  delete pids["the browser's own broker"];
+  for (const [name, pid] of Object.entries(pids)) assert.equal(ended(pid), false, name);
+});
+
 // Stands in for Chrome: carries its pipe to the stand-in DevTools end at
 // DEVTOOLS_PORT, unless SILENT is set, when it never answers on it and stays
 // until it is killed, as a browser that is slow to answer does.

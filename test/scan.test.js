@@ -905,6 +905,21 @@ test("the faces a role's text was drawn with that drew as many glyphs stand in t
   }
 });
 
+test("a font stack is counted by its text whatever that is, also one that is __proto__ alone, a name a style sheet may give a font", async () => {
+  const { readRoles } = require("../skills/easyfontkit/scripts/lib/scan");
+  const tab = {
+    send: async (method, params = {}) => {
+      if (method === "DOM.getDocument") return { root: { nodeId: 1 } };
+      if (method === "DOM.querySelectorAll") return { nodeIds: params.selector.startsWith("h1,") ? [10, 11, 12] : [] };
+      if (method === "CSS.getPlatformFontsForNode") return { fonts: [{ familyName: "Acme", postScriptName: "Acme-Regular", isCustomFont: true, glyphCount: 5 }] };
+      if (method === "CSS.getComputedStyleForNode") return { computedStyle: [{ name: "font-family", value: params.nodeId === 12 ? "constructor" : "__proto__" }] };
+      return {};
+    },
+  };
+  const { roles } = await readRoles(tab, "frame");
+  assert.deepEqual(Object.entries(roles.heading[0].stacks), [["__proto__", 10], ["constructor", 5]]);
+});
+
 test("a node drawn with a web font keeps its text with that font's face, as one drawn with a font of the visitor's own does, so that the families can tell which of two families whose files share one font name drew it, where a web font's face kept no text", async () => {
   const { readRoles } = require("../skills/easyfontkit/scripts/lib/scan");
   // A heading drawn with a stand-in alone, read in a world of easyfontkit's

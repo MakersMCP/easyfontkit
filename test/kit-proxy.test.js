@@ -599,12 +599,10 @@ test("a proxy that HTTPS_PROXY or another such setting names is not used, and a 
   await assert.rejects(makeFontKit("https://gone.test/", made), { message: `https://gone.test/ is on a host whose name could not be looked up, so no kit was made. ${said("all_proxy")}` });
   setEnv({ MAKERSMCP_REFUSE_ADDRESSES: undefined });
   // A site of this machine or of a private network by its form, as a server
-  // under development that is not running, is no proxy's business.
-  const gone = net.createServer().listen(0, "127.0.0.1");
-  await once(gone, "listening");
-  const down = gone.address().port;
-  gone.close();
-  await once(gone, "close");
+  // under development that is not running, is no proxy's business. The port
+  // is one the system gives to nobody who asks for any: a port that a server
+  // had a moment before went to one of another test file meanwhile.
+  const down = 4;
   for (const name of [`127.0.0.1:${down}`, "devbox:3000", "gone.local:3000"]) {
     await assert.rejects(makeFontKit(`http://${name}/`, made), { message: `Could not open http://${name}/: net::ERR_${name.startsWith("gone") ? "NAME_NOT_RESOLVED" : "CONNECTION_REFUSED"}` });
   }

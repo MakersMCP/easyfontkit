@@ -920,7 +920,9 @@ async function readRole(cdp, rootId, selector, world) {
         glyphs: 0,
         italicGlyphs: 0,
         weights: {},
-        stacks: {},
+        // Without a prototype, as a page may ask for a font by the name
+        // __proto__ alone.
+        stacks: Object.create(null),
         nodes: [],
       };
       face.glyphs += font.glyphCount;

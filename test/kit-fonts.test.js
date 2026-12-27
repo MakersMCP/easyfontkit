@@ -1082,11 +1082,22 @@ test("no kill leaves a part folder for good: it goes with its mark last, and one
     const dir = path.join(parent, "kit");
     earlierKitIn(dir);
     const kit = require.resolve("../skills/easyfontkit/scripts/lib/kit");
-    const script = `const fs = require("fs"); const { mkdirSync } = fs; fs.mkdirSync = (dir, ...rest) => { mkdirSync(dir, ...rest); if (/part-/.test(dir)) process.kill(process.pid, "SIGKILL"); };
-      require(${JSON.stringify(kit)}).saveKit(${JSON.stringify(dir)}, () => {});`;
-    assert.equal(spawnSync(process.execPath, ["-e", script]).signal, "SIGKILL");
-    const [left] = fs.readdirSync(dir).filter((name) => name.startsWith(".easyfontkit-part-"));
-    assert.deepEqual(fs.readdirSync(path.join(dir, left)), []);
+    // Killed as it made the folder, and as it made the mark, before the mark
+    // held anything.
+    const stop = 'process.kill(process.pid, "SIGKILL");';
+    const killed = [
+      `const { mkdirSync } = fs; fs.mkdirSync = (dir, ...rest) => { mkdirSync(dir, ...rest); if (/part-/.test(dir)) ${stop} };`,
+      `const { writeFileSync } = fs; fs.writeFileSync = (file, ...rest) => { if (!/part[.]txt$/.test(file)) return writeFileSync(file, ...rest); fs.openSync(file, "wx"); ${stop} };`,
+    ].map((step) => {
+      const script = `const fs = require("fs"); ${step} require(${JSON.stringify(kit)}).saveKit(${JSON.stringify(dir)}, () => {});`;
+      assert.equal(spawnSync(process.execPath, ["-e", script]).signal, "SIGKILL");
+      const [left] = fs.readdirSync(dir).filter((name) => name.startsWith(".easyfontkit-part-"));
+      const holds = fs.readdirSync(path.join(dir, left)).map((name) => [name, fs.statSync(path.join(dir, left, name)).size]);
+      fs.renameSync(path.join(dir, left), path.join(parent, left));
+      return { left, holds };
+    });
+    assert.deepEqual(killed.map(({ holds }) => holds), [[], [["part.txt", 0]]]);
+    for (const { left } of killed) fs.renameSync(path.join(parent, left), path.join(dir, left));
     const without = [];
     fs.rmSync = (file, ...rest) => {
       const [, part, inside] = /^(.*\.easyfontkit-part-[^/]+)(\/.*)?$/.exec(byNames(file)) || [];
@@ -2178,7 +2189,46 @@ test("a folder a run makes for itself that others may write in all the same, as 
   }
 });
 
-test("a stop by SIGINT, SIGQUIT, SIGTERM or SIGHUP kills the browser, leaves the folder as it was, says so and ends the run by that signal, also when a second one comes", { skip: noSignals }, async () => {
+// Its DNS gives no answer: here the lookup holds one of Node.js's threads as
+// the system's does, at a pipe nobody opens, so that only a run that waits for
+// no thread ends. AS_FIRST stands for the first process of a container, which a
+// signal raised again does not end. After easybrandkit's test/kit-machine.test.js.
+const HELD = `const fs = require("node:fs");
+require("node:dns").promises.lookup = () => new Promise(() => {
+  fs.open(process.env.HELD_PIPE, "r", () => {});
+  fs.writeSync(2, "looking\\n");
+});
+if (process.env.AS_FIRST) process.kill = () => true;
+`;
+test("a run stopped by a signal that ends it by its exit code ends while the system still looks up a name", { skip: noSignals || (typeof process.execve !== "function" && "Node.js before 22.15 waits for the system") }, async () => {
+  const room = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-held-"));
+  try {
+    const preload = path.join(room, "held.js");
+    fs.writeFileSync(preload, HELD);
+    const pipe = path.join(room, "pipe");
+    assert.equal(spawnSync("mkfifo", [pipe]).status, 0);
+    // The run looks for a browser before it looks up a name, and never starts it.
+    const browser = path.join(room, "browser");
+    fs.writeFileSync(browser, "#!/bin/sh\n", { mode: 0o755 });
+    for (const [signal, AS_FIRST] of [["SIGQUIT", ""], ["SIGXCPU", ""], ["SIGTERM", "1"]]) {
+      const child = spawn(process.execPath, ["--require", preload, CLI, "https://dead.example/", "--out", path.join(room, "kit")], { env: { ...process.env, HELD_PIPE: pipe, AS_FIRST, CHROME_PATH: browser }, cwd: room, stdio: ["ignore", "ignore", "pipe"] });
+      const late = setTimeout(() => child.kill("SIGKILL"), 15_000);
+      let said = "";
+      child.stderr.on("data", (chunk) => {
+        if (!said.includes("looking") && `${said}${chunk}`.includes("looking")) child.kill(signal);
+        said += chunk;
+      });
+      const ended = await new Promise((resolve) => child.once("close", (...was) => resolve(was)));
+      clearTimeout(late);
+      assert.deepEqual(ended, [128 + os.constants.signals[signal], null], said);
+      assert.equal(said.trim().split("\n").pop(), `easyfontkit: stopped by ${signal}, so no kit was made.`);
+    }
+  } finally {
+    fs.rmSync(room, { recursive: true, force: true });
+  }
+});
+
+test("a stop by any signal that ends a run kills the browser, leaves the folder as it was, says so and ends the run by that signal, or with its code where the signal would write a core file, also when a second one comes", { skip: noSignals }, async () => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-signal-"));
   const groups = [];
   try {
@@ -2221,9 +2271,9 @@ exec sleep 60
       const tmp = fs.mkdtempSync(path.join(parent, "tmp-"));
       fs.rmSync(path.join(parent, "chrome.pid"), { force: true });
       // In a process group of its own, with its browser, so whatever is
-      // left of it can be stopped at the end. SIGQUIT ends a process with a
-      // core dump where the system writes them, into the folder it runs in:
-      // the test's own.
+      // left of it can be stopped at the end. A run that does not catch
+      // SIGQUIT or SIGXCPU ends with a core dump where the system writes
+      // them, into the folder it runs in: the test's own.
       const child = spawn(process.execPath, [...(preload ? ["--require", preload] : []), CLI, "acme.example", "--out", dir], {
         cwd: parent,
         detached: true,
@@ -2252,21 +2302,23 @@ exec sleep 60
       child.kill(signal);
       const ended2 = await ended;
       for (let i = 0; i < 100 && !gone(pid); i++) await sleep(20);
-      return { signal: ended2.signal, stderr, browserLeft: !gone(pid), profiles: fs.readdirSync(tmp) };
+      return { ...ended2, stderr, browserLeft: !gone(pid), profiles: fs.readdirSync(tmp) };
     };
     const dir = path.join(parent, "kit");
     earlierKitIn(dir);
     const before = snapshot(dir);
-    // Ctrl-C, Ctrl-\, a kill and a closed terminal, sent to the kit alone.
+    // Ctrl-C, Ctrl-\, a kill, a closed terminal, a supervisor's own signal, a
+    // timer and a limit on processor time, sent to the kit alone.
     // How soon a helper makes the profile again is a matter of time, not of
     // the signal, so that is tried with SIGTERM only.
-    for (const [signal, preload] of [["SIGTERM", null], ["SIGTERM", twice], ["SIGINT", null], ["SIGQUIT", null], ["SIGHUP", null]]) {
+    for (const [signal, preload] of [["SIGTERM", null], ["SIGTERM", twice], ["SIGINT", null], ["SIGHUP", null], ["SIGQUIT", null], ["SIGXCPU", null], ["SIGUSR2", null], ["SIGALRM", null]]) {
       const stopped = await stop(dir, preload, signal, signal === "SIGTERM");
-      assert.deepEqual(stopped, { signal, stderr: `easyfontkit: stopped by ${signal}, so no kit was made. The earlier kit in ${dir} is as it was.\n`, browserLeft: false, profiles: [] });
+      const end = ["SIGQUIT", "SIGXCPU"].includes(signal) ? { code: 128 + os.constants.signals[signal], signal: null } : { code: null, signal };
+      assert.deepEqual(stopped, { ...end, stderr: `easyfontkit: stopped by ${signal}, so no kit was made. The earlier kit in ${dir} is as it was.\n`, browserLeft: false, profiles: [] });
       assert.deepEqual(snapshot(dir), before);
     }
     const deaf = await stop(dir, null, "SIGTERM", false, true);
-    assert.deepEqual(deaf, { signal: "SIGTERM", stderr: "", browserLeft: false, profiles: [] }, "a stop whose message nobody reads");
+    assert.deepEqual(deaf, { code: null, signal: "SIGTERM", stderr: "", browserLeft: false, profiles: [] }, "a stop whose message nobody reads");
     assert.deepEqual(snapshot(dir), before);
     const first = await stop(path.join(parent, "new", "kit"));
     assert.equal(first.stderr, "easyfontkit: stopped by SIGTERM, so no kit was made.\n");

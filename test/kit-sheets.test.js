@@ -138,7 +138,7 @@ chrome.openPage = async () => {
   }
 });
 
-test("a run stopped while it reads the page, by a stop or by Ctrl-\\ sent to its process group, leaves the earlier kit as it was, ends its browser with its crash handler, leaves no crash report and ends by the signal", { skip: noBrowser || noSignals || (spawnSync("ps", ["-A", "-o", "args="]).status !== 0 && "no ps here that lists the processes") }, async () => {
+test("a run stopped while it reads the page, by a stop or by Ctrl-\\ sent to its process group, leaves the earlier kit as it was, ends its browser with its crash handler, leaves no crash report and ends by the signal, or after Ctrl-\\ with its code", { skip: noBrowser || noSignals || (spawnSync("ps", ["-A", "-o", "args="]).status !== 0 && "no ps here that lists the processes") }, async () => {
   const { server, origin } = await serve({
     "/": { body: `<!doctype html><html><head><title>Stalls</title><link rel="stylesheet" href="/held.css"></head><body><h1>Stalls</h1><p>A style sheet that never comes.</p></body></html>` },
     "/held.css": { hold: true },
@@ -191,7 +191,8 @@ test("a run stopped while it reads the page, by a stop or by Ctrl-\\ sent to its
         // Ended already.
       }
       const end = await ended;
-      assert.equal(end.signal, signal);
+      // Not by SIGQUIT itself, which would write a core file.
+      assert.deepEqual(end, signal === "SIGQUIT" ? { code: 128 + os.constants.signals.SIGQUIT, signal: null } : { code: null, signal });
       assert.ok(stderr.endsWith(`\neasyfontkit: stopped by ${signal}, so no kit was made. The earlier kit in ${dir} is as it was.\n`), stderr);
       assert.deepEqual(snapshot(dir), before, signal);
       // Nothing that names the profile, as the browser's processes do, or the
