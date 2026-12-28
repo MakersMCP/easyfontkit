@@ -20,6 +20,7 @@ const { REPORTS_HOST, UNRESOLVED } = require("./rule");
 const { NOTHING, SHORT, chromePlace, findChrome, cannotStart, couldNotStart, endedEarly, worded, ownSandbox, lowLimits } = require("./programs");
 const { wholePath } = require("./program");
 const { cut } = require("./params");
+const { signIns } = require("./signin");
 const { othersRename, makeTemp, isMade, forgetTemp } = require("./temp");
 
 // The browsers this process has started and not closed yet, each with its
@@ -1231,7 +1232,9 @@ async function startBrowser(place, { width, height, temp, variable, parted, prox
   // name started it, which may not take the stand-ins or the bus it was
   // started with.
   // proxy: the kit's proxy, with what it refused (see proxyNotes).
-  return { name, pipe, close, sandboxed: ownSandbox(binary, processes.map(({ pid }) => pid)), proxy };
+  // signIns: the user name and the password this browser is given for a site
+  // (see signin.js).
+  return { name, pipe, close, sandboxed: ownSandbox(binary, processes.map(({ pid }) => pid)), proxy, signIns: signIns() };
 }
 
 // The browser sends its requests through the kit's proxy, as it is started
@@ -1682,7 +1685,7 @@ function connect(input, output) {
 // shows. Headless Chrome says "HeadlessChrome" in its user agent, and some
 // sites answer that with a stripped page; the tab says "Chrome", as the
 // same browser with a window would.
-async function openPage({ pipe, name, proxy = null, rule = null }, { width, height }) {
+async function openPage({ pipe, name, proxy = null, rule = null, signIns: given = signIns() }, { width, height }) {
   const wait = beforeReading();
   const until = Date.now() + wait;
   const left = () => Math.max(1_000, until - Date.now());
@@ -1692,9 +1695,11 @@ async function openPage({ pipe, name, proxy = null, rule = null }, { width, heig
     const { sessionId } = await pipe.send("Target.attachToTarget", { targetId, flatten: true }, left());
     cdp = pipe.session(sessionId);
     // The proxy the tab's requests go through, which navigate tells the page
-    // the kit reads, and the run's rule it holds them to.
+    // the kit reads, the run's rule it holds them to, and the browser's user
+    // names and passwords, which navigate keeps and gives.
     cdp.proxy = proxy;
     cdp.rule = rule;
+    cdp.signIns = given;
     await cdp.send("Page.enable", {}, left());
     // A page that crashes ends the run at once (crash), as no call to it
     // gets an answer. A browser that does not take the call goes on
@@ -1822,6 +1827,24 @@ async function ask(cdp, url) {
   }
 }
 
+// Has the tab ask the kit for the user name and the password of a site that
+// asks for them, as Chrome does once Fetch.enable was given
+// handleAuthRequests, and gives it those of the address it opens (signin.js).
+// Chrome asks so only for what Fetch holds: the documents, the page's and its
+// frames', and all that is asked of the site itself, as a page can be open to
+// all while its style sheets, fonts and data are not. Each is then held before
+// it is asked for and gets let on at once. The frames of other sites have
+// sessions of their own, which are not told to ask. An answer that Chrome does
+// not take, as for a request that is gone, is passed over.
+async function answerSignIns(cdp) {
+  if (cdp.answersSignIns) return;
+  cdp.answersSignIns = true;
+  const reply = (method, params) => cdp.send(method, params).catch(() => {});
+  cdp.on("Fetch.requestPaused", ({ requestId }) => reply("Fetch.continueRequest", { requestId }));
+  cdp.on("Fetch.authRequired", (question) => reply("Fetch.continueWithAuth", { requestId: question.requestId, authChallengeResponse: cdp.signIns.answer(question) }));
+  await cdp.send("Fetch.enable", { patterns: [{ urlPattern: "*", resourceType: "Document", requestStage: "Request" }, ...cdp.signIns.patterns], handleAuthRequests: true });
+}
+
 // Opens the address and waits for its load event, at most 30 s: a page that
 // never finishes loading (a stuck tracking script) is read as it stands.
 // The wait's timer is cleared once the page has loaded, or it would keep
@@ -1833,8 +1856,14 @@ async function ask(cdp, url) {
 // for once more, with its own time to answer, and the run says nothing of
 // the first try: the page that comes is read as if it had come at once. A
 // second failure is the run's, as a first one of any other kind is.
-async function navigate(cdp, url) {
+//
+// An address with a user name and a password in it is opened, and told, without
+// them, and the browser is given the two when the site asks. A browser that was
+// given none is not told to ask.
+async function navigate(cdp, address) {
+  const url = cdp.signIns.openAs(address);
   if (cdp.proxy) cdp.proxy.reading = url;
+  if (cdp.signIns.any) await answerSignIns(cdp);
   let loaded = new Promise((resolve) => cdp.on("Page.loadEventFired", resolve));
   let errorText = await ask(cdp, url);
   if (CLOSED_UNDER.has(errorText)) {

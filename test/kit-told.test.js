@@ -4,7 +4,9 @@
 // everybody is given: https://ann:pw@staging.acme.com. The page is read with
 // both, and no file, no name and no line of the kit holds either
 // (lib/signed.js), as it is written, percent coded, in small and in capital
-// hex, inside another address and in a refusal.
+// hex, inside another address and in a refusal. The browser opens the address
+// without the two (see kit-signin.test.js), so a page has them only where its
+// server writes them into it, as the servers here do.
 
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -120,15 +122,20 @@ test("a call that is refused, by its flags or its parameters, is told without th
   assert.equal(refused(["--params-once", "ann:s3cret@acme.example/"]), "easyfontkit: Cannot read ...@acme.example/: no such file");
 });
 
-// A page that hands its own address on wherever a kit can take a word of it
-// from: its title, a font's name, a font file's address and a style sheet's,
-// in capital hex and in small, a request the kit does not let through and an
-// address of another kind, both cut in the notes after 300 characters.
-const HOME = `<!doctype html><html><head><meta charset="utf-8"><title>Acme</title><link rel="stylesheet" href="/site.css"></head>
+// The address of the page asked for with the two in it, as a browser writes
+// it, by which its server names it.
+const addressOf = (req, two) => new URL(req.url, `http://${two}@${req.headers.host}`).href;
+
+// A page that hands the address its server gave it on wherever a kit can take
+// a word of it from: its title, a font's name, a font file's address and a
+// style sheet's, in capital hex and in small, a request the kit does not let
+// through and an address of another kind, both cut in the notes after 300
+// characters.
+const home = (address) => `<!doctype html><html><head><meta charset="utf-8"><title>Acme</title><link rel="stylesheet" href="/site.css"></head>
 <body><h1>Acme</h1><p>Body text of the page.</p><button>Buy</button><pre>const a = 1;</pre>
 <iframe src="ftp://eve:key@files.example/"></iframe>
 <script>
-  const own = document.URL;
+  const own = ${JSON.stringify(address)};
   const large = encodeURIComponent(own);
   const small = large.replace(/%[0-9A-F]{2}/g, (hex) => hex.toLowerCase());
   document.title = own;
@@ -153,12 +160,12 @@ test("a site that asks for a user name and a password is read with those in the 
   // by the page's.
   const named = interAs({ names: { 1: "For use only on acme", 4: "For use only on acme", 6: "x" } });
   const routes = {
-    "/": [200, "text/html", HOME],
+    "/": [200, "text/html", home],
     "/site.css": [200, "text/css", '@font-face { font-family: Site; src: url("/site.woff2"); }'],
     "/site.woff2": [200, "font/woff2", fixture("inter-latin-400.woff2")],
     "/named.ttf": [200, "font/ttf", named],
     "/bad.woff2": [200, "font/woff2", "no font"],
-    "/check": [403, "text/html", `<title>Just a moment</title><h1>Wait</h1><script>document.title = "Just a moment, " + document.URL.slice(7) + "x".repeat(90)</script>`],
+    "/check": [403, "text/html", (address) => `<title>Just a moment, ${address.slice(7)}${"x".repeat(90)}</title><h1>Wait</h1>`],
     "/blank": [200, "text/html", `<h1>Bye</h1><script>setTimeout(() => (location.href = "about:blank"), 200)</script>`],
   };
   const server = http.createServer((req, res) => {
@@ -167,7 +174,7 @@ test("a site that asks for a user name and a password is read with those in the 
     // No answer at all.
     if (at === "/lost.css") return res.destroy();
     const [status, type, body] = routes[at] || [404, "text/html", "<h1>None</h1>"];
-    res.writeHead(status, { "content-type": type }).end(body);
+    res.writeHead(status, { "content-type": type }).end(typeof body === "function" ? body(addressOf(req, "ann:s3%20cr%40t")) : body);
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-told-"));
@@ -233,7 +240,7 @@ test("an address that shares another one is read, told and opened again as it wa
     if (req.url.startsWith("/lost.css")) return res.destroy();
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(`<!doctype html><html><head><title>Acme</title></head><body><h1>Acme</h1><p>Body text of the page.</p>
       <script>
-        const own = document.URL;
+        const own = ${JSON.stringify(addressOf(req, "ann+x:p,w;a&b+c"))};
         document.title = "Acme at " + own;
         const form = new URLSearchParams({ of: own }).toString();
         for (const of of ["of=" + encodeURIComponent(own), form, "of=" + encodeURIComponent(encodeURIComponent(own))]) document.head.append(Object.assign(document.createElement("link"), { rel: "stylesheet", href: "/lost.css?" + of }));

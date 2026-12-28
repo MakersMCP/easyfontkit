@@ -2,12 +2,12 @@
 
 // An address with a user name and a password in it, as a site not open to
 // everybody is given: https://ann:pw@staging.acme.com. The page is read with
-// both, as the browser needs them, and what the kit writes and prints is told
-// without them: a kit is handed on, and a line lands in a log. The browser
-// also puts both into every address of the page's own site it resolves, its
-// links', its icons' and its manifest's among them, and into the one a script
-// reads as the page's, which a page can make its title or hand on in another
-// address, percent coded: /icon.png?of=https%3A%2F%2Fann%3Apw%40staging.acme.com.
+// both, which the browser gives the site as it asks for them (see signin.js),
+// and what the kit writes and prints is told without them: a kit is handed
+// on, and a line lands in a log. A page can hold both all the same, as its
+// server gets them: it can write them into the page's title, its links, its
+// icons' addresses and its manifest's, or hand them on in another address,
+// percent coded: /icon.png?of=https%3A%2F%2Fann%3Apw%40staging.acme.com.
 //
 // This file is one file, byte for byte, in easybrandkit, easyfontkit and
 // easyscreenshotkit, so a fault in it is mended once for the three. How each

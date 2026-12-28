@@ -10,6 +10,7 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const { spawn, spawnSync } = require("node:child_process");
+const { signIns } = require("../skills/easyfontkit/scripts/lib/signin");
 const { launch, killBrowsers, connect, openPage, navigate, HANDLERS, CLOSED_UNDER, downloadLine } = require("../skills/easyfontkit/scripts/lib/chrome");
 const { makeFontKit } = require("../skills/easyfontkit/scripts/lib/kit");
 const { setTimeLimit, timeLeft } = require("../skills/easyfontkit/scripts/lib/time");
@@ -841,6 +842,7 @@ test("a page whose server does not answer gets the run's time less a minute, and
     setTimeLimit(limit);
     let given = 0;
     const cdp = {
+      signIns: signIns(),
       on() {},
       send(method, params, timeoutMs) {
         given = timeoutMs;
@@ -864,12 +866,15 @@ const turn = () => new Promise((resolve) => setImmediate(resolve));
 // sent and the time each Page.navigate was given, answers a Page.navigate
 // when the test says so, with an error's text or as for a page that came,
 // and has the browser say what the test tells it to. `outcome` is how
-// navigate ended, and `ended` whether it has.
+// navigate ended, and `ended` whether it has. The params of each call are in
+// `with`.
 function opening(address) {
   const listeners = {};
   const waiting = [];
   const tab = {
+    signIns: signIns(),
     sent: [],
+    with: [],
     given: [],
     ended: false,
     on(method, listener) {
@@ -880,6 +885,7 @@ function opening(address) {
     },
     send(method, params, timeoutMs) {
       tab.sent.push(method);
+      tab.with.push(params);
       if (method !== "Page.navigate") return Promise.resolve({ currentIndex: 0, entries: [{ url: address }] });
       tab.given.push(timeoutMs);
       return new Promise((resolve, reject) => waiting.push({ resolve, reject }));
@@ -953,6 +959,34 @@ test("a page whose connection was closed under it is asked for once more and ope
   first.tell("Page.loadEventFired");
   assert.deepEqual(await first.outcome, { now: address });
   assert.deepEqual(first.sent, ["Page.navigate", "Page.getNavigationHistory"]);
+});
+
+// The browser asks for the user name and the password of a site by itself, so
+// a page asked for once more, whose first try can have ended before or after
+// it was given them, is signed as the first was.
+test("an address with a user name and a password in it is opened without them, the tab is told once, before the page is asked for, to ask for them, and each try of the page gets them", async () => {
+  const tab = opening("https://ann:p%40w@acme.example/a?b=c#d");
+  await turn();
+  assert.deepEqual(tab.sent, ["Fetch.enable", "Page.navigate"]);
+  assert.deepEqual(tab.with, [{ patterns: [{ urlPattern: "*", resourceType: "Document", requestStage: "Request" }, { urlPattern: "https://acme.example/*", requestStage: "Request" }], handleAuthRequests: true }, { url: "https://acme.example/a?b=c#d" }]);
+  const ask = (requestId, origin = "https://acme.example", resourceType = "Document") => {
+    tab.tell("Fetch.requestPaused", { requestId, resourceType });
+    tab.tell("Fetch.authRequired", { requestId, resourceType, authChallenge: { source: "Server", origin, scheme: "basic", realm: "Acme" } });
+    assert.deepEqual(tab.sent.splice(0).slice(-2), ["Fetch.continueRequest", "Fetch.continueWithAuth"]);
+    const [on, answer] = tab.with.splice(0).slice(-2);
+    assert.deepEqual([on, answer.requestId], [{ requestId }, requestId]);
+    return answer.authChallengeResponse;
+  };
+  assert.deepEqual(ask("first"), { response: "ProvideCredentials", username: "ann", password: "p@w" });
+  await tab.answer("net::ERR_CONNECTION_CLOSED");
+  assert.deepEqual(tab.sent, ["Page.navigate"]);
+  assert.deepEqual(tab.with, [{ url: "https://acme.example/a?b=c#d" }]);
+  assert.deepEqual(ask("frame", "https://other.example"), { response: "Default" });
+  assert.deepEqual(ask("sheet", "https://acme.example", "Stylesheet"), { response: "ProvideCredentials", username: "ann", password: "p@w" });
+  assert.deepEqual(ask("second"), { response: "ProvideCredentials", username: "ann", password: "p@w" });
+  await tab.answer("net::ERR_CONNECTION_REFUSED");
+  const { error } = await tab.outcome;
+  assert.equal(error.message, "Could not open https://acme.example/a?b=c#d: net::ERR_CONNECTION_REFUSED");
 });
 
 // The first try leaves Chrome's error page in the tab, and that page's own
@@ -1377,18 +1411,23 @@ test("a browser that stops answering once it has started, or quits, ends the run
   // The calls that start the browser and open its tab, and those after
   // them.
   const opening = ["browser Browser.setDownloadBehavior", "browser Target.createTarget", "browser Target.attachToTarget", "tab Page.enable", "tab Inspector.enable", "tab Page.addScriptToEvaluateOnNewDocument", "tab Target.setAutoAttach", "tab Emulation.setDeviceMetricsOverride", "browser Browser.getVersion"];
-  for (const [what, options, timeLimit, calls, message] of [
+  const read = ["tab Network.enable", "tab DOM.enable", "tab CSS.enable", "tab Page.getFrameTree"];
+  const quits = { calls: { "Page.getFrameTree": { frameTree: { frame: { id: "1" } } }, "Page.navigate": "close" } };
+  for (const [what, options, timeLimit, calls, message, address = "https://acme.example/"] of [
     // A call that gets no answer until the run's time is out, and the
     // browser itself, asked then.
     ["a call", { calls: { "Network.enable": "hold" } }, 4_000, [...opening, "tab Network.enable", "browser Browser.getVersion"], "chrome did not answer before the run's time ran out, so no kit was made. The machine may be busy; try again, or give it more time with --timeout."],
     // A browser that drops its pipe before the page is asked for or as it
     // is, or as it is asked for a tab, as one that has quit.
     ["the pipe", { calls: { "Network.enable": "close" } }, 60_000, [...opening, "tab Network.enable"], stopped],
-    ["the first navigation", { calls: { "Page.getFrameTree": { frameTree: { frame: { id: "1" } } }, "Page.navigate": "close" } }, 60_000, [...opening, "tab Network.enable", "tab DOM.enable", "tab CSS.enable", "tab Page.getFrameTree", "tab Page.navigate"], stopped],
+    ["the first navigation", quits, 60_000, [...opening, ...read, "tab Page.navigate"], stopped],
+    // The tab is told to ask for a user name and a password only where the
+    // address has them.
+    ["the first navigation with a sign-in", quits, 60_000, [...opening, ...read, "tab Fetch.enable", "tab Page.navigate"], stopped, "https://ann:pw@acme.example/"],
     ["the tab", { calls: { "Target.createTarget": "close" } }, 60_000, opening.slice(0, 2), stopped],
   ]) {
     const endpoint = await serve(options);
-    await assert.rejects(makeFontKit("https://acme.example/", { dir, timeLimit }), { message }, what);
+    await assert.rejects(makeFontKit(address, { dir, timeLimit }), { message }, what);
     assert.deepEqual(asked(endpoint), calls, `${what}: the calls`);
     assert.ok(await waitFor(pid()), `${what}: the browser is ended`);
     assert.deepEqual(fs.readdirSync(temp), [], `${what}: no profile is left`);
