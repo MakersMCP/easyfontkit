@@ -292,10 +292,16 @@ function ledAway(file, stat) {
     } catch {
       // Nothing is there, or nothing this user may look at.
     }
-    if (!judged || judged.dev !== stat.dev || judged.ino !== stat.ino) link = { why: 'a ".." in its path comes after a link, so it is another file than the path reads as', give: "real" };
+    if (!judged || !oneFile(judged, stat)) link = { why: 'a ".." in its path comes after a link, so it is another file than the path reads as', give: "real" };
   }
   return link && `is not read, as the flag removes the file it takes: ${link.why}, and ${cut(file)} was left as it was: give ${FILE[link.give]}, or keep it with --params`;
 }
+
+// Whether two looks at a file, both of bigints, are at one and the same: by its
+// number and its disk. A look by the name gives no disk (0) where Node 22.12 to
+// 22.16, 24.0 and 24.1 run on Windows 11, and one at the open file does: there
+// the number tells alone.
+const oneFile = (a, b) => a.ino === b.ino && (a.dev === b.dev || !a.dev || !b.dev);
 
 // A file of parameters, read as a regular file of the user who runs the
 // kit, without following a link and without waiting (kit lessons 3.2): a
@@ -344,7 +350,7 @@ function readFile(flag, file, limits = LIMITS, keep = false) {
     // The file opened is the one looked at, or another put in its place,
     // and it keeps the rules itself.
     const stat = fs.fstatSync(fd, { bigint: true });
-    if (stat.dev !== before.dev || stat.ino !== before.ino) throw new ArgumentError(`${named} changed while it was opened, so it is not read`);
+    if (!oneFile(stat, before)) throw new ArgumentError(`${named} changed while it was opened, so it is not read`);
     rules(stat);
     // Read to its end, one byte past the bound at most: a file that grew
     // past it since it was looked at is refused as one that was past it.
@@ -442,7 +448,7 @@ function removeFile(flag, file, fd, read, signals = { hold() {} }) {
   const linked = "has another name too, a hard link or the short DOS name Windows gives a long name on NTFS, which would keep the parameters once this name went, so the run is refused";
   const anew = ": write the parameters to a new file, or keep this one with --params";
   const rewritten = "was changed while it was read, so the run is refused";
-  const mine = (st) => st.dev === read.dev && st.ino === read.ino;
+  const mine = (st) => oneFile(st, read);
   const asRead = (st) => st.size === read.size && st.mtimeNs === read.mtimeNs;
   // 1.
   const held = fs.fstatSync(fd, { bigint: true });
@@ -739,4 +745,4 @@ function endInTime(streams = [process.stdout, process.stderr], wait = 10000) {
   timer.unref();
 }
 
-module.exports = { spellingAt, paramsForm, takeParams, removedWords, writeAll, endInTime, readInput, readFile, removeFile, parsed, outOfBounds, why, cut, cutJson, LIMITS, DEEPEST, MEMBERS, VALUES };
+module.exports = { spellingAt, paramsForm, takeParams, removedWords, writeAll, endInTime, readInput, readFile, removeFile, oneFile, parsed, outOfBounds, why, cut, cutJson, LIMITS, DEEPEST, MEMBERS, VALUES };

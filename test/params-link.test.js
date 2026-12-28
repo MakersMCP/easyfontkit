@@ -152,3 +152,31 @@ test("a link that comes on the way once the file was looked at gives no other fi
   }
   assert.ok(fs.existsSync(path.join(elsewhere, "p.json")) && fs.existsSync(path.join(project, "away", "p.json")));
 });
+
+// So Node 22.12 to 22.16, 24.0 and 24.1 look at a file on Windows 11: each kit
+// refused every file of parameters there as changed while it was opened.
+test("a file is taken, and removed, where a look by its name gives no disk, and one with another number is still told apart", async () => {
+  const { lstatSync } = fs;
+  const looking = async (flag, value, look) => {
+    fs.lstatSync = (at, ...rest) => {
+      const st = lstatSync(at, ...rest);
+      if (st && typeof st.dev === "bigint") look(st);
+      return st;
+    };
+    try {
+      return await taking(dir, flag, value);
+    } finally {
+      fs.lstatSync = lstatSync;
+    }
+  };
+  const file = path.join(dir, "no-disk.json");
+  for (const flag of ["--params", "--params-once"]) {
+    fs.writeFileSync(file, "{}");
+    const other = await looking(flag, file, (st) => Object.assign(st, { dev: 0n, ino: st.ino + 1n }));
+    assert.equal(other.taken, false);
+    assert.match(other.words, /changed while it was opened, so it is not read/);
+    assert.ok(fs.existsSync(file));
+    assert.deepEqual(await looking(flag, file, (st) => Object.assign(st, { dev: 0n })), { taken: true, words: null }, flag);
+    assert.equal(fs.existsSync(file), flag === "--params");
+  }
+});
