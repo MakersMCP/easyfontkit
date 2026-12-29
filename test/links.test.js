@@ -574,7 +574,10 @@ test("the names after a link are held against the system too", posix, () => {
   const stat = fs.statSync;
   // The same with a link to another process's own folder.
   const view = (name) => ({ statSync: (go, at) => (at === path.join(root, "alias", name) ? stat(elsewhere, { bigint: true }) : go()) });
-  const lost = `${path.join("..", "alias")}, on its way, ${LOST}`;
+  // Only on Linux: elsewhere one real path is one folder, whatever numbers a
+  // look gives.
+  const onLinux = (said) => (process.platform === "linux" ? said : null);
+  const lost = onLinux(`${path.join("..", "alias")}, on its way, ${LOST}`);
   withFs(view("real"), () => {
     for (const at of ["../alias/real", "../alias/real/fit"]) assert.equal(judged(project, at), lost, at);
   });
@@ -582,7 +585,7 @@ test("the names after a link are held against the system too", posix, () => {
   assert.equal(judged(project, "../alias/real/deeper/new/fit"), null);
   // One of them a link itself, and the last link named.
   fs.symlinkSync("real", path.join(project, "inside"));
-  const inside = `${path.join("..", "alias", "inside")}, on its way, ${LOST}`;
+  const inside = onLinux(`${path.join("..", "alias", "inside")}, on its way, ${LOST}`);
   withFs(view("inside"), () => assert.equal(judged(project, "../alias/inside/fit"), inside));
   withFs(view(path.join("inside", "deeper")), () => assert.equal(judged(project, "../alias/inside/deeper/fit"), inside));
 });
@@ -781,7 +784,10 @@ test("a name from a start folder whose path the system does not give, as one lon
 test("the walk looks once at each name on the way, those in the texts of links among them", posix, () => {
   const { project } = place();
   fs.mkdirSync(path.join(project, "real"));
-  const back = "real/../".repeat(100);
+  // macOS counts the texts of links inside links against the 1,024 bytes of
+  // one path, and the eighth of these holds the other seven's.
+  const times = process.platform === "darwin" ? 12 : 100;
+  const back = "real/../".repeat(times);
   for (let n = 1; n <= 8; n++) fs.symlinkSync(n === 1 ? `${back}real` : `back-${n - 1}/../${back}real`, path.join(project, `back-${n}`));
   assert.ok(goesTo(project, "back-8", path.join(project, "real")));
   const lstat = fs.lstatSync;
@@ -795,8 +801,9 @@ test("the walk looks once at each name on the way, those in the texts of links a
   } finally {
     fs.lstatSync = lstat;
   }
-  // 8 links, 101 names in the text of each, and the names of the folder.
-  assert.ok(looks < 8 * 102 + project.split(path.sep).length + 10, `${looks} looks`);
+  // 8 links, one name more in the text of each than it goes back, and the
+  // names of the folder.
+  assert.ok(looks < 8 * (times + 2) + project.split(path.sep).length + 10, `${looks} looks`);
 });
 
 test("the reason and what helps can be had apart, for a kit that says them of something else than --out", posix, () => {
@@ -928,7 +935,9 @@ test("the nearest folder on the way, gone before the run has made anything there
     // The folder the run writes in itself is the one it looked at, or none.
     fs.rmSync("launch", { recursive: true });
     assert.equal(own.wrong({ made: false }), "it was moved or removed while the run worked");
-    // What is kept is told of with `made` false too.
+    // What is kept is told of with `made` false too. Windows renames no folder
+    // a process runs in.
+    if (process.platform === "win32") return;
     fs.renameSync(project, path.join(root, "away"));
     assert.notEqual(way.wrong({ made: false }), null);
     fs.mkdirSync(project);

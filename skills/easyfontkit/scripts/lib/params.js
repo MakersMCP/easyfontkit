@@ -412,18 +412,19 @@ function closeQuietly(fd) {
 //    size and the time of its contents read (its change time moves with
 //    the rename). Whatever took the name in any instant before the rename
 //    is what was moved aside, and nothing is removed but the file read.
-// 4. Anything else is put back with link(), never rename(): link() fails
-//    where the name is taken again, so a file someone put there meanwhile
-//    is never replaced; then the private name is removed. Where link()
-//    fails (the name taken again, a folder, which takes no link, or a disk
-//    without hard links, as FAT and exFAT), what was moved aside stays at
-//    the private name, and the refusal says so; where the private name
-//    holds nothing any more, the refusal says the file was taken away.
+// 4. Anything else is put back with link() (a symbolic link on a Mac with
+//    symlink()), never rename(): both fail where the name is taken again, so
+//    a file someone put there meanwhile is never replaced; then the private
+//    name is removed. Where that fails (the name taken again, a folder,
+//    which takes no link, or a disk without hard links, as FAT and exFAT),
+//    what was moved aside stays at the private name, and the refusal says
+//    so; where the private name holds nothing any more, the refusal says the
+//    file was taken away.
 //
 // SIGINT, SIGTERM and SIGHUP are held from just before the move to just
 // after the removal or the link back (`signals`), and acted on then as the
 // kit's own stop, as a kill in that instant would leave the parameters
-// under the private name (README and SKILL.md say what such a file is).
+// under the private name (README and the skill say what such a file is).
 // What changes at the private name between that look and the removal is
 // out of reach of any look; its name is unguessable, so only a program
 // that watches the folder can find it. Nothing is read after the removal:
@@ -504,7 +505,11 @@ function removeFile(flag, file, fd, read, signals = { hold() {} }) {
   // 4.
   function putBack(said, after = "") {
     try {
-      fs.linkSync(aside, file);
+      // On a Mac link() goes through a symbolic link and gives what it leads
+      // to the name: there the link is made again with its text, which fails
+      // where the name is taken, as link() does.
+      if (process.platform === "darwin" && got.isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(aside, { encoding: "buffer" }), file);
+      else fs.linkSync(aside, file);
     } catch (err) {
       // Nothing at the private name: nothing is said of a file.
       if (err.code === "ENOENT") throw refuse(gone);
