@@ -156,6 +156,28 @@ test("build refuses an --out that holds a name past the 255 characters of UTF-16
   assert.deepEqual(judged(() => readObject({ url: "acme.com", out: `${"o".repeat(256)}/${"p".repeat(3900)}` })), { refused: `--out takes a folder's path of up to 3787 bytes, as easyfontkit makes paths of up to 308 bytes more inside it and the system takes none longer than 4095; pick a folder with a shorter path, as this one has 4157 bytes: ${"o".repeat(100)}...`, exitCode: 2 });
 });
 
+// Windows says of such a folder that it is not there, and refuses it as it is
+// made: the run had read the page and its fonts by then, and ended in Node's
+// own words, "ENOENT: no such file or directory, mkdir ...".
+test("build refuses, on Windows, an --out that holds a character Windows takes in no name, in its last name or one on the way, in the kit's words and with exit code 1, but not what the path of a drive or a share starts with, nor a name such as CON or one that ends in a dot; Linux and macOS take each", (t) => {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  t.after(() => Object.defineProperty(process, "platform", platform));
+  const taken = ["fonts", "C:\\Users\\ada\\fonts", "C:/fonts", "C:fonts", "\\\\?\\C:\\fonts", "\\\\files\\work\\fonts", "//files/work/fonts", "..\\fonts", "CON", "aux.txt", "fonts.", "my fonts ", "fon\u007fts"];
+  const odd = [["<", "a <"], [">", "a >"], [":", "a :"], ['"', 'a "'], ["|", "a |"], ["?", "a ?"], ["*", "a *"], ["\u0001", "a control character"], ["\n", "a control character"], ["\u001f", "a control character"]];
+  for (const system of ["win32", "linux", "darwin"]) {
+    Object.defineProperty(process, "platform", { ...platform, value: system });
+    for (const read of [(out) => readObject({ url: "acme.com", out }), (out) => readArgv(["acme.com", "--out", out])]) {
+      for (const out of taken) assert.equal(build(read(out)).out, out, `${system}: ${out}`);
+      for (const [sign, words] of odd) {
+        for (const out of [`fon${sign}ts`, `fonts/${sign}`, `C:\\fon${sign}ts\\acme`, `\\\\files\\work\\fon${sign}ts`]) {
+          if (system === "win32") assert.deepEqual(judged(() => read(out)), { refused: `--out holds a name with ${words} in it, which Windows takes in no name. Pick another folder with --out.`, exitCode: 1 }, out);
+          else assert.equal(build(read(out)).out, out, `${system}: ${out}`);
+        }
+      }
+    }
+  }
+});
+
 // A folder's path of exactly `size` bytes, in names of `unit` repeated, of
 // at most 255 bytes each, the last of ASCII letters to make up the count.
 function pathOf(size, unit, head = "/srv") {

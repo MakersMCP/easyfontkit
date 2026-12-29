@@ -179,6 +179,15 @@ function readObject(object) {
   return r;
 }
 
+// The first character in the names of --out, as it is given, that Windows
+// takes in no name, or undefined, as on every other system. What the path of
+// a drive or a share starts with there, as C:\ and \\?\C:\, is no name.
+function oddIn(out) {
+  if (process.platform !== "win32") return undefined;
+  const names = out.slice(path.win32.parse(out).root.length);
+  return (/[<>:"|?*\u0000-\u001f]/.exec(names) || [])[0];
+}
+
 function build(r) {
   const raw = Object.assign(Object.create(null), Object.fromEntries(r.raw));
   // --out= with nothing after it is no folder, as --out with no word after
@@ -223,6 +232,8 @@ function build(r) {
     // disk took, is not looked at.
     const name = raw.out.split(path.sep === "\\" ? /[\\/]/ : "/").find((each) => each.length > NAME_MOST);
     if (name !== undefined) throw Object.assign(new Error(`--out holds a name of ${name.length} characters, ${cut(name)}, longer than the ${NAME_MOST} a disk takes in one name. Pick another folder with --out.`), { exitCode: 1 });
+    const odd = oddIn(raw.out);
+    if (odd !== undefined) throw Object.assign(new Error(`--out holds a name with ${odd < " " ? "a control character" : `a ${odd}`} in it, which Windows takes in no name. Pick another folder with --out.`), { exitCode: 1 });
   }
   return { ...options, out: raw.out, url: r.inputs[0] };
 }

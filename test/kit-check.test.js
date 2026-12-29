@@ -10,7 +10,6 @@ const assert = require("node:assert/strict");
 const dgram = require("node:dgram");
 const fs = require("node:fs");
 const net = require("node:net");
-const os = require("node:os");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { once } = require("node:events");
@@ -18,7 +17,7 @@ const test = require("node:test");
 const { makeFontKit } = require("../skills/easyfontkit/scripts/lib/kit");
 const { launch, CLOSED_UNDER } = require("../skills/easyfontkit/scripts/lib/chrome");
 const { snapshot, earlierKitIn, sleep } = require("./kit-helpers");
-const { noBrowser, noShell, setEnv, eachTest, folder, serve, wholeKit, sh, useRelay, madeOf } = require("./proxy-helpers");
+const { noBrowser, noShell, setEnv, eachTest, folder, serve, wholeKit, sh, useRelay, madeOf, numberOf } = require("./proxy-helpers");
 
 test.beforeEach(eachTest);
 
@@ -160,15 +159,16 @@ test("the kit's check that the browser sends its requests through the kit's prox
     }
     return { ended, asks: fs.existsSync(asked) ? fs.readFileSync(asked, "utf8").trim().split("\n").map((url) => Number(url.slice(-1))) : [] };
   };
-  // Each of the four errors of such a connection at the first ask of an
-  // address: that address is asked once more, the proxy sees it, and the
-  // browser is used.
+  // Each of the five errors of such a connection at the first ask of one of
+  // the four addresses: that address is asked once more, the proxy sees it,
+  // and the browser is used.
   const errors = [...CLOSED_UNDER];
-  assert.equal(errors.length, 4);
+  assert.equal(errors.length, 5);
   for (const [i, errorText] of errors.entries()) {
-    assert.deepEqual(await check([...Array(i).fill(""), errorText, ""]), { ended: "used", asks: [1, 2, 3, 4].flatMap((n) => (n === i + 1 ? [n, n] : [n])) }, `${errorText} at address ${i + 1}`);
+    const at = (i % 4) + 1;
+    assert.deepEqual(await check([...Array(at - 1).fill(""), errorText, ""]), { ended: "used", asks: [1, 2, 3, 4].flatMap((n) => (n === at ? [n, n] : [n])) }, `${errorText} at address ${at}`);
   }
-  // A second failure with one of the four ends the run, as the proxy saw
+  // A second failure with one of the five ends the run, as the proxy saw
   // nothing, in words that say the browser closed that connection itself.
   const twice = (errorText) => `easyfontkit could not check that the browser sends its requests through easyfontkit's proxy: the browser closed the connection of the check's request twice before the proxy saw it (${errorText}), as Chrome does when it builds its certificate verifier anew or when an address of this machine changes, so no kit was made. Try again.`;
   assert.deepEqual(await check([errors[0], errors[1]]), { ended: twice(errors[1]), asks: [1, 1] });
@@ -225,7 +225,7 @@ test("a run where the kit cannot listen for UDP on 127.0.0.1, which it checks th
     ["EMFILE", `${start}: this process has as many files open as it may (too many open files). Raise that limit, as ulimit -n does, and run it again.`],
     ["EPERM", `${start}: operation not permitted. Try again.`],
   ]) {
-    failing = Object.assign(new Error(`bind ${code} 127.0.0.1`), { code, errno: -os.constants.errno[code], syscall: "bind" });
+    failing = Object.assign(new Error(`bind ${code} 127.0.0.1`), { code, errno: -numberOf(code), syscall: "bind" });
     await assert.rejects(makeFontKit(site.origin, madeOf(folder(t))), { message: said });
   }
   assert.equal(site.connections, 0, "the site was not opened");

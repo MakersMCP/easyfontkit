@@ -1113,14 +1113,14 @@ test("a style sheet at an address the run does not take is in that list once, wi
 // A browser test can make only net::ERR_CONNECTION_CLOSED, as Chrome 155
 // told a sheet whose server ended its connection; net::ERR_NETWORK_CHANGED
 // came when an address of the machine changed in two steps. So the choice
-// is held here for each of the four.
-test("a style sheet lost with any of the four errors a connection closed under it gives makes no kit, the least such address by text, and one lost with another error or still on its way does not, nor does any on a bot check, whatever order they are given in", () => {
+// is held here for each of the five.
+test("a style sheet lost with any of the five errors a connection closed under it gives makes no kit, the least such address by text, and one lost with another error or still on its way does not, nor does any on a bot check, whatever order they are given in", () => {
   const { closedSheet } = require("../skills/easyfontkit/scripts/lib/scan");
   const { CLOSED_UNDER } = require("../skills/easyfontkit/scripts/lib/chrome");
   const at = (name) => `https://acme.example/${name}`;
-  const four = ["net::ERR_CONNECTION_CLOSED", "net::ERR_SOCKET_NOT_CONNECTED", "net::ERR_CERT_VERIFIER_CHANGED", "net::ERR_NETWORK_CHANGED"];
-  assert.deepEqual([...CLOSED_UNDER].sort(), [...four].sort());
-  for (const error of four) {
+  const five = ["net::ERR_CONNECTION_CLOSED", "net::ERR_SOCKET_NOT_CONNECTED", "net::ERR_CERT_VERIFIER_CHANGED", "net::ERR_NETWORK_CHANGED", "net::ERR_CONNECTION_ABORTED"];
+  assert.deepEqual([...CLOSED_UNDER].sort(), [...five].sort());
+  for (const error of five) {
     const lost = [
       { sheet: at("a.css"), error: "net::ERR_EMPTY_RESPONSE" },
       { sheet: at("d.css"), error },
@@ -1136,7 +1136,7 @@ test("a style sheet lost with any of the four errors a connection closed under i
   assert.equal(closedSheet([], ""), null);
 });
 
-test("the scripts of the tab's own page, and the data its scripts asked for, that the browser lost with one of the four errors a connection closed under it gives are kept by address as text whatever order the browser told of them in, and not one lost otherwise, called off, of another frame or of a document the tab moved on from, nor one the same document loaded again after it was lost", () => {
+test("the scripts of the tab's own page, and the data its scripts asked for, that the browser lost with one of the five errors a connection closed under it gives are kept by address as text whatever order the browser told of them in, and not one lost otherwise, called off, of another frame or of a document the tab moved on from, nor one the same document loaded again after it was lost", () => {
   const { record, lostScripts } = require("../skills/easyfontkit/scripts/lib/scan");
   const at = (name) => `https://acme.example/${name}`;
   const requests = [
@@ -1144,6 +1144,7 @@ test("the scripts of the tab's own page, and the data its scripts asked for, tha
     { id: "moved", type: "Script", url: at("old.js"), to: at("moved.js"), error: "net::ERR_SOCKET_NOT_CONNECTED" },
     { id: "fetched", type: "Fetch", url: at("data.json"), error: "net::ERR_NETWORK_CHANGED" },
     { id: "asked", type: "XHR", url: at("asked.json"), error: "net::ERR_CERT_VERIFIER_CHANGED" },
+    { id: "cut", type: "Script", url: at("cut.js"), error: "net::ERR_CONNECTION_ABORTED" },
     { id: "empty", type: "Script", url: at("empty.js"), error: "net::ERR_EMPTY_RESPONSE" },
     { id: "kept-out", type: "Script", url: "https://cdn.example/kept-out.js", error: "net::ERR_BLOCKED_BY_CLIENT" },
     { id: "called-off", type: "Fetch", url: at("called-off.json"), error: "net::ERR_CONNECTION_CLOSED", canceled: true },
@@ -1177,6 +1178,7 @@ test("the scripts of the tab's own page, and the data its scripts asked for, tha
       [
         { url: at("asked.json"), kind: "data", error: "net::ERR_CERT_VERIFIER_CHANGED" },
         { url: at("built.js"), kind: "script", error: "net::ERR_CONNECTION_CLOSED" },
+        { url: at("cut.js"), kind: "script", error: "net::ERR_CONNECTION_ABORTED" },
         { url: at("data.json"), kind: "data", error: "net::ERR_NETWORK_CHANGED" },
         { url: at("moved.js"), kind: "script", error: "net::ERR_SOCKET_NOT_CONNECTED" },
       ],

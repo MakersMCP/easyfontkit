@@ -301,6 +301,8 @@ const CORPUS = [
   { object: { url: "acme.com", out: `fonts/${"\u{1f600}".repeat(128)}` } },
   { argv: ["acme.com", "--out", "o".repeat(256)] },
   { argv: ["acme.com", "--out", `${"\u00e9".repeat(127)}a`] },
+  // One with a character Windows takes in no name.
+  { object: { url: "acme.com", out: "fonts/a:b" } },
   // An --out at the most easyfontkit takes, 3787 bytes, and past it.
   { object: { url: "acme.com", out: `${"o".repeat(255)}/`.repeat(14) + "p".repeat(203) } },
   { argv: ["acme.com", "--out", `${"o".repeat(255)}/`.repeat(14) + "p".repeat(204)] },

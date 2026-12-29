@@ -977,8 +977,10 @@ test("no control character or character that turns text around reaches the termi
     "/check": { body: `<!doctype html><html><head><meta charset="utf-8"><title>Just a moment... ${evil}</title></head><body><h1>Checking your browser</h1></body></html>` },
   });
   t.after(() => server.close());
-  // A folder whose own name holds them too.
-  const folder = (name) => path.join(parent, `${name}\x1b]0;zqDIR\x07\x9b\x85\u{202e}`);
+  // A folder whose own name holds them too, but those below a space on
+  // Windows, which takes them in no name.
+  const ending = "\x1b]0;zqDIR\x07\x9b\x85\u{202e}";
+  const folder = (name) => path.join(parent, name + (process.platform === "win32" ? ending.replace(/[\x00-\x1f]/g, "") : ending));
   const kit = folder("kit");
   const text = await run([`${origin}/`, "--out", kit]);
   assert.equal(text.status, 0, text.stderr);

@@ -21,7 +21,7 @@ const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
 const test = require("node:test");
 const { Worker } = require("node:worker_threads");
-const { makeFontKit, normalizeUrl, prepareDir, earlierKit, saveKit, makeFolderIn, writeFileIn } = require("../skills/easyfontkit/scripts/lib/kit");
+const { makeFontKit, normalizeUrl, prepareDir, earlierKit, saveKit, plainPath, makeFolderIn, writeFileIn } = require("../skills/easyfontkit/scripts/lib/kit");
 const { findChrome, launch, openPage, navigate } = require("../skills/easyfontkit/scripts/lib/chrome");
 const { setTimeLimit } = require("../skills/easyfontkit/scripts/lib/time");
 const { fixture, interAs, shText } = require("./helpers");
@@ -570,20 +570,32 @@ test("a kit goes to no folder through a link that leads out of the folder the ru
   }
 });
 
-test("a first run that fails removes only the folders it made, even with a .. in the path", async () => {
-  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-made-"));
-  try {
-    // A folder that was already there, named on the far side of the ..
-    fs.mkdirSync(path.join(parent, "keep"));
-    // --out as the user might give it, with a .. that resolves back through
-    // a folder this run makes.
-    const out = `${path.join(parent, "gone")}${path.sep}..${path.sep}keep${path.sep}kit`;
-    await assert.rejects(saveKit(out, () => assert.fail("no kit")), /no kit/);
-    assert.equal(fs.existsSync(path.join(parent, "keep")), true, "a folder that was already there is left");
-    assert.deepEqual(fs.readdirSync(path.join(parent, "keep")), [], "and left empty, as it was");
-    assert.equal(fs.existsSync(path.join(parent, "gone")), false, "the folder the run made is removed");
-  } finally {
-    fs.rmSync(parent, { recursive: true, force: true });
+// Node.js gives the first folder mkdir made with \\?\ in front on Windows.
+test("a first run that fails removes only the folders it made, even with a .. in the path, also where mkdir gives the first of them with \\\\?\\ in front", async (t) => {
+  const { mkdirSync } = fs;
+  assert.deepEqual(
+    ["\\\\?\\C:\\a\\b", "\\\\?\\UNC\\files\\work\\a", "\\\\files\\work\\a", "C:\\a", "/a/b"].map(plainPath),
+    ["C:\\a\\b", "\\\\files\\work\\a", "\\\\files\\work\\a", "C:\\a", "/a/b"],
+  );
+  for (const given of [(first) => first, (first) => first?.replace(/^(?!\\\\\?\\)/, "\\\\?\\")]) {
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-made-"));
+    try {
+      // A folder that was already there, named on the far side of the .., and a
+      // file of the user's beside it.
+      fs.mkdirSync(path.join(parent, "keep"));
+      fs.writeFileSync(path.join(parent, "notes.txt"), "mine");
+      // --out as the user might give it, with a .. that resolves back through
+      // a folder this run makes.
+      const out = `${path.join(parent, "gone")}${path.sep}..${path.sep}keep${path.sep}kit`;
+      const { mock } = t.mock.method(fs, "mkdirSync", (...asked) => given(mkdirSync(...asked)));
+      await assert.rejects(saveKit(out, () => assert.fail("no kit")), /no kit/);
+      mock.restore();
+      assert.equal(fs.existsSync(path.join(parent, "keep")), true, "a folder that was already there is left");
+      assert.deepEqual(fs.readdirSync(path.join(parent, "keep")), [], "and left empty, as it was");
+      assert.equal(fs.existsSync(path.join(parent, "gone")), false, "the folder the run made is removed");
+    } finally {
+      fs.rmSync(parent, { recursive: true, force: true });
+    }
   }
 });
 
@@ -662,15 +674,17 @@ test("the new kit goes in only whole: a step that fails puts the earlier kit bac
 });
 
 // Two runs saving into one folder, each in a thread of its own that goes by
-// another pid, as two processes would. Once both have written their kit, or
-// one of them waits for the other's lock, their lstat and rename calls take
-// turns as schedule says: 0 for the first run, 1 for the second. A run that
-// waits for the lock, or is done, lets the other go on.
+// another pid, as two processes would. The second goes by that of a process
+// that runs (pid), as a lock whose process has ended is taken over. Once both
+// have written their kit, or one of them waits for the other's lock, their
+// lstat and rename calls take turns as schedule says: 0 for the first run, 1
+// for the second. A run that waits for the lock, or is done, lets the other
+// go on.
 const SAVER = `
 const { workerData, parentPort } = require("node:worker_threads");
 const fs = require("node:fs");
 const path = require("node:path");
-const { kitjs, dir, tag, id, shared, schedule, names } = workerData;
+const { kitjs, dir, tag, id, pid, shared, schedule, names } = workerData;
 // shared: [0] calls made, [1 + id] run id is done, [3] runs that wrote
 // their kit, [4 + id] run id waits for the lock.
 const other = 1 - id;
@@ -688,7 +702,7 @@ const turn = (call) => {
     Atomics.notify(shared, 0);
   }
 };
-if (id === 1) Object.defineProperty(process, "pid", { value: 1 });
+if (id === 1) Object.defineProperty(process, "pid", { value: pid });
 const { lstatSync, renameSync, openSync } = fs;
 fs.openSync = (file, ...rest) => {
   // Opened to take it, not to read whose it is.
@@ -740,9 +754,10 @@ test("two runs that save into one folder at the same moment take turns: both end
     let x = seed * 2654435761;
     schedules.push(Array.from({ length: 300 }, () => ((x = (x * 1103515245 + 12345) & 0x7fffffff) >> 16) & 1));
   }
+  const going = spawn(process.execPath, ["-e", "setTimeout(() => {}, 600_000)"], { stdio: "ignore" });
   const save = (dir, tag, id, shared, schedule) =>
     new Promise((resolve) => {
-      const worker = new Worker(SAVER, { eval: true, workerData: { kitjs: require.resolve("../skills/easyfontkit/scripts/lib/kit"), dir, tag, id, shared, schedule, names } });
+      const worker = new Worker(SAVER, { eval: true, workerData: { kitjs: require.resolve("../skills/easyfontkit/scripts/lib/kit"), dir, tag, id, pid: going.pid, shared, schedule, names } });
       worker.on("message", resolve);
       worker.on("error", (err) => resolve(`crashed: ${err.message}`));
     });
@@ -764,6 +779,7 @@ test("two runs that save into one folder at the same moment take turns: both end
       assert.equal(fs.readFileSync(path.join(dir, "files", "notes.txt"), "utf8"), "mine");
     }
   } finally {
+    going.kill();
     fs.rmSync(parent, { recursive: true, force: true });
   }
 });
@@ -1401,6 +1417,8 @@ test("an --out with a name longer than any disk takes is refused before any work
     assert.deepEqual(fs.readdirSync(parent), []);
     // Names a disk takes, from a folder whose own path, with them, is longer
     // than the system takes in a path: the run is refused before any work.
+    // No other system takes a path as long as that folder's.
+    if (process.platform !== "linux") return;
     let deep = path.join(parent, "deep");
     while (Buffer.byteLength(deep) + 201 < 3990) deep = path.join(deep, "y".repeat(200));
     deep = path.join(deep, "y".repeat(3990 - Buffer.byteLength(deep) - 1));
@@ -1427,7 +1445,7 @@ function sized(root, size, last = false) {
   return at;
 }
 
-test("at the bounds easyfontkit takes, a kit is saved whole: into an --out of 3787 bytes, over an earlier kit whose font file has a name of 255 bytes, which goes aside into the part folder as the new one comes in, with a font file of a long name of the kit's own, and with a TMPDIR of 4042 bytes, or of 4025 where others may give what is there another name, where the browser's profile is made and goes; nothing is left beside the kit or in the temp folder", { skip: noBrowser, timeout: 240_000 }, async () => {
+test("at the bounds easyfontkit takes, a kit is saved whole: into an --out of 3787 bytes, over an earlier kit whose font file has a name of 255 bytes, which goes aside into the part folder as the new one comes in, with a font file of a long name of the kit's own, and with a TMPDIR of 4042 bytes, or of 4025 where others may give what is there another name, where the browser's profile is made and goes; nothing is left beside the kit or in the temp folder", { skip: noBrowser || (process.platform !== "linux" && "no other system takes paths this long"), timeout: 240_000 }, async () => {
   // A font whose own family and style names are long, so its file in the kit
   // gets a long name of the kit's own making.
   const long = interAs({ names: { 1: "Extraordinarily Wide Display Grotesque Family Name Written Out At A Great Length", 2: "Condensed Hairline Backslanted Compressed Outline Shadow", 4: "Extraordinarily Wide Display", 6: "ExtraordinarilyWide-Display" } });
@@ -1599,7 +1617,9 @@ test("prepareDir clears the earlier kit of the folder it looked at and of no oth
     Object.assign(fs, { accessSync, mkdirSync, rmSync });
     fs.rmSync(parent, { recursive: true, force: true });
   });
-  for (const [from, to] of [[dir, other], [path.join(dir, "files"), path.join(other, "files")]]) {
+  // The files folder's name on Linux alone: elsewhere what is in it is removed
+  // by that name (lib/kit.js hold()).
+  for (const [from, to] of [[dir, other], ...(process.platform === "linux" ? [[path.join(dir, "files"), path.join(other, "files")]] : [])]) {
     for (const folder of [dir, other]) earlierKitIn(folder);
     const was = [dir, other].map((folder) => snapshot(folder, { folderTimes: false }));
     const swap = () => {
@@ -2761,16 +2781,22 @@ test("a run whose folder it was started in is removed while the page is read, wi
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-gonelater-"));
   try {
     const stub = path.join(parent, "stub.js");
-    fs.writeFileSync(stub, readOf('require("fs").rmdirSync(process.env.STARTED_IN);'));
-    for (const [args, tmp, end] of [
+    fs.writeFileSync(stub, readOf(`const fs = require("fs");
+  fs.rmdirSync(process.env.STARTED_IN);
+  const { statSync } = fs;
+  if (process.env.LINKS) Object.defineProperty(process, "platform", { value: "darwin" });
+  if (process.env.LINKS) fs.statSync = (at, ...rest) => Object.assign(statSync(at, ...rest), at === "." ? { nlink: Number(process.env.LINKS) } : {});`));
+    for (const [args, tmp, end, links = ""] of [
       [[], os.tmpdir(), "or give --out as a full path."],
       [["--out", "fonts/acme"], os.tmpdir(), "or give --out as a full path."],
       [[], "tmp", "or give --out and TMPDIR as full paths."],
+      // macOS gives a folder that is gone the links it had.
+      [[], os.tmpdir(), "or give --out as a full path.", "2"],
     ]) {
       const startedIn = path.join(parent, "start");
       fs.mkdirSync(startedIn);
       const began = Date.now();
-      const run = spawnSync(process.execPath, ["-r", stub, CLI, "http://127.0.0.1:9/", ...args], { cwd: startedIn, encoding: "utf8", env: { ...process.env, STARTED_IN: startedIn, TMPDIR: tmp }, timeout: 60_000 });
+      const run = spawnSync(process.execPath, ["-r", stub, CLI, "http://127.0.0.1:9/", ...args], { cwd: startedIn, encoding: "utf8", env: { ...process.env, STARTED_IN: startedIn, TMPDIR: tmp, LINKS: links }, timeout: 60_000 });
       assert.equal(run.status, 1, run.stderr);
       assert.ok(run.stderr.endsWith(`easyfontkit: The folder the run was started in is gone, so no kit was made. Run it from a folder that is there, ${end}\n`), run.stderr);
       assert.ok(Date.now() - began < 8_000, `the run took ${Date.now() - began} ms`);
@@ -2793,6 +2819,7 @@ test("a kit goes into the folder the run looked at before it read the page and n
     for (const [out, moves, why] of [
       [path.join(project, "kit"), [[path.join(project, "kit"), away], [path.join(other, "kit"), path.join(project, "kit")]], CAME],
       ["kit", [[project, away], [other, project]], RUNS_IN],
+      ["kit", [[project, away]], RUNS_IN],
       [path.join(project, "fonts", "new", "kit"), [[path.join(project, "fonts"), away], [path.join(other, "fonts"), path.join(project, "fonts")]], `another folder came in the place of ${path.join(project, "fonts")} while the run worked`],
     ]) {
       for (const folder of [project, other]) {
@@ -2802,7 +2829,9 @@ test("a kit goes into the folder the run looked at before it read the page and n
       const kits = () => Object.fromEntries([project, other, away].map((folder) => [folder, snapshot(folder, { folderTimes: false })]));
       const was = kits();
       const run = spawnSync(process.execPath, ["-r", stub, CLI, "http://127.0.0.1:9/", "--out", out], { cwd: project, encoding: "utf8", env: { ...process.env, MOVES: JSON.stringify(moves) }, timeout: 60_000 });
-      assert.equal(run.stderr.trimEnd().split("\n").at(-1), `easyfontkit: No kit can be saved in ${out}: ${why}. ${AGAIN}`);
+      // A folder that only has another name now is not told from one that is gone on macOS (kit.js startGone).
+      const gone = process.platform === "darwin" && moves.length === 1;
+      assert.equal(run.stderr.trimEnd().split("\n").at(-1), gone ? "easyfontkit: The folder the run was started in is gone, so no kit was made. Run it from a folder that is there, or give --out as a full path." : `easyfontkit: No kit can be saved in ${out}: ${why}. ${AGAIN}`);
       assert.equal(run.status, 1);
       // Moved back, each folder is what it was.
       for (const [from, to] of [...moves].reverse()) fs.renameSync(to, from);
@@ -2818,7 +2847,7 @@ test("a save looks at the way to its folder before each step there: another fold
   const parent = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-another-")));
   const [project, other, away] = ["project", "other", "away"].map((name) => path.join(parent, name));
   const startedIn = process.cwd();
-  const { openSync } = fs;
+  const { lstatSync, openSync } = fs;
   // The run whose lock this one waits for.
   const going = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60_000)"], { stdio: "ignore" });
   t.after(() => {
@@ -2827,10 +2856,13 @@ test("a save looks at the way to its folder before each step there: another fold
     going.kill();
     fs.rmSync(parent, { recursive: true, force: true });
   });
-  for (const [out, from, to, why] of [
+  for (const [out, from, to, why, byName] of [
     [path.join(project, "kit"), path.join(project, "kit"), path.join(other, "kit"), CAME],
     ["kit", project, other, RUNS_IN],
+    ["kit", project, other, RUNS_IN, true],
   ]) {
+    // As on macOS, where a folder held open is reached by its name alone.
+    const { mock } = byName ? t.mock.method(fs, "lstatSync", (at, ...rest) => lstatSync(String(at).startsWith("/proc/self/fd/") ? "/nowhere" : at, ...rest)) : {};
     for (const step of ["waits", "holds", "locks", "writes"]) {
       for (const folder of [project, other]) earlierKitIn(path.join(folder, "kit"));
       process.chdir(project);
@@ -2886,7 +2918,17 @@ test("a save looks at the way to its folder before each step there: another fold
       process.chdir(startedIn);
       for (const folder of [project, other]) fs.rmSync(folder, { recursive: true });
     }
+    if (mock) mock.restore();
   }
+  // A kit in a start folder that was moved is read where it is by now.
+  fs.mkdirSync(project);
+  process.chdir(project);
+  const asked = path.resolve("kit");
+  earlierKitIn(asked);
+  fs.renameSync(project, away);
+  assert.deepEqual([fs.existsSync(asked), earlierKit("kit")], [false, { files: ["acme-400.woff2"] }]);
+  process.chdir(startedIn);
+  fs.rmSync(away, { recursive: true });
   // A folder the run made is the one it looks for from then on.
   const [dir, mine] = [path.join(project, "kit"), path.join(other, "kit")];
   fs.mkdirSync(project);
@@ -2909,7 +2951,7 @@ test("a save looks at the way to its folder before each step there: another fold
   assert.deepEqual(snapshot(other, { folderTimes: false }), was);
 });
 
-test("a read of the page that lost a style sheet with one of the four errors a connection closed under it gives makes no kit and names the sheet with its error, and one that lost a sheet with another error, or did not scroll the page to its end, makes the kit with notes that say so, where such a run named what the page gave without a word", () => {
+test("a read of the page that lost a style sheet with one of the five errors a connection closed under it gives makes no kit and names the sheet with its error, and one that lost a sheet with another error, or did not scroll the page to its end, makes the kit with notes that say so, where such a run named what the page gave without a word", () => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-lostsheet-"));
   try {
     // Loaded before the CLI: a browser and a page that stand in for real
@@ -2935,7 +2977,7 @@ scan.scanPage = async () => {
       return { ...run, dir };
     };
     const sheet = "http://127.0.0.1:9/site.css";
-    for (const error of ["net::ERR_CONNECTION_CLOSED", "net::ERR_SOCKET_NOT_CONNECTED", "net::ERR_CERT_VERIFIER_CHANGED", "net::ERR_NETWORK_CHANGED"]) {
+    for (const error of ["net::ERR_CONNECTION_CLOSED", "net::ERR_SOCKET_NOT_CONNECTED", "net::ERR_CERT_VERIFIER_CHANGED", "net::ERR_NETWORK_CHANGED", "net::ERR_CONNECTION_ABORTED"]) {
       const closed = read("closed", { stalled: { sheet, error } });
       const message = `http://127.0.0.1:9/ lost its style sheet ${sheet} while it was read (${error}), so no kit was made: read without it, the page may not draw the fonts it asks for. Try again, or check the page in a normal browser.`;
       assert.equal(closed.status, 1, closed.stderr);
@@ -3152,7 +3194,8 @@ test("a wrapper in the browser's place that prints a warning first, and one with
   try {
     for (const [name, text] of [
       ["warns", `#!/bin/sh\necho "warning: this wrapper is old" >&2\nexec ${shText(chrome)} "$@"\n`],
-      ["bare", `exec ${shText(chrome)} "$@"\n`],
+      // macOS starts none.
+      ...(process.platform === "linux" ? [["bare", `exec ${shText(chrome)} "$@"\n`]] : []),
     ]) {
       const wrapper = path.join(parent, name);
       fs.writeFileSync(wrapper, text, { mode: 0o755 });

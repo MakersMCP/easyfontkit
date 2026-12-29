@@ -71,7 +71,7 @@ const isFile = (file) => {
 // other steps read it (path.join()), and not from where a link leads.
 const namesIn = (dir) => {
   try {
-    return fs.readdirSync(path.resolve(dir));
+    return fs.readdirSync(path.normalize(dir));
   } catch {
     return [];
   }
@@ -205,7 +205,7 @@ function swaps(dir) {
 function earlierKit(dir) {
   let names;
   try {
-    names = fs.readdirSync(path.resolve(dir)).filter((name) => !isControl(name));
+    names = fs.readdirSync(path.normalize(dir)).filter((name) => !isControl(name));
   } catch (err) {
     if (err.code === "ENOENT") return null;
     throw err;
@@ -485,11 +485,13 @@ function takeOver(file, holder) {
   }
 }
 // The folder the run was started in is gone, as when another shell removed
-// it: a relative path names nothing then. Node keeps the path it had
-// (process.cwd), and the system gives a folder that is gone no links.
+// it: a relative path names nothing then. The system gives a folder that is
+// gone no links, but for macOS, which leaves it those it had: there nothing
+// is at the path Node keeps of it (process.cwd), nor where the folder has
+// another name by now, which reads the same there.
 function startGone() {
   try {
-    return fs.statSync(".").nlink === 0;
+    return fs.statSync(".").nlink === 0 || (process.platform === "darwin" && !exists(process.cwd()));
   } catch {
     return false;
   }
@@ -933,6 +935,10 @@ function firstMissing(target) {
   return missing;
 }
 
+// A folder's path without the \\?\ Node.js puts before the first one mkdir
+// made on Windows.
+const plainPath = (at) => at.replace(/^\\\\\?\\(UNC\\)?/, (start, share) => (share ? "\\\\" : ""));
+
 // The number of the folder at a path on its disk, or null where none is.
 const folderId = (at) => {
   try {
@@ -1013,7 +1019,7 @@ async function saveKit(dir, write, way = keepWay(dir)) {
     const counted = (first) => {
       for (let at = target; first; at = path.dirname(at)) {
         made.set(at, folderId(at));
-        if (at === path.resolve(first) || path.dirname(at) === at) break;
+        if (plainPath(at) === plainPath(first) || path.dirname(at) === at) break;
       }
     };
     const makeFolder = () => {
@@ -1881,4 +1887,4 @@ function stopRuns() {
   return stopped;
 }
 
-module.exports = { makeFontKit, normalizeUrl, prepareDir, earlierKit, saveKit, makeFolderIn, writeFileIn, startMessage, stopRuns, slug, triedNotes, unreadNotes, skippedNotes, lostNotes, scriptNotes, walkNotes };
+module.exports = { makeFontKit, normalizeUrl, prepareDir, earlierKit, saveKit, plainPath, makeFolderIn, writeFileIn, startMessage, stopRuns, slug, triedNotes, unreadNotes, skippedNotes, lostNotes, scriptNotes, walkNotes };

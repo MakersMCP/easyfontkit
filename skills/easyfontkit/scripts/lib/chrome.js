@@ -21,7 +21,7 @@ const { NOTHING, SHORT, chromePlace, findChrome, cannotStart, couldNotStart, end
 const { wholePath } = require("./program");
 const { cut } = require("./params");
 const { signIns } = require("./signin");
-const { othersRename, makeTemp, isMade, forgetTemp } = require("./temp");
+const { othersRename, makeTemp, isMade, isOurs, forgetTemp } = require("./temp");
 
 // The browsers this process has started and not closed yet, each with its
 // profile, from the moment it is spawned.
@@ -325,16 +325,18 @@ function removed(folder, retries, delay, still) {
 
 // A browser's profile, its socket folder and the temp folder of its own it
 // was given (ownTemp()), once the browser has ended. The profile and that temp
-// folder go only while their names are theirs (temp.js isMade()).
-function removeProfile({ profile, singleton, own, made }, retries, delay) {
+// folder go only while their names are theirs (temp.js isMade()), the profile
+// also where a helper that ended late made it anew (isOurs()). The run knows
+// both until the `last` look for them.
+function removeProfile({ profile, singleton, own, made }, retries, delay, last = true) {
   for (const [folder, names, still] of [
-    [profile, made, isMade],
+    [profile, made, isOurs],
     [singleton, {}, () => true],
     [own, {}, isMade],
   ]) {
     if (!folder) continue;
     if (!removed(folder, retries, delay, still)) removeTree(folder, still, names);
-    forgetTemp(folder);
+    if (last) forgetTemp(folder);
   }
 }
 
@@ -1168,10 +1170,19 @@ async function startBrowser(place, { width, height, temp, variable, parted, prox
     endAll(processes, profile);
     if (child.stdout) child.stdout.destroy();
     if (child.stderr) child.stderr.destroy();
-    open.delete(started);
     started.singleton = started.singleton || singletonOf(profile);
-    removeProfile(started, 10, 100);
+    // Off Linux endAll() sees no helpers, and one that ends late makes the
+    // profile anew, as Chrome's crash reporter did on macOS 0.2 s after it
+    // was removed: it is looked for there for half a second more, by a stop
+    // that comes meanwhile too.
+    const more = process.platform === "linux" ? 0 : 5;
+    removeProfile(started, 10, 100, !more);
     proxy.close();
+    for (let round = 1; round <= more; round++) {
+      await sleep(100);
+      removeProfile(started, 0, 0, round === more);
+    }
+    open.delete(started);
   };
   // A page cannot make the browser save a file: a download it starts, by a
   // link, a script or a frame that goes to an attachment, is refused, and the
@@ -1446,14 +1457,16 @@ function killBrowsers() {
   // Once its processes are gone, nothing writes into a profile again. Where
   // they cannot be told, as on macOS and Windows, helpers can still write
   // into it for a moment as they end: it is removed until it stays gone,
-  // half a second at most. What is still left goes with the system's temp
-  // clean-up.
+  // half a second at most. Off Linux, where one made it anew once it had gone
+  // (see close in startBrowser), it is looked for that long each time. What
+  // is still left goes with the system's temp clean-up.
   for (let round = 0; round < 5; round++) {
-    for (const browser of browsers) removeProfile(browser, 2, 20);
+    for (const browser of browsers) removeProfile(browser, 2, 20, false);
     if (browsers.every(({ processes }) => processes.length && allGone(processes))) break;
     pause(100);
-    if (!browsers.some(({ profile }) => fs.existsSync(profile))) break;
+    if (process.platform === "linux" && !browsers.some(({ profile }) => fs.existsSync(profile))) break;
   }
+  for (const { profile, own } of browsers) [profile, own].forEach(forgetTemp);
 }
 
 // The browser answers what is asked of the browser itself in a few
@@ -1807,8 +1820,10 @@ function proxyNotes(refused = [], past = false) {
 // not stay on that page: it asks again at once or ends. A change that comes
 // in two steps, as the two ends of a new interface pair are announced one
 // after the other, can end the second try too, and the run then stops, as
-// 0.1.6 stopped at the first such answer.
-const CLOSED_UNDER = new Set(["net::ERR_CONNECTION_CLOSED", "net::ERR_SOCKET_NOT_CONNECTED", "net::ERR_CERT_VERIFIER_CHANGED", "net::ERR_NETWORK_CHANGED"]);
+// 0.1.6 stopped at the first such answer. The last of them is Chrome's word
+// on Windows for a connection the site closed in its handshake, which gets
+// the first elsewhere.
+const CLOSED_UNDER = new Set(["net::ERR_CONNECTION_CLOSED", "net::ERR_SOCKET_NOT_CONNECTED", "net::ERR_CERT_VERIFIER_CHANGED", "net::ERR_NETWORK_CHANGED", "net::ERR_CONNECTION_ABORTED"]);
 
 // Asks the tab for the address and gives the error the browser answers
 // with, none when the page came. The server gets the run's time to answer,

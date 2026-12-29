@@ -24,7 +24,7 @@ const { ruleFor } = require("../skills/easyfontkit/scripts/lib/rule");
 const { mdLine } = require("../skills/easyfontkit/scripts/lib/text");
 const { fixture } = require("./helpers");
 const { run, snapshot, earlierKitIn } = require("./kit-helpers");
-const { noBrowser, noShell, STARTED_WITH, setEnv, eachTest, page, folder, listen, serve, wholeKit, dialHere, WEB, lookUp, program, until, useRelay, madeOf } = require("./proxy-helpers");
+const { noBrowser, noShell, STARTED_WITH, setEnv, eachTest, page, folder, listen, serve, wholeKit, dialHere, WEB, lookUp, program, until, useRelay, madeOf, numberOf } = require("./proxy-helpers");
 
 const noOpenssl = spawnSync("openssl", ["version"], { encoding: "utf8" }).status !== 0 && "no openssl to make the test site's certificate";
 test.beforeEach(eachTest);
@@ -203,8 +203,8 @@ test("a run whose system does not let it read this machine's network interfaces 
   setEnv({ CHROME_PATH: path.join(parent, "no-chrome") });
   const real = os.networkInterfaces;
   for (const [errno, words] of [
-    [97, /: address family not supported \(EAFNOSUPPORT\)\. Without them easyfontkit cannot tell this machine's own addresses from those on the public internet, so no kit was made\. Run it where the system lets a program read them: on Linux, a service needs AF_NETLINK among its RestrictAddressFamilies\.$/],
-    [24, /: this process has as many files open as it may \(too many open files\)\. Raise that limit, as ulimit -n does, and run it again\. Without them easyfontkit cannot tell this machine's own addresses from those on the public internet, so no kit was made\.$/],
+    [numberOf("EAFNOSUPPORT"), /: address family not supported \(EAFNOSUPPORT\)\. Without them easyfontkit cannot tell this machine's own addresses from those on the public internet, so no kit was made\. Run it where the system lets a program read them: on Linux, a service needs AF_NETLINK among its RestrictAddressFamilies\.$/],
+    [numberOf("EMFILE"), /: this process has as many files open as it may \(too many open files\)\. Raise that limit, as ulimit -n does, and run it again\. Without them easyfontkit cannot tell this machine's own addresses from those on the public internet, so no kit was made\.$/],
   ]) {
     const reader = t.mock.method(os, "networkInterfaces", () => {
       throw Object.assign(new Error(`A system error occurred: uv_interface_addresses returned Unknown system error ${errno} (Unknown system error ${errno})`), { code: "ERR_SYSTEM_ERROR", errno, syscall: "uv_interface_addresses" });
@@ -319,11 +319,17 @@ test("a font and a style sheet the kit's proxy kept from the browser are told on
   const other = await program(t);
   const at = `127.0.0.1:${other.port}`;
   const why = `is on port ${other.port}, not 80 or 443`;
+  let all;
+  const failed = new Promise((resolve) => (all = resolve));
   const site = await serve(t, {
     head: `<link rel="stylesheet" href="/moved.css"><link rel="stylesheet" href="https://${at}/s.css"><style>@font-face { font-family: "Moved"; src: url("/moved.woff2") format("woff2"); } button { font-family: "Moved", "Acme Sans"; }</style>`,
-    // The pictures once the font has been asked for.
-    more: `<script>document.fonts.load("16px Moved").catch(() => {}).then(() => { for (let i = 0; i < 60; i++) new Image().src = "http://${at}/" + i + ".png"; });</script>`,
+    // The pictures once the font has been asked for, and the page's load
+    // event, which the kit waits for, once each of them has failed, as the
+    // browser of a busy machine asks for the last of them late.
+    more: `<img src="/held.png"><script>document.fonts.load("16px Moved").catch(() => {}).then(() => Promise.all(Array.from({ length: 60 }, (_, i) => new Promise((done) => { const one = new Image(); one.onerror = done; one.src = "http://${at}/" + i + ".png"; })))).then(() => fetch("/all"));</script>`,
     answer: (req, res) => {
+      if (req.url === "/all") all();
+      if (req.url === "/held.png") return failed.then(() => res.writeHead(404).end());
       const led = { "/moved.css": "/a.css", "/moved.woff2": "/f.woff2" }[req.url];
       if (led) res.writeHead(302, { location: `http://${at}${led}` }).end();
       return Boolean(led);
@@ -588,7 +594,9 @@ test("a proxy that HTTPS_PROXY or another such setting names is not used, and a 
   lookUp(t, { "gone.test": null, "gone.local": null, gone: null });
   dialHere(t, () => 9);
   const made = madeOf(folder(t));
-  const said = (name) => `easyfontkit does not use the proxy ${name} names: its browser connects to each site itself, so on a network that reaches the web only through that proxy, no site can be read.`;
+  // Windows has one setting for the two spellings of its name, which the kit
+  // finds by the first.
+  const said = (name) => `easyfontkit does not use the proxy ${process.platform === "win32" ? name.toLowerCase() : name} names: its browser connects to each site itself, so on a network that reaches the web only through that proxy, no site can be read.`;
   await assert.rejects(makeFontKit("https://gone.test/", made), { message: "Could not open https://gone.test/: net::ERR_NAME_NOT_RESOLVED" });
   setEnv({ HTTPS_PROXY: `http://user:secret@127.0.0.1:${named}` });
   await assert.rejects(makeFontKit("https://gone.test/", made), { message: `Could not open https://gone.test/: net::ERR_NAME_NOT_RESOLVED. ${said("HTTPS_PROXY")}` });

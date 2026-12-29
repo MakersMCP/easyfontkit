@@ -13,6 +13,7 @@ const http = require("node:http");
 const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
+const util = require("node:util");
 const { once } = require("node:events");
 const { findChrome } = require("../skills/easyfontkit/scripts/lib/chrome");
 const dialLib = require("../skills/easyfontkit/scripts/lib/dial");
@@ -198,4 +199,7 @@ function useRelay(dir, args = [], more = {}) {
 
 const madeOf = (parent, name = "kit") => ({ dir: path.join(parent, name) });
 
-module.exports = { noBrowser, noShell, STARTED_WITH, setEnv, eachTest, page, folder, listen, serve, wholeKit, dialHere, WEB, lookUp, program, until, sh, useRelay, madeOf };
+// The number this system has for an error, by its code, without its sign.
+const numberOf = (code) => -[...util.getSystemErrorMap()].find(([, [name]]) => name === code)[0];
+
+module.exports = { noBrowser, noShell, STARTED_WITH, setEnv, eachTest, page, folder, listen, serve, wholeKit, dialHere, WEB, lookUp, program, until, sh, useRelay, madeOf, numberOf };

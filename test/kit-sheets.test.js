@@ -201,7 +201,9 @@ test("a run stopped while it reads the page, by a stop or by Ctrl-\\ sent to its
       for (let i = 0; i < 150 && left().length; i++) await sleep(20);
       assert.deepEqual(left(), [], signal);
       assert.deepEqual(fs.readdirSync(tmp), [], `no browser profile left after ${signal}`);
-      if (socket) assert.equal(fs.existsSync(socket), false, "no socket folder left");
+      // Chrome on macOS makes it in the system's own temp folder for the user,
+      // also where TMPDIR names another, and the system empties that one.
+      if (process.platform === "linux") assert.equal(fs.existsSync(socket), false, "no socket folder left");
       if (process.platform === "linux") {
         const reports = spawnSync("find", [home, "-name", "Crash Reports", "-o", "-name", "*.dmp"], { encoding: "utf8" }).stdout.trim();
         assert.equal(reports, "", `no crash reports in the home after ${signal}`);
@@ -341,13 +343,14 @@ test("a page that waits for a style sheet that never comes is refused, and the e
 });
 
 // The servers below cut a style sheet's connection once the page is in. One
-// ends every connection as it begins, so a sheet at an https address of it
-// fails with net::ERR_CONNECTION_CLOSED, one of the four errors a connection
-// closed under it gives (CLOSED_UNDER in chrome.js), as when an address of
-// the machine changes after the page came. The other reads the sheet's
-// request and ends the connection with no answer, which Chrome 155 tells as
-// net::ERR_EMPTY_RESPONSE, which is not one of them. Either way Chrome 155
-// drew the page in its default fonts, and 0.1.6 named those with no note.
+// ends every connection in its handshake, so a sheet at an https address of
+// it fails with net::ERR_CONNECTION_CLOSED, one of the five errors a
+// connection closed under it gives (CLOSED_UNDER in chrome.js), as when an
+// address of the machine changes after the page came. The other reads the
+// sheet's request and ends the connection with no answer, which Chrome 155
+// tells as net::ERR_EMPTY_RESPONSE, which is not one of them. Either way
+// Chrome 155 drew the page in its default fonts, and 0.1.6 named those with
+// no note.
 test("a page that lost a style sheet while it was read, its connection closed under it, gets no kit and the run names the least such sheet by address with its error, whatever order the page asked for them in, and one that lost a sheet with another error gets its kit with a note that names it, where both named the browser's default fonts and said nothing", { skip: noBrowser, timeout: 120_000 }, async (t) => {
   const { at } = await closingServer(t);
   const empty = net.createServer((socket) => {

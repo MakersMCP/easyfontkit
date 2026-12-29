@@ -30,7 +30,7 @@ process.umask(0o022);
 
 test("the browser starts in its profile, a folder of the run's own, and never in the folder the run was started in, on macOS as on Linux, and every path it is given is whole: its profile, its temp folder, from a relative TMPDIR, TMP or TEMP too, and the folders of its PATH; on Linux the temp folder is its profile, by its whole path where the socket Chrome makes there fits and else as \".\", the folder it starts in, and never the run's own, so a hidden file it leaves there as it is killed goes with the profile; its crash reports go into its profile, which goes", { skip: process.platform === "win32" && "the browser here is a shell script" }, (t) => {
   const made = "easyfontkit-chrome-XXXXXX";
-  const { folder: parent, skip } = socketFolder("easyfontkit-temp-", path.join("t", made, "x".repeat(32), "SingletonSocket"));
+  const { folder: parent, skip } = socketFolder("efk-temp-", path.join("t", made, "x".repeat(32), "SingletonSocket"));
   if (skip) return t.skip(skip);
   t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
   // A browser that writes down what it was given and the folder it was
@@ -185,9 +185,10 @@ fs.rmSync = (at, ...rest) => {
     const run = spawnSync(process.execPath, ["-r", preload, CLI, "http://127.0.0.1:9/", "--out", path.join(parent, "out")], { encoding: "utf8", env: { ...process.env, CHROME_PATH: chrome, TMPDIR: temp }, timeout: 60_000 });
     assert.match(run.stderr, /^easyfontkit: chrome did not start: CHROME_PATH is .*, which ended before it answered/);
     const times = fs.readFileSync(asked, "utf8").split("\n").slice(0, -1).map(Number);
-    assert.equal(times.length, left, JSON.stringify(answers));
+    // Off Linux it is looked for five times more, as a helper can make it anew.
+    assert.equal(times.length, left + (process.platform === "linux" ? 0 : 5), JSON.stringify(answers));
     // 100 ms after the first, and as much longer after each.
-    for (let n = 1; n < times.length; n++) assert.ok(times[n] - times[n - 1] >= 100 * n - 5, `${JSON.stringify(answers)}: ${times.map((time) => time - times[0])}`);
+    for (let n = 1; n < left; n++) assert.ok(times[n] - times[n - 1] >= 100 * n - 5, `${JSON.stringify(answers)}: ${times.map((time) => time - times[0])}`);
     assert.deepEqual(fs.readdirSync(temp), [], JSON.stringify(answers));
   }
 });
@@ -912,12 +913,13 @@ function opening(address) {
 // changes. A page whose connection was being made then is answered with
 // one of four errors, and with that answer the navigation is over: a run
 // stopped now and then with "Could not open ...:
-// net::ERR_CONNECTION_CLOSED" on a site that was up. The four are those
-// chrome.js gives out as CLOSED_UNDER.
+// net::ERR_CONNECTION_CLOSED" on a site that was up. A fifth is what
+// Chrome says on Windows where the site closed the connection in its
+// handshake. The five are those chrome.js gives out as CLOSED_UNDER.
 test("a page whose connection was closed under it is asked for once more and opened, and one that fails again, or fails at first in another way, stops the run, as any failure stopped it in 0.1.6", async () => {
   const address = "https://acme.example/";
   const page = { frame: { id: "main", loaderId: "second", url: address } };
-  assert.deepEqual([...CLOSED_UNDER], ["net::ERR_CONNECTION_CLOSED", "net::ERR_SOCKET_NOT_CONNECTED", "net::ERR_CERT_VERIFIER_CHANGED", "net::ERR_NETWORK_CHANGED"]);
+  assert.deepEqual([...CLOSED_UNDER], ["net::ERR_CONNECTION_CLOSED", "net::ERR_SOCKET_NOT_CONNECTED", "net::ERR_CERT_VERIFIER_CHANGED", "net::ERR_NETWORK_CHANGED", "net::ERR_CONNECTION_ABORTED"]);
   for (const errorText of CLOSED_UNDER) {
     const tab = opening(address);
     await tab.answer(errorText);
@@ -1160,6 +1162,84 @@ test("a browser that is closed or stopped takes its helpers with it, and its pro
     await new Promise((resolve) => setTimeout(resolve, 300));
     assert.deepEqual(fs.readdirSync(temp), [], `a browser ${end}`);
   }
+});
+
+// Off Linux the kit cannot tell a browser's helpers, and one that ends late
+// makes the profile anew: on macOS it came back 0.2 s after it was removed,
+// with Crash Reports in it, and up to 0.2.9 it then stayed, also after a run
+// that ended well.
+test("off Linux the profile of a browser closed, stopped or stopped as it is closed is looked for half a second longer: one a helper makes anew goes too, and what others put at its name stays; on Linux a browser closed has it removed once", { skip: process.platform === "win32" && "the stand-in browser is a shell script" }, async (t) => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "easyfontkit-anew-"));
+  const [chrome, seen] = ["chrome", "seen"].map((name) => path.join(parent, name));
+  fs.writeFileSync(chrome, `#!/bin/sh
+for arg in "$@"; do case "$arg" in --user-data-dir=*) printf %s "\${arg#--user-data-dir=}" > ${shText(seen)};; esac; done
+exec ${shText(process.execPath)} ${shText(BROWSER)} answer "$@"
+`, { mode: 0o755 });
+  const env = { CHROME_PATH: process.env.CHROME_PATH, TMPDIR: process.env.TMPDIR };
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  const { rmSync } = fs;
+  t.after(() => {
+    Object.defineProperty(process, "platform", platform);
+    for (const [name, value] of Object.entries(env)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    rmSync(parent, { recursive: true, force: true });
+  });
+  let n = 0;
+  const started = async (mode) => {
+    const temp = path.join(parent, `t${++n}`);
+    fs.mkdirSync(temp);
+    fs.chmodSync(temp, mode);
+    Object.assign(process.env, { CHROME_PATH: chrome, TMPDIR: temp });
+    const browser = await launch({ width: 800, height: 600 });
+    return { temp, browser, profile: fs.readFileSync(seen, "utf8") };
+  };
+  // In a temp folder of this user's alone, and in one others may write in.
+  for (const [mode, theirs, ends] of [
+    [0o700, false, ["closed", "stopped", "stopped as it is closed"]],
+    [0o777, false, ["closed", "stopped"]],
+    [0o777, true, ["closed", "stopped"]],
+  ]) {
+    for (const end of ends) {
+      const what = `${end}, ${mode.toString(8)}${theirs ? ", by others" : ""}`;
+      const { temp, browser, profile } = await started(mode);
+      let first = 0;
+      let came = false;
+      const come = () => {
+        if (came) return;
+        came = true;
+        if (theirs) fs.renameSync(path.dirname(profile), path.join(parent, `away${n}`));
+        fs.mkdirSync(path.join(profile, "Crash Reports"), { recursive: true });
+      };
+      const { mock } = t.mock.method(fs, "rmSync", (at, ...rest) => {
+        rmSync(at, ...rest);
+        if (at !== profile) return;
+        first ||= performance.now();
+        if (performance.now() - first >= 150) come();
+      });
+      Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+      const closing = end === "stopped" ? null : browser.close();
+      while (end === "stopped as it is closed" && !first) await new Promise((resolve) => setTimeout(resolve, 5));
+      if (end !== "closed") {
+        killBrowsers();
+        // By itself, as the run ends right after it.
+        assert.ok(came, what);
+      }
+      await closing;
+      Object.defineProperty(process, "platform", platform);
+      mock.restore();
+      // Where the run had looked for the last time by then.
+      come();
+      if (theirs) assert.deepEqual(fs.readdirSync(profile), ["Crash Reports"], what);
+      else assert.deepEqual(fs.readdirSync(temp), [], what);
+    }
+  }
+  if (process.platform !== "linux") return;
+  const { browser, profile } = await started(0o700);
+  const { mock } = t.mock.method(fs, "rmSync");
+  await browser.close();
+  assert.equal(mock.calls.filter((call) => call.arguments[0] === profile).length, 1);
 });
 
 // Stands in for Chrome and the crash handler it starts apart from itself:

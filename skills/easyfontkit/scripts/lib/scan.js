@@ -341,7 +341,7 @@ function record(cdp, most = FONT_BYTES, one = FILE_BYTES) {
   // "data"), the document that asked for it (loader) and a count of those
   // that loaded or were lost up to it (at), with those that loaded under the
   // same count (fetched), so one the same document loaded again after it
-  // was lost is known. Only those four errors are kept: one lost with
+  // was lost is known. Only those five errors are kept: one lost with
   // another error, as from a server that sends no answer, or kept out by a
   // policy, as the page's Content-Security-Policy, which gives no such
   // error, can be what every visitor's browser gets. See lostScripts.

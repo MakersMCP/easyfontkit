@@ -105,16 +105,17 @@ function onTheWeb(t, ports) {
 }
 const webEnv = (ports) => ({ NODE_OPTIONS: `--require ${JSON.stringify(path.join(__dirname, "web.js"))}`, WEB_PORTS: JSON.stringify(ports) });
 
-// A server that ends every connection as it begins, at the name closing.test
-// on the web, so a style sheet, a script or data at an https address of it
-// fails with net::ERR_CONNECTION_CLOSED, one of the four errors a connection
-// closed under it gives, and how many connections it got.
+// A server that ends every connection once the browser has begun its
+// handshake, at the name closing.test on the web, so a style sheet, a script
+// or data at an https address of it fails with net::ERR_CONNECTION_CLOSED,
+// one of the five errors a connection closed under it gives, and how many
+// connections it got. Ended before that, the browser of macOS or Windows can
+// meet the end as it writes, and says something else.
 async function closingServer(t) {
   const closing = net.createServer((socket) => {
     closing.got = (closing.got || 0) + 1;
     socket.on("error", () => {});
-    socket.on("data", () => {});
-    socket.end();
+    socket.once("data", () => socket.end());
   });
   await new Promise((resolve) => closing.listen(0, "127.0.0.1", resolve));
   t.after(() => closing.close());
