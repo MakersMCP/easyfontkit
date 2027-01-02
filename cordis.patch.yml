@@ -1,0 +1,8 @@
+- insert:
+    - id: easyfontkit
+      name: '@deepseek-ai/dsh-skill-filesystem'
+      config:
+        providerName: easyfontkit
+        includeDefaultRoots: false
+        customSkillDirs:
+          - !!js process.getBuiltinModule('node:module').createRequire(baseUrl + 'package.json').resolve('easyfontkit/package.json').replace(/package\.json$/, 'skills')

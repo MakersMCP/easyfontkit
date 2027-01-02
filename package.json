@@ -16,6 +16,7 @@
   "main": "skills/easyfontkit/scripts/lib/kit.js",
   "files": [
     "skills",
+    "cordis.patch.yml",
     "README.md",
     "LICENSE"
   ],
@@ -34,9 +35,24 @@
     "typography",
     "brand",
     "agent-skills",
+    "skills",
     "claude-code",
     "codex",
     "cursor",
-    "chrome-devtools-protocol"
-  ]
+    "chrome-devtools-protocol",
+    "pi-package",
+    "tanstack-intent",
+    "dsh-plugin",
+    "deepseek-harness"
+  ],
+  "pi": {
+    "skills": [
+      "./skills"
+    ]
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
 }

@@ -128,6 +128,18 @@ copilot plugin marketplace add MakersMCP/easyfontkit
 copilot plugin install easyfontkit@easyfontkit
 ```
 
+In Pi it is one package:
+
+```bash
+pi install npm:easyfontkit
+```
+
+In DeepSeek Harness it is a plugin of a profile, here of `web`:
+
+```bash
+dsh plugin --profile web add easyfontkit
+```
+
 Then ask as usual:
 
 > Build a pricing page that uses the same fonts as stripe.com
