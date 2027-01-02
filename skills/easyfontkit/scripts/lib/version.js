@@ -1,3 +1,3 @@
 "use strict";
 
-module.exports = "0.2.10";
+module.exports = "0.2.11";
