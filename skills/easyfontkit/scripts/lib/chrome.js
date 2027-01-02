@@ -1820,10 +1820,10 @@ function proxyNotes(refused = [], past = false) {
 // not stay on that page: it asks again at once or ends. A change that comes
 // in two steps, as the two ends of a new interface pair are announced one
 // after the other, can end the second try too, and the run then stops, as
-// 0.1.6 stopped at the first such answer. The last of them is Chrome's word
-// on Windows for a connection the site closed in its handshake, which gets
-// the first elsewhere.
-const CLOSED_UNDER = new Set(["net::ERR_CONNECTION_CLOSED", "net::ERR_SOCKET_NOT_CONNECTED", "net::ERR_CERT_VERIFIER_CHANGED", "net::ERR_NETWORK_CHANGED", "net::ERR_CONNECTION_ABORTED"]);
+// 0.1.6 stopped at the first such answer. A connection the site closed in its
+// handshake gets the first on Linux, on Windows the fifth, and on macOS the
+// sixth, a word that stays the site's own elsewhere.
+const CLOSED_UNDER = new Set(["net::ERR_CONNECTION_CLOSED", "net::ERR_SOCKET_NOT_CONNECTED", "net::ERR_CERT_VERIFIER_CHANGED", "net::ERR_NETWORK_CHANGED", "net::ERR_CONNECTION_ABORTED", ...(process.platform === "darwin" ? ["net::ERR_CONNECTION_RESET"] : [])]);
 
 // Asks the tab for the address and gives the error the browser answers
 // with, none when the page came. The server gets the run's time to answer,

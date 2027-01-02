@@ -2,6 +2,8 @@
 
 const assert = require("node:assert/strict");
 const test = require("node:test");
+const { spawnSync } = require("node:child_process");
+const path = require("node:path");
 const { fontFaceRules, decodeDataUrl, dataKey } = require("../skills/easyfontkit/scripts/lib/scan");
 
 test("@font-face rules: family, weight, style, range and absolute addresses", () => {
@@ -1119,7 +1121,8 @@ test("a style sheet lost with any of the five errors a connection closed under i
   const { CLOSED_UNDER } = require("../skills/easyfontkit/scripts/lib/chrome");
   const at = (name) => `https://acme.example/${name}`;
   const five = ["net::ERR_CONNECTION_CLOSED", "net::ERR_SOCKET_NOT_CONNECTED", "net::ERR_CERT_VERIFIER_CHANGED", "net::ERR_NETWORK_CHANGED", "net::ERR_CONNECTION_ABORTED"];
-  assert.deepEqual([...CLOSED_UNDER].sort(), [...five].sort());
+  // On macOS a reset is such an answer too (see the next test).
+  assert.deepEqual([...CLOSED_UNDER].filter((word) => word !== "net::ERR_CONNECTION_RESET").sort(), [...five].sort());
   for (const error of five) {
     const lost = [
       { sheet: at("a.css"), error: "net::ERR_EMPTY_RESPONSE" },
@@ -1132,8 +1135,21 @@ test("a style sheet lost with any of the five errors a connection closed under i
       assert.equal(closedSheet(order, "Just a moment..."), null, `${error} on a bot check`);
     }
   }
-  assert.equal(closedSheet([{ sheet: at("a.css"), error: "net::ERR_EMPTY_RESPONSE" }, { sheet: at("b.css"), error: "net::ERR_CONNECTION_RESET" }, { sheet: at("c.css"), error: "" }], ""), null);
+  assert.equal(closedSheet([{ sheet: at("a.css"), error: "net::ERR_EMPTY_RESPONSE" }, { sheet: at("b.css"), error: "net::ERR_CONNECTION_REFUSED" }, { sheet: at("c.css"), error: "" }], ""), null);
   assert.equal(closedSheet([], ""), null);
+});
+
+// Chrome on macOS 15 answered a page whose site closed the connection in its
+// TLS handshake with net::ERR_CONNECTION_RESET, which on Linux is the site's
+// own reset.
+test("a reset is one of the words of a connection closed under a page on macOS and on no other system", () => {
+  const chrome = path.join(__dirname, "..", "skills", "easyfontkit", "scripts", "lib", "chrome.js");
+  const words = (platform) => {
+    const r = spawnSync(process.execPath, ["-e", `Object.defineProperty(process, "platform", { value: ${JSON.stringify(platform)} }); console.log(JSON.stringify([...require(${JSON.stringify(chrome)}).CLOSED_UNDER].includes("net::ERR_CONNECTION_RESET")));`], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  assert.deepEqual(["linux", "win32", "darwin"].map(words), [false, false, true]);
 });
 
 test("the scripts of the tab's own page, and the data its scripts asked for, that the browser lost with one of the five errors a connection closed under it gives are kept by address as text whatever order the browser told of them in, and not one lost otherwise, called off, of another frame or of a document the tab moved on from, nor one the same document loaded again after it was lost", () => {
